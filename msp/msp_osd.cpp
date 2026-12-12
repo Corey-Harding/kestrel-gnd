@@ -959,6 +959,7 @@ MspOsd::MspCounts MspOsd::msp_counts() {
     c.frames = n_msp_;
     c.bytes = n_msp_bytes_;
     c.active = msp_frame_us_ && get_time_us() - msp_frame_us_ < 3000000ULL;
+    c.last_us = msp_frame_us_;
     return c;
 }
 

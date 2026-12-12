@@ -199,7 +199,7 @@ class MspOsd {
         bool stats_page() const { return stats_page_.load(std::memory_order_relaxed); }
         // What this end has received and understood, for AIR UNIT > SERIAL: MSP frames
         // and their bytes, and whether one came in the last 3 s.
-        struct MspCounts { uint32_t frames = 0, bytes = 0; bool active = false; };
+        struct MspCounts { uint32_t frames = 0, bytes = 0; bool active = false; uint64_t last_us = 0; };   // last_us: the last frame (get_time_us), 0 none yet
         MspCounts msp_counts();
         
         void draw(math::Mat4& projection, math::Mat4& view, std::function<void(float x, float y, const std::vector<uint16_t>& span)> draw_span_cb);

@@ -493,7 +493,11 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
     // rated while its tab is open (serial_rate_, serial_bps_).
     {
         const MspOsd::MspCounts g = msp_osd.msp_counts();
-        b.serial.stamp_us = g.active ? kestrel_ui::monotonic_us() : 0;   // fresh: MSP coming in now
+        // Fresh: MSP coming in now. The last frame's own time (the same
+        // monotonic clock), not the time of this fill: stamped "now" here it
+        // was often later than the now the row is read with, which read as
+        // not fresh, so Receiving flickered between MSP and NOTHING.
+        b.serial.stamp_us = g.active ? g.last_us : 0;
         b.serial.frames = g.frames;
         b.serial.frame_rate = serial_rate_;
         b.serial.byte_rate = serial_bps_;
