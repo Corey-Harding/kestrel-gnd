@@ -749,6 +749,11 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             if(fc_counts.frames!=fc_last_frames) model.backend.serial.stamp_us=now;
             serial_rate.update(model.backend.serial,now);
             fc_last_frames=fc_counts.frames;
+            // Betaflight's canvas is cleared on the idle screen and drawn
+            // nothing while it is up (MspOsd::set_idle): the last flight's
+            // characters are not left over the background. The same rule as
+            // the VRX Pro's GLES HUD (draw_betaflight).
+            flight_controller.set_idle(model.reveal.state()==kestrel_ui::VideoReveal::State::Background);
             model.backend.flight=flight_controller.get_telem();
             model.backend.flight_version=flight_controller.content_version();
             if(bf_version!=model.backend.flight_version) {

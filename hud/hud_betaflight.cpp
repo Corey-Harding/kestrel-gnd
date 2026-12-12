@@ -101,6 +101,12 @@ void OSD::draw_betaflight(Frame& f) {
     // cells of dense text with no gaps to read through - over the menu it
     // just looked like noise laid across it. The FC's own OSD is still
     // running underneath; it comes back the moment the menu closes.
+    // Nor over the idle screen: entering it clears the canvas (MspOsd::set_idle),
+    // so the last flight's characters are neither laid over the background nor
+    // back with the picture before the flight controller redraws. The warp out
+    // of it (TRANSITION) has a picture coming: what arrives from there is shown.
+    // The same rule as the AR9311's LVGL view (ascent_main.cpp).
+    msp_osd.set_idle(f.vs == VideoState::Background);
     if (prefs_.bf_osd && !is_menu_open) {
         if (msp_osd.has_blink()) signal_render(prof::kWakeAnim);   // its blinking cells
         canvas_->set_transform(mvp_hud_c);

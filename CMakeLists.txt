@@ -349,6 +349,7 @@ if(KESTREL_TESTS)
     kestrel_test(tricks_test motion)
     kestrel_test(msp_telem_test msp)
     kestrel_test(msp_osd_hide_test msp)
+    kestrel_test(msp_osd_idle_test msp)   # set_idle: the idle screen clears the canvas
     kestrel_test(msp_osd_lq_test msp)
     kestrel_test(msp_osd_fcimu_test msp)
 endif()

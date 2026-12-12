@@ -1130,6 +1130,7 @@ void MspOsd::note_blink_locked() {
 
 void MspOsd::draw(math::Mat4& projection, math::Mat4& view, std::function<void(float x, float y, const std::vector<uint16_t>& span)> draw_span_cb) {
     std::lock_guard<std::mutex> lock(mtx);
+    if (idle()) return;   // set_idle
     
     // Grid to Screen Mapping: Simple Centered Layout
     float base_cell_w = 0.03375f; 
@@ -1174,6 +1175,7 @@ void MspOsd::draw(math::Mat4& projection, math::Mat4& view, std::function<void(f
 
 void MspOsd::draw_region(int r_start, int c_start, int r_cnt, int c_cnt, float x, float y, std::function<void(float x, float y, const std::vector<uint16_t>& span)> draw_span_cb, unsigned hide) {
     std::lock_guard<std::mutex> lock(mtx);
+    if (idle()) return;   // set_idle
 
     const float cell_w = m_cell_w;
     const float cell_h = m_cell_h;
@@ -1409,6 +1411,26 @@ void MspOsd::reset_screen() {
     hud_vel_x = hud_vel_y = hud_vel_bank = 0.0f;
     last_physics_update_us = 0;
 
+    content_ver_++;
+}
+
+void MspOsd::set_idle(bool idle) {
+    std::lock_guard<std::mutex> lock(mtx);
+    if (idle == idle_.load(std::memory_order_relaxed)) return;
+    idle_.store(idle, std::memory_order_relaxed);
+    if (idle) {
+        // The canvas alone, not what was read off it (reset_screen is for a
+        // change of aircraft). Both buffers, as reset_screen: a stock
+        // DisplayPort's DRAW_SCREEN without a CLEAR first would otherwise
+        // commit the old pending characters again.
+        memset(grid, 0, sizeof(grid));
+        memset(elem_, 0, sizeof(elem_));
+        clear_internal();
+        has_blink_.store(false, std::memory_order_relaxed);
+        trace_note("idle screen: canvas cleared");
+    }
+    // Either way what draw_region gives has changed: the LVGL engine rebuilds
+    // its copy of the canvas on a new version, the GLES one redraws.
     content_ver_++;
 }
 

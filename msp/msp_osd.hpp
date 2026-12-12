@@ -86,6 +86,7 @@ class MspOsd {
         bool hud_moving_ = false;   // spring not yet settled (update_physics)
         std::atomic<bool> motion_wanted_{false};   // reactive HUD on: attitude is news
         std::atomic<bool> stats_page_{false};      // Betaflight's post-flight STATS page is up
+        std::atomic<bool> idle_{false};            // the idle screen is up (set_idle): nothing drawn
 
         // MSP_RAW_IMU (102): kestrel-air polls it 50 times a second when it has no IMU on
         // its camera (fc-imu, the Lite+, the P1 Air). Accelerometer: raw (512 a g, often).
@@ -225,13 +226,23 @@ class MspOsd {
         // changed, so without this the previous drone's labels sit there
         // until each one happens to differ on the new one.
         void reset_screen();
+        // The idle screen is up (no picture: the background and its wordmark),
+        // or no longer. Entering it clears the canvas - both buffers - so the
+        // last flight's characters are not laid over it, and do not come back
+        // when the picture does before the flight controller has redrawn its
+        // screen. While it is up nothing is drawn, even a screen that keeps
+        // arriving (the link up, the picture stalled); what arrives is kept
+        // and shown once the picture is back. The readings taken off the
+        // screen stay (the canopy holds the last ones in IDLE). Called every
+        // frame by each UI engine; only a change does anything.
+        void set_idle(bool idle);
+        bool idle() const { return idle_.load(std::memory_order_relaxed); }
         
         // Helper to update grid
         void write_string(uint8_t row, uint8_t col, const uint8_t* str, size_t len);
         static constexpr uint8_t kAttrBlink = 0x40;
         // Something on the canvas blinks: the HUD has to keep redrawing.
-        // Something on the canvas blinks: the HUD has to keep redrawing.
-        bool has_blink() const { return has_blink_.load(std::memory_order_relaxed); }
+        bool has_blink() const { return has_blink_.load(std::memory_order_relaxed) && !idle(); }
         bool handle_batched_displayport(const uint8_t* payload, size_t size);
         void scan_osd_angles(const uint8_t* payload, size_t size);
         void scan_osd_values(const uint8_t* payload, size_t size);
