@@ -558,6 +558,12 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
         const bool bar_on = rec_on || icons_w > 0.0f;
         const float bar_w = rec_on ? icons_w + rec_w : std::max(0.0f, icons_w - canopy::kStatusSp);
         float lx = (state_x - LX) / UX;       // back to design units
+        // The group keeps the place it has without a label (from the label's
+        // own start, outward from the edge) and the label moves out past it:
+        // armed or not, REC and the icons stay put, and they never land on
+        // the label near the screen's edge. 24 puts rec_b (lx - 14 below)
+        // where it is without a label (lx - 8 + bar_w + 18).
+        if (tag && bar_on) lx += bar_w + 24.0f;
         float gap_a = 0.0f, gap_b = 0.0f;     // the state label's gap, if any
         // Through the arm wipe (ui/canopy.hpp, state_wipe): the new word where
         // the front has passed, what the old one said ahead of it, each in a

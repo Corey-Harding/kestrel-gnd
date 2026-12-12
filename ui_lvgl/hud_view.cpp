@@ -206,6 +206,9 @@ void HudView::panel(lv_layer_t* layer, bool left) {
         if (m.on) { const auto s = canopy::status_icon(m.shape); icons_w += canopy::kStatusIconH * s.ink_w / s.ink_h + canopy::kStatusSp; }
     const bool bar_on = rec_on || icons_w > 0;
     const float bar_w = rec_on ? icons_w + rec_w : std::max(0.0f, icons_w - canopy::kStatusSp);
+    // The group keeps its place without a state and the state moves out past
+    // it (as hud/hud_canopy.cpp): REC and the icons stay put, armed or not.
+    if (!p.state.empty() && bar_on) state_x += bar_w + 24;
     const float rec_b = p.state.empty() ? state_x - 8 + bar_w + 18 : state_x - 8 - 6;
     const float rec_a = std::max(0.0f, rec_b - bar_w - 18), bar_x = rec_a + 8, rec_x = bar_x + icons_w;
     // The arm wipe on the left word (ui/canopy.hpp, as hud/hud_canopy.cpp): the
