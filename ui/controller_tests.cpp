@@ -188,6 +188,15 @@ int main() {
             check(stopped.update(200, 1, true, false, "") == A::None && stopped.file().empty() &&
                   stopped.update(300, 1, true, true, "c.mp4") == A::None && stopped.update(400, 0, true, true, "c.mp4") == A::None &&
                   stopped.update(5000, 0, true, true, "c.mp4") == A::None, "Stopped with REC, the next one is the pilot's");
+            RecordOnArm split;   // the stream's sets changed: the recording goes on in a new file
+            split.update(0, 1, true, false, ""); split.update(100, 1, true, true, "s1.mp4");
+            check(split.update(200, 1, true, true, "s2.mp4") == A::None && split.file() == "s2.mp4" &&
+                  split.update(300, 0, true, true, "s2.mp4") == A::None && split.update(3300, 0, true, true, "s2.mp4") == A::Stop,
+                  "A split recording is still ours: its new file stops 3 s after the disarm");
+            RecordOnArm split_after;   // split after the disarm, in the 3 s
+            split_after.update(0, 1, true, false, ""); split_after.update(100, 1, true, true, "t1.mp4"); split_after.update(200, 0, true, true, "t1.mp4");
+            check(split_after.update(1000, 0, true, true, "t2.mp4") == A::None && split_after.update(3200, 0, true, true, "t2.mp4") == A::Stop,
+                  "Split in the 3 s after the disarm: the new file stops");
             RecordOnArm failed;   // the recorder would not start
             failed.update(0, 1, true, false, "");
             check(failed.update(2500, 1, true, false, "") == A::None && failed.update(2600, 1, true, true, "d.mp4") == A::None &&
@@ -384,6 +393,85 @@ int main() {
             check(c.hud_data(now).panels[0].supply_alert == 1, "a low supply in amber");
             m.supply_warning = false;
             check(c.hud_data(now).panels[0].supply_alert == 0, "Receiver Battery's SCREEN off: the supply uncoloured");
+        }
+        {
+            // The gallery's strip (ui/gallery_strip), as the VRX Pro's: the
+            // recordings oldest to newest, the live tile, STATS.
+            // Each key goes straight to its view: no motion on these receivers.
+            Model m; Controller c(m);
+            std::vector<std::string> asked;
+            c.apply_receiver = [&](const std::string& id, int) { asked.push_back(id); return std::string(); };
+            m.backend.recordings = {{"c.mp4", 3}, {"b.mp4", 2}, {"a.mp4", 1}};   // newest first, as the card lists them
+            c.set_scene(SceneMode::GalleryBrowse);
+            const auto at_rest = [&] { const auto p = m.gallery_place(); return p.k == 1 && p.scroll == float(m.gallery_selected) && p.gap == 0; };
+            check(m.gallery_selected == 3 && m.gallery_tile == Model::GalleryTile::Live && at_rest(),
+                  "the strip opens on the live tile, already in place");
+            c.key(Key::Left);
+            check(m.gallery_selected == 2 && m.gallery_selected_name == "c.mp4" && at_rest(), "left of the live tile: the newest recording, at once");
+            for (int i = 0; i < 5; ++i) c.key(Key::Left);
+            check(m.gallery_selected == 0 && m.gallery_selected_name == "a.mp4", "the oldest at the left end");
+            for (int i = 0; i < 9; ++i) c.key(Key::Right);
+            check(m.gallery_selected == 4 && m.gallery_tile == Model::GalleryTile::Stats, "STATS at the right end");
+            c.key(Key::Down);
+            check(asked.empty() && m.gallery_action_name.empty(), "STATS: nothing to delete");
+            c.key(Key::Enter);
+            check(m.stats_open && m.scene == SceneMode::GalleryBrowse && m.stats_window == 2, "OK on STATS opens the stats page, 10 s");
+            c.key(Key::Up); c.key(Key::Right);
+            check(m.stats_open && m.stats_window == 1 && m.gallery_selected == 4, "the page has the keys: up closer in, the strip stays");
+            c.key(Key::Back);
+            check(!m.stats_open && m.scene == SceneMode::GalleryBrowse && m.gallery_tile == Model::GalleryTile::Stats,
+                  "Back: the strip again, on STATS");
+            c.key(Key::Left); c.key(Key::Down);
+            check(m.gallery_action_name.empty(), "the live tile has no actions");
+            c.key(Key::Left); c.key(Key::Down);
+            check(m.gallery_action_name == "c.mp4" && m.gallery_action == RecordingAction::Export, "Down on a recording opens its actions");
+            c.key(Key::Back);
+            check(m.gallery_action_name.empty() && m.scene == SceneMode::GalleryBrowse, "Back closes them, the strip stays");
+            c.key(Key::Enter);
+            check(m.scene == SceneMode::GalleryPlayback && asked.back() == "play:c.mp4", "OK plays it");
+            c.key(Key::Back);
+            check(m.scene == SceneMode::GalleryBrowse && m.gallery_selected == 2 && at_rest(),
+                  "Back from playback: the strip, on the same recording");
+            // A recording saved meanwhile: it goes in left of the live tile; the selection stays.
+            m.backend.recordings.insert(m.backend.recordings.begin(), {"d.mp4", 4});
+            c.gallery_listed();
+            check(m.gallery_selected == 2 && m.gallery_selected_name == "c.mp4" && at_rest(),
+                  "a new recording leaves the selection where it was");
+            c.key(Key::Right); c.key(Key::Right);
+            check(m.gallery_tile == Model::GalleryTile::Live && m.gallery_selected == 4, "the live tile moved right");
+            m.backend.recordings.insert(m.backend.recordings.begin(), {"e.mp4", 5});
+            c.gallery_listed();
+            check(m.gallery_selected == 5 && at_rest(), "on the live tile it stays on it");
+            // Deleted (here or elsewhere): the next newer one takes its place.
+            for (int i = 0; i < 4; ++i) c.key(Key::Left);
+            check(m.gallery_selected_name == "b.mp4", "b selected");
+            m.backend.recordings.erase(m.backend.recordings.begin() + 3);
+            c.gallery_listed();
+            check(m.gallery_selected == 1 && m.gallery_selected_name == "c.mp4" && at_rest(),
+                  "a deleted recording's place goes to the next newer, at once");
+            c.key(Key::Back);
+            check(m.scene == SceneMode::Live && m.hud_visible(), "Back: the live picture and its HUD, at once");
+            c.set_scene(SceneMode::GalleryBrowse); c.key(Key::Enter);
+            check(m.scene == SceneMode::Live, "OK on the live tile closes too");
+            // An empty card: the live and STATS tiles only.
+            m.backend.recordings.clear(); c.set_scene(SceneMode::GalleryBrowse);
+            check(m.gallery_selected == 0 && m.gallery_tiles() == 2, "no recordings: live and STATS");
+            c.key(Key::Left); c.key(Key::Record);
+            check(m.gallery_selected == 0 && m.gallery_action_name.empty(), "nothing left of it, no actions");
+            // The shared geometry: the selected tile in the middle, the live
+            // one filling the screen at k = 0, its neighbours 66% apart.
+            const gallery::Rect full{960, 540, 1920, 1080};
+            gallery::Place p; p.scroll = 3; p.sel = 3; p.k = 1;
+            const auto mid = gallery::tile_rect(p, 3, true, 1920, 1080, full);
+            const auto left = gallery::tile_rect(p, 2, false, 1920, 1080, full);
+            check(std::fabs(mid.x - 960) < 0.01f && std::fabs(mid.w - 1152) < 0.01f && std::fabs(mid.y - 453.6f) < 0.01f &&
+                  std::fabs(left.x - (960 - 1267.2f)) < 0.01f, "tiles 60% wide, 66% apart, centred at 42%");
+            p.k = 0;
+            const auto whole = gallery::tile_rect(p, 3, true, 1920, 1080, full);
+            check(whole.w == 1920 && whole.h == 1080 && whole.x == 960, "the live tile is the whole picture at k = 0");
+            check(gallery::stamp_label("fpvOS_20261003_164012.mp4") == "2026-10-03  16:40:12" &&
+                  gallery::stamp_label("clip.mp4").empty() && gallery::duration_label(67) == "1:07" &&
+                  gallery::duration_label(3723) == "1:02:03" && gallery::size_label(43u << 20) == "43 MB", "the tiles' words");
         }
         std::puts("PASS: rows applied on OK or as they are stepped, and a receiver's own controls");
         return 0;

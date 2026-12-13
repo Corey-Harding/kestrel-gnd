@@ -106,13 +106,21 @@ void View::update_stats(uint64_t now) {
 }
 
 void View::draw_stats(lv_layer_t* layer) {
+    draw_stats_page(layer, stats_view_.get(), stats_figures_.get(), 0, 0, float(width_), float(height_), nullptr);
+}
+
+// The page in the box bx, by, bw x bh (the screen, or the strip's STATS tile).
+// live: what goes in the live picture's slot - null on the screen, where the
+// slot is a hole onto the video plane; in the tile, the sampled live picture.
+void View::draw_stats_page(lv_layer_t* layer, const StatsView* view, const StatsView* figures, float bx, float by, float bw,
+                           float bh, const Picture* live) {
     const auto& theme = hud_theme_at(model_.theme);
     const float* ink = theme.text;
     const float* quiet = theme.quiet;
     const float* data = theme.data;
     const float panel[3] = { theme.ground[0] * 0.45f, theme.ground[1] * 0.45f, theme.ground[2] * 0.45f };
-    // The box over the screen: 680 wide, centred.
-    const float m = width_ / 680.0f, ox = 0, oy = (height_ - 383.0f * m) * 0.5f, fs = m * 0.8f;
+    // The VRX Pro's 680 x 383 box over ours: as wide, centred.
+    const float m = bw / 680.0f, ox = bx, oy = by + (bh - 383.0f * m) * 0.5f, fs = m * 0.8f;
     auto X = [&](float a) { return ox + a * m; };
     auto Yd = [&](float a) { return oy + a * m; };
     // align: 0 from x, 1 centred on it, 2 ending at it (the VRX Pro's)
@@ -132,14 +140,30 @@ void View::draw_stats(lv_layer_t* layer) {
 
     // The page, with the live picture's slot cut out of it.
     const float pipx = 464, pipy = 10, pipw = 208, piph = 117;
-    fill(layer, 0, 0, X(pipx), float(height_), panel, 1);
-    fill(layer, X(pipx), 0, pipw * m, Yd(pipy), panel, 1);
-    fill(layer, X(pipx), Yd(pipy + piph), pipw * m, float(height_) - Yd(pipy + piph), panel, 1);
-    fill(layer, X(pipx + pipw), 0, float(width_) - X(pipx + pipw), float(height_), panel, 1);
+    fill(layer, bx, by, X(pipx) - bx, bh, panel, 1);
+    fill(layer, X(pipx), by, pipw * m, Yd(pipy) - by, panel, 1);
+    fill(layer, X(pipx), Yd(pipy + piph), pipw * m, by + bh - Yd(pipy + piph), panel, 1);
+    fill(layer, X(pipx + pipw), by, bx + bw - X(pipx + pipw), bh, panel, 1);
+    if (live && live->image && live->image->width > 0 && live->image->height > 0) {
+        // The sampled live picture, as large as fits the slot, centred.
+        const float iw = float(live->image->width), ih = float(live->image->height);
+        const float s = std::min(pipw * m / iw, piph * m / ih);
+        lv_draw_image_dsc_t d;
+        lv_draw_image_dsc_init(&d);
+        d.src = &live->dsc;
+        d.scale_x = d.scale_y = std::max(1, int(std::lround(s * LV_SCALE_NONE)));
+        d.pivot = { 0, 0 };
+        d.antialias = 1;
+        const int x = int(std::lround(X(pipx + pipw * 0.5f) - iw * s * 0.5f)), y = int(std::lround(Yd(pipy + piph * 0.5f) - ih * s * 0.5f));
+        const lv_area_t area{ x, y, x + live->image->width - 1, y + live->image->height - 1 };
+        lv_draw_image(layer, &d, &area);
+    } else if (live) {
+        fill(layer, X(pipx), Yd(pipy), pipw * m, piph * m, kDark, 1);
+    }
     ring(layer, X(pipx), Yd(pipy), pipw * m, piph * m, 3 * m, theme.accent, 1);
     {
         // LIVE while pictures come (any shown in the last two seconds), else LAST FRAME (the VRX Pro's).
-        const bool fresh = stats_view_ && stats_view_->fps_now > 0;
+        const bool fresh = view && view->fps_now > 0;
         const std::string live = fresh ? "LIVE" : "LAST FRAME";
         const float fp = 8 * m, w = tw(live, fp) + fp;
         fill(layer, X(pipx + 4), Yd(pipy + 4), w, fp * 1.5f, fresh ? theme.accent : quiet, 0.95f);
@@ -152,8 +176,8 @@ void View::draw_stats(lv_layer_t* layer) {
             text(mode, X(pipx + pipw - 4) - mw + fp * 0.5f, Yd(pipy + 4) + fp * 1.12f, fp, 0, theme.ground);
         }
     }
-    const StatsView* v = stats_view_.get();
-    const StatsView* sh = stats_figures_ ? stats_figures_.get() : v;
+    const StatsView* v = view;
+    const StatsView* sh = figures ? figures : v;
     if (!v || !sh) {
         text("STATS", X(kx0), Yd(40), 16 * fs, 0, ink);
         text("Waiting for the first pictures", X(kx0), Yd(62), 10 * fs, 0, quiet);

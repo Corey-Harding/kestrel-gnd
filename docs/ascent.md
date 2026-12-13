@@ -209,8 +209,28 @@ decoder and display information from the composition root.
 The idle still, two-color wordmark, picker labels, panel bounds and animation,
 selection ring, expanded values and wrapped help use the original geometry.
 The video-acquisition caption is currently simpler than the original signal-lock
-animation. Idle video/warp, gallery/statistics and the channel page are not yet
-ported. Those require further UI and backend work; this is not full VRX Pro
+animation. Idle video/warp is not yet ported.
+
+The gallery is the VRX Pro's strip (`ui/gallery_strip`, the same geometry,
+without its motion: each key goes straight to its view, as the UI is drawn on
+the CPU): Back on the live picture opens it on the live tile, the recordings
+oldest to newest on its left, STATS on its right. A receiver with no clock (the
+SteadyDigital: the time reads as 1970 after every boot) names each recording
+with a number that only grows as well, `fpvOS_<time>_nNNNNNN.mp4`, kept in
+`.recording-number` in the recordings folder and never below the highest on the
+card; the gallery and the card's clean-up order those by it, and its label is
+`RECORDING N`, not a date that is only time since a boot. The display only shows video
+full screen, so the live tile is one picture of the decoded video, taken at
+480x270 on the thumbnail worker (`dvr::Thumbnails::want_live`) as the strip
+opens and held still while it is up; the VRX Pro moves its video plane into the
+tile instead. The decoder's own scaler could write the video at the tile, but its
+size is fixed per stream: each way takes a new decoder and keyframe, ~1.6 s on
+the SteadyDigital, and strips (each its own decoder) are not scaled yet. The STATS tile holds a
+still of the stats page: one view built as the strip opens (`backend.stats_still`,
+the live picture as it was then in its slot), drawn once - the tile does not
+move; OK opens the page itself (HUD > Stats), which does, and Back makes a new
+still. Down or REC on a
+recording opens its actions (export with HUD, delete). Those require further UI and backend work; this is not full VRX Pro
 feature parity.
 
 For repeatable visual review, the host-built tool writes 1080p PAM screenshots

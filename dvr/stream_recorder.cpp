@@ -1,6 +1,7 @@
 #include "stream_recorder.hpp"
 #include "camera_track.hpp"
 #include "dvr_recover.hpp"
+#include "dvr_library.hpp"
 #include "param_sets.hpp"
 #include "writer.hpp"
 #include "third_party/minimp4.h"
@@ -179,8 +180,14 @@ void StreamRecorder::run() {
         if(uint64_t(space.f_bavail)*space.f_frsize<(64u<<20)) throw std::runtime_error("Less than 64 MiB recording space remains");
         std::time_t wall=std::time(nullptr);std::tm tm{};localtime_r(&wall,&tm);
         char stamp[32];std::strftime(stamp,sizeof(stamp),"%Y%m%d_%H%M%S",&tm);
+        // No clock: the time is since this boot, and a number that only grows
+        // keeps the gallery's order across boots (dvr_lib::next_number).
+        std::string numbered;
+        if(dvr_lib::clock_unset(int64_t(wall))) {
+            char n[24];std::snprintf(n,sizeof(n),"_n%06lld",(long long)dvr_lib::next_number(directory_));numbered=n;
+        }
         for(int suffix=0;suffix<1000;++suffix) {
-            file=directory_+"/fpvOS_"+stamp+(suffix?"_"+std::to_string(suffix):"")+".mp4";
+            file=directory_+"/fpvOS_"+stamp+(suffix?"_"+std::to_string(suffix):"")+numbered+".mp4";
             fd=open(file.c_str(),O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0644);
             if(fd>=0 || errno!=EEXIST) break;
         }

@@ -335,7 +335,8 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             void queue_frame(std::shared_ptr<DecodedUnit> frame) override {
                 decoded_pts=uint64_t(frame->pts)+1;
                 if(uint64_t(frame->pts)<playback_floor.load())return;
-                thumbnails.capture(frame);screen->queue_frame(std::move(frame));
+                thumbnails.capture(frame);thumbnails.live_frame(frame,kestrel_ui::monotonic_us());
+                screen->queue_frame(std::move(frame));
             }
             void request_flush() override {screen->request_flush();decoded_pts=0;}
         };
@@ -665,6 +666,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         // A mode on trial asks in the middle of the screen (below), menu shut.
         uint64_t drawn = 0, frame_deadline=start;
         bool was_browsing=false,was_gallery=false; int recording_listed=0;
+        std::shared_ptr<const media::Thumbnail> live_tile_frozen; bool live_tile_sampling=false;
         std::string recording_listed_file;
         int previous_bind = gnd::BIND_IDLE;
         std::string recording_error,telemetry_error,thumbnail_session,unsupported_video,held_notice;
@@ -809,18 +811,36 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             // HUD > Stats: the pictures shown, always (the page opens on the
             // last three minutes); its view only while it is open.
             stats.take(*receiver.screen, state, radio_model.air_radio(), now);
-            if (model.stats_open) {
+            auto stats_view = [&] {
                 const auto &t = model.backend.vrx;
                 const float vrx_c = t.cpu_temperature_x100 != kestrel_ui::Telemetry::unavailable ? t.cpu_temperature_x100 / 100.0f : -1;
                 const float vtx_c = model.backend.link.vtx_temperature_valid ? model.backend.link.vtx_temperature_c : -1;
-                if (auto view = stats.view(model.stats_window, now, *receiver.screen, state,
-                                           radio_model.air_radio().state().resend_known, vtx_c, vrx_c)) {
+                return stats.view(model.stats_window, now, *receiver.screen, state,
+                                  radio_model.air_radio().state().resend_known, vtx_c, vrx_c);
+            };
+            if (model.stats_open) {
+                model.backend.stats_still.reset();
+                if (auto view = stats_view()) {
                     model.backend.stats = std::move(view);
                     ++model.backend.stats_revision;
                 }
-            } else if (model.backend.stats) {
-                model.backend.stats.reset();
-                stats.closed();
+            } else {
+                if (model.backend.stats) {
+                    model.backend.stats.reset();
+                    stats.closed();
+                }
+                // The strip's STATS tile: one view as the strip opens, held still
+                // (the page itself moves; this tile is drawn once).
+                if (model.scene == kestrel_ui::SceneMode::GalleryBrowse) {
+                    if (!model.backend.stats_still)
+                        if (auto view = stats_view()) {
+                            model.backend.stats_still = std::move(view);
+                            ++model.backend.stats_still_revision;
+                            stats.closed();
+                        }
+                } else if (model.backend.stats_still) {
+                    model.backend.stats_still.reset();
+                }
             }
             auto &telemetry = model.backend.vrx;
             // Video buffers a stall or a relink filled go back to the kernel
@@ -946,8 +966,11 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 const auto deletion_revision=playback.deletion_revision;
                 playback=player.state();playback_checked=now;
                 model.backend.recordings.clear();
-                for(const auto& clip:playback.recordings)model.backend.recordings.push_back({clip.name,clip.size});
-                model.gallery_selected=std::clamp(model.gallery_selected,0,std::max(0,int(playback.recordings.size())-1));
+                for(size_t i=0;i<playback.recordings.size();++i) {
+                    const auto& clip=playback.recordings[i];
+                    model.backend.recordings.push_back({clip.name,clip.size,nullptr,i<playback.durations.size()?playback.durations[i]:0.0});
+                }
+                controller.gallery_listed();
                 if(playback.deletion_revision!=deletion_revision && model.scene==kestrel_ui::SceneMode::GalleryBrowse)
                     model.feedback=playback.deletion_message;
                 if(was_busy && !playback.busy && model.scene==kestrel_ui::SceneMode::GalleryPlayback) {
@@ -981,11 +1004,36 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 if(!thumbnail_id.empty())thumbnails.arm(std::filesystem::path(recording.file).filename().string(),now);
             }
             if(model.scene==kestrel_ui::SceneMode::GalleryBrowse) {
-                const int first=std::max(0,model.gallery_selected)/6*6;
-                for(int i=0;i<int(model.backend.recordings.size());++i) {
-                    auto& clip=model.backend.recordings[i];
-                    clip.thumbnail=i>=first && i<first+6?thumbnails.get(clip.name,320*ui_h/1080,180*ui_h/1080):nullptr;
+                // The strip's previews: the tiles on the screen and one more
+                // either side (at most five), at their saved size - the view scales
+                // them to the tile.
+                const float scroll=float(model.gallery_selected);
+                for(int tile=0;tile<model.gallery_live();++tile) {
+                    auto& clip=model.backend.recordings[size_t(model.gallery_live()-1-tile)];
+                    clip.thumbnail=std::fabs(float(tile)-scroll)<2.2f?thumbnails.get(clip.name,320,180):nullptr;
                 }
+            }
+            // The live tile: one picture of the live video, the first decoded
+            // after the strip opens, held still while it is up (sampling it
+            // on goes on the CPU, and the decoder's scaler needs a new decoder
+            // and keyframe each way, ~1.6 s). Not under the stats page, whose
+            // live picture is the video itself; Back from it takes a new one.
+            {
+                const bool want=model.scene==kestrel_ui::SceneMode::GalleryBrowse && !playback.busy && !model.stats_open;
+                if(!want) {
+                    if(live_tile_frozen || live_tile_sampling) thumbnails.want_live(false);
+                    live_tile_frozen=nullptr;live_tile_sampling=false;model.backend.live_picture_us=0;
+                } else if(!live_tile_frozen) {
+                    // want_live(false) dropped the last session's picture: what
+                    // comes now was decoded since the strip opened.
+                    if(!live_tile_sampling) {thumbnails.want_live(true,480*ui_h/1080,270*ui_h/1080);live_tile_sampling=true;}
+                    uint64_t at=0;
+                    if(auto p=thumbnails.live(&at)) {
+                        live_tile_frozen=p;model.backend.live_picture_us=at;
+                        thumbnails.want_live(false);live_tile_sampling=false;
+                    }
+                }
+                model.backend.live_picture=live_tile_frozen;
             }
             // The gallery closed: its decoded previews (up to 12 at 320x180
             // ARGB) go, not only at the next capture.

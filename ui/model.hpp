@@ -9,6 +9,7 @@
 #include "ui/video_reveal.hpp"
 #include "ui/menu_caps.hpp"
 #include "ui/prompt.hpp"
+#include "ui/gallery_strip.hpp"
 #include "system/gnd/link_range.hpp"
 #include <string>
 #include <vector>
@@ -122,7 +123,29 @@ public:
     static constexpr int kChannelAuto = 0;
     int channel_mhz = 0;
     uint64_t channel_refused_us = 0;   // AUTO asked for where not offered (said for 3 s)
-    int gallery_selected=0;
+    // The gallery (Back on the live picture): ui/gallery_strip's strip, as
+    // the VRX Pro's, without its motion. Its tiles: the recordings oldest to newest (0 .. n-1;
+    // backend.recordings holds them newest first), the live picture (n), STATS
+    // (n+1). The selection is kept by what it is on, so a new listing of the
+    // card (a recording saved, one deleted) leaves it there.
+    enum class GalleryTile { Recording, Live, Stats };
+    GalleryTile gallery_tile = GalleryTile::Live;
+    std::string gallery_selected_name;   // the recording selected (GalleryTile::Recording)
+    int gallery_selected=0;              // its tile
+    int gallery_live() const { return int(backend.recordings.size()); }
+    int gallery_tiles() const { return gallery_live() + 2; }
+    // The recording on tile `tile`, or none (the live or STATS tile).
+    const BackendState::Recording* gallery_clip(int tile) const {
+        const int n = gallery_live();
+        return tile >= 0 && tile < n ? &backend.recordings[size_t(n - 1 - tile)] : nullptr;
+    }
+    // Where the strip is: always at rest on the selection. These receivers
+    // draw the UI on the CPU, where the VRX Pro's eased motion redrew the
+    // whole screen every frame; each key goes straight to its view.
+    gallery::Place gallery_place() const {
+        gallery::Place p; p.scroll = float(gallery_selected); p.k = 1; p.sel = gallery_selected;
+        return p;
+    }
     std::string gallery_action_name; // pinned when REC opens the actions menu
     RecordingAction gallery_action = RecordingAction::Export;
     bool recording_export_available() const {

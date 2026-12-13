@@ -241,7 +241,7 @@ void View::apply_scale() {
     gallery_signature_.clear();
     lv_obj_invalidate(screen_);
 }
-View::~View() { for(auto& image:thumbnail_images_){lv_image_cache_drop(&image);lv_image_header_cache_drop(&image);} lv_obj_delete(capture_screen_);lv_obj_clean(screen_); drop_menu_snapshot(); }
+View::~View() { drop_scaled(true); for(auto& [name,p]:thumbnails_) set_picture(p,nullptr); set_picture(live_picture_,nullptr); set_picture(stats_tile_live_,nullptr); lv_obj_delete(capture_screen_);lv_obj_clean(screen_); drop_menu_snapshot(); }
 void View::draw_edge(lv_layer_t* layer, int side) {
     if (!edge_opacity_) return;
     lv_draw_image_dsc_t d; lv_draw_image_dsc_init(&d);
@@ -600,9 +600,224 @@ void View::draw_status(lv_layer_t* layer) {
     const float cpx = px * 0.52f, cby = baseline + px * 0.62f;
     shadowed(bind.sub, (width_ - text_.canvas_advance(bind.sub, cpx)) / 2 + title_dx_, cby, cpx, theme.quiet, 0.9f);
 }
+void View::set_picture(Picture& p,std::shared_ptr<const media::Thumbnail> image,bool opaque) {
+    if(p.image){lv_image_cache_drop(&p.dsc);lv_image_header_cache_drop(&p.dsc);}
+    p.image=std::move(image);p.dsc={};
+    if(!p.image)return;
+    auto& d=p.dsc;
+    d.header.magic=LV_IMAGE_HEADER_MAGIC;d.header.cf=opaque?LV_COLOR_FORMAT_XRGB8888:LV_COLOR_FORMAT_ARGB8888;
+    d.header.w=p.image->width;d.header.h=p.image->height;d.header.stride=p.image->width*4;
+    d.data_size=p.image->argb.size()*4;d.data=reinterpret_cast<const uint8_t*>(p.image->argb.data());
+}
+// Bilinear, from the picture's pixel centres, once per picture and size: two
+// channels a multiply (0x00ff00ff lanes), each source row's horizontal pass
+// done once and kept while the rows below still blend from it.
+static std::shared_ptr<const media::Thumbnail> scale_picture(const media::Thumbnail& in,int w,int h) {
+    auto out=std::make_shared<media::Thumbnail>();out->width=w;out->height=h;out->argb.resize(size_t(w)*h);
+    const int iw=in.width,ih=in.height;
+    std::vector<int> x0(w);std::vector<uint32_t> fx(w);
+    for(int x=0;x<w;++x) {
+        const float sx=std::clamp((x+0.5f)*iw/w-0.5f,0.0f,float(iw-1));
+        x0[x]=std::min(int(sx),iw-2<0?0:iw-2);fx[x]=uint32_t(std::lround((sx-x0[x])*256));
+        if(iw==1)fx[x]=0;
+    }
+    auto lerp=[](uint32_t a,uint32_t b,uint32_t f) {   // f of 256 towards b, per byte
+        const uint32_t rb=(((a&0x00ff00ffu)*(256-f)+(b&0x00ff00ffu)*f)>>8)&0x00ff00ffu;
+        const uint32_t ag=((((a>>8)&0x00ff00ffu)*(256-f)+((b>>8)&0x00ff00ffu)*f))&0xff00ff00u;
+        return rb|ag;
+    };
+    std::vector<uint32_t> rows[2]={std::vector<uint32_t>(w),std::vector<uint32_t>(w)};
+    int held[2]={-1,-1};
+    auto row=[&](int sy)->const uint32_t* {   // the source row's horizontal pass
+        for(int k=0;k<2;++k) if(held[k]==sy) return rows[k].data();
+        const int k=held[0]<held[1]?0:1;held[k]=sy;
+        const uint32_t* r=&in.argb[size_t(sy)*iw];uint32_t* o=rows[k].data();
+        const int step=iw>1?1:0;
+        for(int x=0;x<w;++x)o[x]=lerp(r[x0[x]],r[x0[x]+step],fx[x]);
+        return o;
+    };
+    for(int y=0;y<h;++y) {
+        const float sy=std::clamp((y+0.5f)*ih/h-0.5f,0.0f,float(ih-1));
+        const int y0=std::min(int(sy),ih>1?ih-2:0);const uint32_t fy=ih>1?uint32_t(std::lround((sy-y0)*256)):0;
+        const uint32_t* a=row(y0);const uint32_t* b=row(ih>1?y0+1:y0);
+        uint32_t* o=&out->argb[size_t(y)*w];
+        if(fy==0) for(int x=0;x<w;++x)o[x]=a[x]|0xff000000u;
+        else for(int x=0;x<w;++x)o[x]=lerp(a[x],b[x],fy)|0xff000000u;
+    }
+    return out;
+}
+// The size a w x h picture is drawn at in r: as large as fits.
+static void fit_in(float iw,float ih,const gallery::Rect& r,int& w,int& h) {
+    const float s=std::min(r.w/iw,r.h/ih);
+    w=std::max(1,int(std::lround(iw*s)));h=std::max(1,int(std::lround(ih*s)));
+}
+const View::Picture& View::scaled_picture(const Picture& p,int w,int h,bool drawing) {
+    if(drawing)scaled_drawn_=true;
+    for(auto& s:scaled_) if(s.from==p.image && s.w==w && s.h==h) {s.used=true;return s.pic;}
+    Scaled s;s.from=p.image;s.w=w;s.h=h;s.used=true;
+    set_picture(s.pic,scale_picture(*p.image,w,h),true);
+    scaled_.push_back(std::move(s));
+    return scaled_.back().pic;
+}
+// Between refreshes only: a draw task may still read a picture until its refresh ends.
+void View::drop_scaled(bool all) {
+    if(!all && !scaled_drawn_)return;   // no redraw since: every one still wanted
+    for(auto it=scaled_.begin();it!=scaled_.end();) {
+        if(all || !it->used) {set_picture(it->pic,nullptr);it=scaled_.erase(it);}
+        else {it->used=false;++it;}
+    }
+    scaled_drawn_=false;
+}
+void View::prescale_neighbours() {
+    const auto base=model_.gallery_place();
+    const int live_i=model_.gallery_live(),sel=model_.gallery_selected;
+    const gallery::Rect full{width_*0.5f,height_*0.5f,float(width_),float(height_)};
+    for(int i:{sel-1,sel+1}) {
+        const Picture* p=nullptr;
+        if(i==live_i)p=&live_picture_;
+        else if(const auto* clip=model_.gallery_clip(i)) {
+            const auto it=thumbnails_.find(clip->name);
+            if(it!=thumbnails_.end())p=&it->second;
+        }
+        if(!p || !p->image || p->image->width<1 || p->image->height<1)continue;
+        auto place=base;place.scroll=float(i);place.sel=i;
+        int w,h;fit_in(float(p->image->width),float(p->image->height),gallery::tile_rect(place,i,i==live_i,width_,height_,full),w,h);
+        scaled_picture(*p,w,h,false);
+    }
+}
+void View::draw_strip(lv_layer_t* layer) {
+    // The VRX Pro's strip (hud/osd_gallery.cpp), from the same geometry
+    // (ui/gallery_strip), at rest - no motion between views: the recordings
+    // oldest to newest, the live tile, then STATS. Its words follow UI Scaling (uw), its tiles keep their
+    // size (u). The live tile is not the video itself, which these receivers'
+    // display only shows full screen: it is a picture sampled from it a few
+    // times a second.
+    const auto& theme=hud_theme_at(model_.theme);
+    const float u=height_/1080.0f,uw=unit();
+    const float W=float(width_),H=float(height_);
+    const auto place=model_.gallery_place();
+    const float k=place.k;
+    const int live_i=model_.gallery_live(),stats_i=live_i+1,sel=model_.gallery_selected;
+    const gallery::Rect full{W*0.5f,H*0.5f,W,H};
+    const float tile_bg[3]={theme.ground[0]*0.55f,theme.ground[1]*0.55f,theme.ground[2]*0.55f};
+    // align: 0 left, 1 centre, 2 right of x; y is where the letters sit.
+    auto text=[&](const std::string& str,float x,float baseline,float px,int align,const float* rgb,float a) {
+        if(str.empty() || a<=0.003f)return;
+        const float w=text_.canvas_advance(str,px);
+        text_.canvas(layer,str,align==1?x-w*0.5f:align==2?x-w:x,baseline,px,false,rgb,std::min(1.0f,a));
+    };
+    auto fill=[&](float x,float y,float w,float h,const float* rgb,float a) {
+        const int x0=int(std::lround(x)),y0=int(std::lround(y)),x1=int(std::lround(x+w)),y1=int(std::lround(y+h));
+        if(a>0.003f && x1>x0 && y1>y0)rect(layer,x0,y0,x1-x0,y1-y0,rgb,std::min(1.0f,a));
+    };
+    auto ring=[&](const gallery::Rect& r,float t,const float* rgb,float a) {
+        const float x=r.x-r.w*0.5f,y=r.y-r.h*0.5f;
+        fill(x-t,y-t,r.w+2*t,t,rgb,a);fill(x-t,y+r.h,r.w+2*t,t,rgb,a);
+        fill(x-t,y,t,r.h,rgb,a);fill(x+r.w,y,t,r.h,rgb,a);
+    };
+    auto pill=[&](const std::string& str,float x,float y,float px,const float* bg,float bg_a,const float* fg,float a) {
+        const float pad=0.5f*px,w=text_.canvas_advance(str,px)+2*pad,h=px*1.7f;
+        fill(x,y,w,h,bg,bg_a*a);
+        text(str,x+pad,y+h*0.5f+px*0.36f,px,0,fg,a);
+        return w;
+    };
+    // A picture as large as fits in r, centred: a copy scaled once to that
+    // size (scaled_picture), drawn as it is.
+    auto picture=[&](const Picture& p,const gallery::Rect& r,float a) {
+        if(!p.image || p.image->width<1 || p.image->height<1 || a<=0.003f)return;
+        int w,h;fit_in(float(p.image->width),float(p.image->height),r,w,h);
+        const Picture& q=scaled_picture(p,w,h);
+        lv_draw_image_dsc_t d;lv_draw_image_dsc_init(&d);d.src=&q.dsc;d.opa=opacity(a);
+        const int x=int(std::lround(r.x-w*0.5f)),y=int(std::lround(r.y-h*0.5f));
+        const lv_area_t area{x,y,x+w-1,y+h-1};
+        lv_draw_image(layer,&d,&area);
+    };
+    auto on_screen=[&](const gallery::Rect& r){return r.x+r.w*0.5f>=0 && r.x-r.w*0.5f<=W;};
+
+    // ---- backdrop: fades in as the picture shrinks ----
+    fill(0,0,W,H,theme.ground,std::min(1.0f,k*1.4f));
+
+    // ---- the recordings ----
+    auto draw_clip=[&](int i) {
+        const auto* clip=model_.gallery_clip(i);
+        const auto r=gallery::tile_rect(place,i,false,width_,height_,full);
+        const float a=k*gallery::tile_alpha(place.scroll,i);
+        if(!clip || !on_screen(r) || a<=0.003f)return;
+        const float x=r.x-r.w*0.5f,y=r.y-r.h*0.5f;
+        fill(x,y,r.w,r.h,tile_bg,a);
+        const auto thumb=thumbnails_.find(clip->name);
+        if(thumb!=thumbnails_.end() && thumb->second.image) picture(thumb->second,r,a);
+        else text("NO PREVIEW YET",r.x,r.y+5*u,22*u*(r.w/(0.6f*W))*1.4f,1,theme.quiet,a);
+        // its length (its size if that is not known), bottom right
+        const std::string d=clip->duration_s>0?gallery::duration_label(clip->duration_s):gallery::size_label(clip->bytes);
+        const float fs=22*uw,pw=text_.canvas_advance(d,fs)+fs;
+        fill(x+r.w-pw-8*uw,y+r.h-fs*1.7f-8*uw,pw,fs*1.7f,theme.ground,0.8f*a);
+        text(d,x+r.w-pw*0.5f-8*uw,y+r.h-8*uw-fs*0.55f,fs,1,theme.text,a);
+        if(i==sel)ring(r,4*uw,theme.accent,a);
+    };
+    for(int i=0;i<live_i;++i) if(i!=sel)draw_clip(i);
+    if(sel<live_i)draw_clip(sel);
+
+    // ---- STATS ----
+    {
+        const auto r=gallery::tile_rect(place,stats_i,false,width_,height_,full);
+        const float a=k*gallery::tile_alpha(place.scroll,stats_i);
+        if(on_screen(r) && a>0.003f) {
+            const float x=r.x-r.w*0.5f,y=r.y-r.h*0.5f;
+            fill(x,y,r.w,r.h,tile_bg,a);
+            if(stats_tile_view_) {
+                // The stats page as the strip opened, still (OK opens it, moving);
+                // dimmed as a neighbour by the ground over it.
+                draw_stats_page(layer,stats_tile_view_.get(),stats_tile_view_.get(),x,y,r.w,r.h,&stats_tile_live_);
+                if(a<0.997f)fill(x,y,r.w,r.h,theme.ground,1-a);
+            } else text("STATS",r.x,r.y+16*u,48*u,1,theme.quiet,a);
+            if(sel==stats_i)ring(r,4*uw,theme.accent,a);
+        }
+    }
+
+    // ---- the live tile ----
+    {
+        const auto r=gallery::tile_rect(place,live_i,true,width_,height_,full);
+        const float a=std::min(1.0f,k*1.4f);
+        const bool fresh=model_.backend.media.video_fresh(now_);
+        if(on_screen(r)) {
+            fill(r.x-r.w*0.5f,r.y-r.h*0.5f,r.w,r.h,tile_bg,a);
+            if(live_picture_.image) picture(live_picture_,r,a);
+            else text(fresh?"":"NO VIDEO",r.x,r.y+8*u,30*u*(r.w/(0.6f*W))*1.4f,1,theme.quiet,k);
+            if(sel==live_i)ring(r,4*u,theme.accent,k);
+            if(live_picture_.image)
+                pill(fresh?"LIVE":"LAST FRAME",r.x-r.w*0.5f+8*u,r.y-r.h*0.5f+8*u,22*u,fresh?theme.accent:theme.quiet,0.95f,theme.ground,k);
+        }
+    }
+
+    // ---- words around the strip ----
+    // In once the picture has mostly shrunk away from where they go.
+    const float words_a=std::clamp((k-0.5f)*2.0f,0.0f,1.0f);
+    if(words_a>0.003f) {
+        const float m=48*uw;
+        text("GALLERY",m,70*uw,34*uw,0,theme.text,words_a);
+        std::string l1,l2;
+        if(sel==live_i) {
+            const bool fresh=model_.backend.media.video_fresh(now_);
+            l1="LIVE";l2=fresh?"Receiving video":model_.backend.live_picture?"Video stopped":"No video yet";
+        } else if(sel==stats_i) {
+            l1="STATS";l2="Latency, frame pacing and link, live";
+        } else if(const auto* clip=model_.gallery_clip(sel)) {
+            l1=gallery::stamp_label(clip->name);if(l1.empty())l1=clip->name;
+            l2=(clip->duration_s>0?gallery::duration_label(clip->duration_s)+"  -  ":std::string())+gallery::size_label(clip->bytes);
+        }
+        text(l1,W*0.5f,0.82f*H,fit(l1,40*uw,W-2*m),1,theme.text,words_a);
+        text(l2,W*0.5f,0.82f*H+40*uw,fit(l2,28*uw,W-2*m),1,theme.quiet,words_a);
+        if(model_.backend.recordings.empty())
+            text("NO RECORDINGS YET",W*0.5f,0.82f*H+76*uw,24*uw,1,theme.quiet,words_a);
+        const float cy=0.42f*H;
+        if(sel>0)text("<",0.025f*W,cy+14*uw,52*uw,0,theme.text,words_a);
+        if(sel<model_.gallery_tiles()-1)text(">",0.975f*W,cy+14*uw,52*uw,2,theme.text,words_a);
+    }
+}
 void View::draw_gallery(lv_layer_t* layer) {
     // As the VRX Pro's gallery: its words and controls follow UI Scaling (uw),
-    // its pictures - the grid of previews - keep their size (u). Words are
+    // its pictures - the strip's tiles (draw_strip) - keep their size (u). Words are
     // set smaller where they would run out of their tile or the screen, and
     // a dialog grows with its words only as far as the screen has room.
     const auto& theme=hud_theme_at(model_.theme);const float u=height_/1080.0f,uw=unit();
@@ -631,33 +846,7 @@ void View::draw_gallery(lv_layer_t* layer) {
         else if(!model_.backend.playback_telemetry_error.empty())label("Recorded HUD unavailable",32*u,bar+35*uw,24,theme.accent);
         return;
     }
-    rect(layer,0,0,width_,height_,theme.ground,.95f);
-    label("RECORDINGS",48*u,70*uw,36,theme.accent);
-    const auto& clips=model_.backend.recordings;
-    if(clips.empty())label("No recordings in this folder",48*u,180*u,28,theme.text);
-    const int selected=std::clamp(model_.gallery_selected,0,std::max(0,int(clips.size())-1));
-    const int start=selected/6*6;
-    // The grid sits between the title and the key line, which grow with uw.
-    const float grid_top=std::max(130*u,70*uw+40*u),grid_bottom=std::min(1000*u,height_-80*uw-24*u);
-    const float tile_h=std::min(230*u,(grid_bottom-grid_top-2*35*u)/3),pitch=tile_h+35*u;
-    const int border=std::max(1,int(2*uw));
-    for(int i=start;i<std::min(start+6,int(clips.size()));++i) {
-        const int slot=i-start;const float x=(48+(slot%2)*920)*u,y=grid_top+(slot/2)*pitch;
-        rect(layer,int(x),int(y),int(880*u),int(tile_h),theme.quiet,.12f);
-        if(i==selected)rect(layer,int(x),int(y),int(880*u),int(tile_h),theme.accent,1,border);
-        if(thumbnails_[slot]) {
-            lv_draw_image_dsc_t d;lv_draw_image_dsc_init(&d);d.src=&thumbnail_images_[slot];
-            const auto& image=*thumbnails_[slot];
-            lv_area_t area{int(x+20*u),int(y+25*u),int(x+20*u)+image.width-1,int(y+25*u)+image.height-1};
-            lv_draw_image(layer,&d,&area);
-        } else label("NO PREVIEW",x+40*u,y+tile_h*0.53f,20,theme.quiet,x+345*u);
-        // The words beside the preview share the tile's height.
-        const float tx=x+365*u,tr=x+860*u,line=std::min(tile_h/3.4f,64*uw);
-        label(clips[i].name,tx,y+tile_h*0.27f,19,theme.text,tr);
-        label(std::to_string(clips[i].bytes/(1024*1024))+" MiB",tx,y+tile_h*0.27f+line,23,theme.quiet,tr);
-        label("OK  PLAY",tx,y+tile_h*0.27f+2*line,20,i==selected?theme.accent:theme.quiet,tr);
-    }
-    label("ARROWS  Select     OK  Play     REC  Actions     BACK  Live video",48*u,height_-80*uw,24,theme.text);
+    draw_strip(layer);
     label(model_.feedback,48*u,height_-35*uw,20,theme.quiet);
     // A dialog: designed 1140 wide at 1080p, its contents in its own units
     // (k), centred, as large as the scale asks and the screen allows.
@@ -905,32 +1094,80 @@ void View::update(uint64_t now) {
     // A reloaded artwork has the wordmark centred: put it back where it was.
     if (idle_reloaded && title_dx_) { lv_area_t dirty; idle_.set_title_dx(title_dx_, &dirty); }
     now_ = now;
-    const bool gallery=model_.scene==SceneMode::GalleryBrowse ||
-        (model_.scene==SceneMode::GalleryPlayback && model_.playback_controls_visible);
+    // The stats page opened from the STATS tile is drawn under the gallery:
+    // the strip goes while it is up.
+    const bool gallery=!model_.stats_open && (model_.scene==SceneMode::GalleryBrowse ||
+        (model_.scene==SceneMode::GalleryPlayback && model_.playback_controls_visible));
     hidden(gallery_,!gallery);
-    // Out of the gallery, its six previews go too (the main loop empties
-    // the thumbnail cache then): kept, they held up to 1.4 MB for nothing.
+    if(!gallery) drop_scaled(true);
+    // Out of the gallery, its previews go too (the main loop empties the
+    // thumbnail cache then): kept, they held over a megabyte for nothing.
     // Hidden objects draw nothing, and update() runs between refreshes.
-    if(model_.scene!=SceneMode::GalleryBrowse && model_.scene!=SceneMode::GalleryPlayback)
-        for(int slot=0;slot<6;++slot) if(thumbnails_[slot]) {
-            lv_image_cache_drop(&thumbnail_images_[slot]);lv_image_header_cache_drop(&thumbnail_images_[slot]);
-            thumbnails_[slot].reset();thumbnail_images_[slot]={};
-            lv_obj_invalidate(gallery_);
-        }
+    if(model_.scene!=SceneMode::GalleryBrowse && model_.scene!=SceneMode::GalleryPlayback) {
+        if(!thumbnails_.empty() || live_picture_.image) lv_obj_invalidate(gallery_);
+        for(auto& [name,p]:thumbnails_) set_picture(p,nullptr);
+        thumbnails_.clear(); set_picture(live_picture_,nullptr);
+    }
+    if(model_.scene!=SceneMode::GalleryBrowse || model_.stats_open) {
+        stats_tile_view_.reset(); set_picture(stats_tile_live_,nullptr);
+    }
     if(gallery) {
-        const int first=std::max(0,model_.gallery_selected)/6*6;
-        for(int slot=0;slot<6;++slot) {
-            const auto image=first+slot<int(model_.backend.recordings.size())?model_.backend.recordings[first+slot].thumbnail:nullptr;
-            if(image==thumbnails_[slot])continue;
-            lv_image_cache_drop(&thumbnail_images_[slot]);lv_image_header_cache_drop(&thumbnail_images_[slot]);
-            thumbnails_[slot]=image;auto& d=thumbnail_images_[slot];d={};
-            if(image) {
-                d.header.magic=LV_IMAGE_HEADER_MAGIC;d.header.cf=LV_COLOR_FORMAT_ARGB8888;
-                d.header.w=image->width;d.header.h=image->height;d.header.stride=image->width*4;
-                d.data_size=image->argb.size()*4;d.data=reinterpret_cast<const uint8_t*>(image->argb.data());
-            }
-            lv_obj_invalidate(gallery_);
+        const bool strip=model_.scene==SceneMode::GalleryBrowse;
+        // The previews the main loop holds (the tiles near the screen): the
+        // others go.
+        bool changed=false;
+        // A preview come or gone redraws its own tile only (none off the screen).
+        const gallery::Rect full{width_*0.5f,height_*0.5f,float(width_),float(height_)};
+        auto redraw_tile=[&](const std::string& name) {
+            const auto& recs=model_.backend.recordings;
+            const auto at=std::find_if(recs.begin(),recs.end(),[&](const auto& c){return c.name==name;});
+            if(at==recs.end()){changed=true;return;}
+            const int i=model_.gallery_live()-1-int(at-recs.begin());
+            const auto r=gallery::tile_rect(model_.gallery_place(),i,false,width_,height_,full);
+            const lv_area_t area{std::max(0,int(r.x-r.w*0.5f)-8),std::max(0,int(r.y-r.h*0.5f)-8),
+                                 std::min(width_-1,int(r.x+r.w*0.5f)+8),std::min(height_-1,int(r.y+r.h*0.5f)+8)};
+            if(area.x1<=area.x2 && area.y1<=area.y2) lv_obj_invalidate_area(gallery_,&area);
+        };
+        for(auto it=thumbnails_.begin();it!=thumbnails_.end();) {
+            const auto clip=std::find_if(model_.backend.recordings.begin(),model_.backend.recordings.end(),
+                                         [&](const auto& c){return c.name==it->first;});
+            if(strip && clip!=model_.backend.recordings.end() && clip->thumbnail) {++it;continue;}
+            if(strip)redraw_tile(it->first);else changed=true;
+            set_picture(it->second,nullptr);it=thumbnails_.erase(it);
         }
+        if(strip) for(const auto& clip:model_.backend.recordings) if(clip.thumbnail) {
+            auto& p=thumbnails_[clip.name];
+            if(p.image!=clip.thumbnail) {set_picture(p,clip.thumbnail);redraw_tile(clip.name);}
+        }
+        const auto live=strip?model_.backend.live_picture:nullptr;
+        // The STATS tile's still: a new view takes the live picture as it is
+        // then, and an empty slot the first one to come.
+        if(strip && model_.backend.stats_still!=stats_tile_view_) {
+            stats_tile_view_=model_.backend.stats_still;
+            set_picture(stats_tile_live_,live);changed=true;
+        } else if(strip && stats_tile_view_ && !stats_tile_live_.image && live) {
+            set_picture(stats_tile_live_,live);changed=true;
+        }
+        if(live!=live_picture_.image) {
+            set_picture(live_picture_,live);
+            // Only the live tile, unless the whole strip is drawn anyway.
+            if(!changed) {
+                const auto r=gallery::tile_rect(model_.gallery_place(),model_.gallery_live(),true,width_,height_,
+                                                {width_*0.5f,height_*0.5f,float(width_),float(height_)});
+                const lv_area_t area{std::max(0,int(r.x-r.w*0.5f)-8),std::max(0,int(r.y-r.h*0.5f)-8),
+                                     std::min(width_-1,int(r.x+r.w*0.5f)+8),std::min(height_-1,int(r.y+r.h*0.5f)+8)};
+                if(area.x1<=area.x2 && area.y1<=area.y2) lv_obj_invalidate_area(gallery_,&area);
+            }
+        }
+        if(changed) lv_obj_invalidate(gallery_);
+        // Ahead of the next key, then the copies no redraw or neighbour wants
+        // go. Not in the frame a key moved the selection: that one draws the
+        // move first, the next scales.
+        if(strip) {
+            if(prescaled_for_==model_.gallery_selected)prescale_neighbours();
+            else prescaled_for_=model_.gallery_selected;
+        }
+        drop_scaled(false);
         std::ostringstream signature;
         signature<<int(model_.scene)<<':'<<model_.gallery_selected<<':'<<model_.theme<<':'<<model_.feedback<<':'
             <<model_.backend.export_busy<<':'<<model_.backend.export_percent<<':'<<model_.backend.export_file<<':'<<model_.backend.export_message<<':'
@@ -938,7 +1175,12 @@ void View::update(uint64_t now) {
             <<model_.gallery_delete_name<<':'<<model_.gallery_delete_chosen<<':'
             <<model_.backend.playback_position_us/100000<<':'<<model_.backend.playback_duration_us/1000000<<':'<<model_.backend.playback_seeking<<':'
             <<model_.playback_hud_enabled<<bool(model_.backend.playback_hud)<<model_.backend.playback_telemetry_error<<model_.backend.playback_paused<<':'<<model_.backend.media.playback_id<<':'<<model_.backend.playback_error;
-        if(model_.scene==SceneMode::GalleryBrowse) for(const auto& clip:model_.backend.recordings)signature<<clip.name<<':'<<clip.bytes<<';';
+        if(model_.scene==SceneMode::GalleryBrowse) {
+            for(const auto& clip:model_.backend.recordings)signature<<clip.name<<':'<<clip.bytes<<':'<<int(clip.duration_s)<<';';
+            // The live tile's badge: LIVE or LAST FRAME.
+            signature<<"live:"<<model_.backend.media.video_fresh(now)<<bool(model_.backend.live_picture);
+            signature<<"stats:"<<stats_tile_view_.get()<<':'<<stats_tile_live_.image.get();
+        }
         if(signature.str()!=gallery_signature_) {
             const auto next=signature.str();
             if(model_.scene==SceneMode::GalleryPlayback && gallery_signature_.rfind(std::to_string(int(SceneMode::GalleryPlayback))+":",0)==0) {

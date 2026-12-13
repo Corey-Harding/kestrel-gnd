@@ -102,7 +102,19 @@ void StreamPlayer::run() {
         }
         if(!list && file.empty() && remove.empty())continue;
         const auto recordings=dvr_lib::list_recordings();
-        {std::lock_guard<std::mutex> lock(mutex_);state_.recordings=recordings;++state_.revision;
+        std::vector<double> durations;
+        {
+            std::map<std::pair<std::string,uint64_t>,double> kept;
+            for(const auto& r:recordings) {
+                const std::pair<std::string,uint64_t> key{r.name,r.size};
+                auto at=durations_.find(key);
+                const double d=at!=durations_.end()?at->second:
+                    dvr_lib::ends_with(r.name,".mp4")?std::max(0.0,dvr_lib::mp4_duration(directory_+"/"+r.name)):0.0;
+                kept[key]=d;durations.push_back(d);
+            }
+            durations_.swap(kept);
+        }
+        {std::lock_guard<std::mutex> lock(mutex_);state_.recordings=recordings;state_.durations=durations;++state_.revision;
          if(!remove.empty()) {
              state_.deleting=false;++state_.deletion_revision;
              state_.deletion_message=deletion_error?std::string("Delete failed: ")+strerror(deletion_error):"Recording deleted";

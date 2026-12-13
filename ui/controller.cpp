@@ -96,6 +96,9 @@ int Controller::arm_state(uint64_t now) const {
 }
 void Controller::open_menu() { model_.gallery_action_name.clear(); model_.gallery_delete_name.clear(); model_.menu_open = true; model_.stage = MenuStage::Pick; model_.scene = SceneMode::Live; model_.feedback.clear(); ++model_.menu_version; }
 void Controller::set_scene(SceneMode scene) {
+    // Into the gallery from anywhere but itself: the strip, on the live tile.
+    const bool in_gallery=model_.scene==SceneMode::GalleryBrowse || model_.scene==SceneMode::GalleryPlayback;
+    if(scene==SceneMode::GalleryBrowse && !in_gallery) gallery_select(model_.gallery_live());
     model_.gallery_action_name.clear();model_.gallery_action=RecordingAction::Export;
     model_.gallery_delete_name.clear();model_.gallery_delete_chosen=false;
     if (model_.stage == MenuStage::Edit) cancel_edit();
@@ -108,6 +111,30 @@ void Controller::set_scene(SceneMode scene) {
     model_.stage = MenuStage::Pick;
     model_.feedback.clear(); ++model_.menu_version;
 }
+void Controller::gallery_select(int tile) {
+    auto& m=model_;
+    m.gallery_selected=std::clamp(tile,0,m.gallery_tiles()-1);
+    const auto* clip=m.gallery_clip(m.gallery_selected);
+    m.gallery_tile=clip?Model::GalleryTile::Recording:
+        m.gallery_selected==m.gallery_live()?Model::GalleryTile::Live:Model::GalleryTile::Stats;
+    m.gallery_selected_name=clip?clip->name:std::string();
+}
+void Controller::gallery_listed() {
+    auto& m=model_;
+    const int before=m.gallery_selected;
+    int tile=before;
+    if(m.gallery_tile==Model::GalleryTile::Live) tile=m.gallery_live();
+    else if(m.gallery_tile==Model::GalleryTile::Stats) tile=m.gallery_live()+1;
+    else {
+        const auto& clips=m.backend.recordings;
+        const auto at=std::find_if(clips.begin(),clips.end(),[&](const auto& c){return c.name==m.gallery_selected_name;});
+        if(at!=clips.end()) tile=m.gallery_live()-1-int(at-clips.begin());
+        // Gone (deleted): the next newer one - or the live tile - takes its place.
+        else tile=std::min(before,m.gallery_live());
+    }
+    gallery_select(tile);
+}
+void Controller::close_gallery() { set_scene(SceneMode::Live); }
 bool Controller::live_row(const MenuRow& row) const {
     return row.live || (model_.menu.live_preferences && !model_.backend.controls.count(row.id));
 }
@@ -160,7 +187,9 @@ void Controller::key(Key key, bool repeat) {
         }
         return;
     }
-    if(m.scene==SceneMode::GalleryBrowse || m.scene==SceneMode::GalleryPlayback) {
+    // The stats page opened from the strip's STATS tile takes the keys (below)
+    // until it closes, back to the strip.
+    if(!m.stats_open && (m.scene==SceneMode::GalleryBrowse || m.scene==SceneMode::GalleryPlayback)) {
         if(m.scene==SceneMode::GalleryBrowse && !m.gallery_delete_name.empty()) {
             if(key==Key::Back || key==Key::Menu || key==Key::Record) {
                 m.gallery_delete_name.clear();m.gallery_delete_chosen=false;
@@ -200,7 +229,9 @@ void Controller::key(Key key, bool repeat) {
             }
             return;
         }
-        if(key==Key::Back || key==Key::Menu) {
+        if(key==Key::Back && m.scene==SceneMode::GalleryBrowse) {
+            close_gallery();
+        } else if(key==Key::Back || key==Key::Menu) {
             try {if(m.scene==SceneMode::GalleryPlayback && apply_receiver) apply_receiver("playback_stop",0);}
             catch(const std::exception& e) {m.feedback=e.what();return;}
             set_scene(key==Key::Back && m.scene==SceneMode::GalleryPlayback?SceneMode::GalleryBrowse:SceneMode::Live);
@@ -215,20 +246,25 @@ void Controller::key(Key key, bool repeat) {
             try {if(apply_receiver)apply_receiver("playback_seek",key==Key::Left?-5:5);}
             catch(const std::exception& e) {m.feedback=e.what();}
         } else if(m.scene==SceneMode::GalleryBrowse) {
-            const auto& clips=m.backend.recordings;
-            const int last=std::max(0,int(clips.size())-1);
-            if(key==Key::Up || key==Key::Left) m.gallery_selected=std::clamp(m.gallery_selected-1,0,last);
-            if(key==Key::Down || key==Key::Right) m.gallery_selected=std::clamp(m.gallery_selected+1,0,last);
-            if(key==Key::Record && !clips.empty()) {
-                m.gallery_selected=std::clamp(m.gallery_selected,0,last);
-                m.gallery_action_name=clips[m.gallery_selected].name;
+            // The strip, as the VRX Pro's: left and right walk it, OK plays a
+            // recording, opens the stats page (STATS) or goes back to the
+            // picture (the live tile). Down
+            // or REC on a recording opens its actions, export and delete.
+            gallery_select(m.gallery_selected);
+            const auto* clip=m.gallery_clip(m.gallery_selected);
+            if(key==Key::Left) gallery_select(m.gallery_selected-1);
+            else if(key==Key::Right) gallery_select(m.gallery_selected+1);
+            else if((key==Key::Down || key==Key::Record) && clip && !repeat) {
+                m.gallery_action_name=clip->name;
                 m.gallery_action=RecordingAction::Export;m.feedback.clear();
-            }
-            if(key==Key::Enter && !clips.empty()) {
-                m.gallery_selected=std::clamp(m.gallery_selected,0,last);
+            } else if(key==Key::Enter && m.gallery_tile==Model::GalleryTile::Live) {
+                close_gallery();
+            } else if(key==Key::Enter && m.gallery_tile==Model::GalleryTile::Stats) {
+                m.stats_open=true;++m.menu_version;   // as HUD > Stats does
+            } else if(key==Key::Enter && clip) {
                 try {
                     if(!apply_receiver)throw std::runtime_error("Playback is not connected");
-                    apply_receiver("play:"+clips[m.gallery_selected].name,0);
+                    apply_receiver("play:"+clip->name,0);
                     set_scene(SceneMode::GalleryPlayback);
                 } catch(const std::exception& e) {m.feedback=e.what();}
             }

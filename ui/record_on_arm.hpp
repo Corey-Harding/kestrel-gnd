@@ -6,9 +6,12 @@
 //
 // REC starts at the arming, or at the first word, armed, after a start (the
 // goggles restarted in flight). A recording started so stops 3 s after the
-// disarm, if the aircraft has not armed again by then. One the pilot started
-// is theirs, and one they stopped (or the card ended) stays stopped. The link
-// going quiet (arm -1) stops nothing: that is when a crash is being recorded.
+// disarm, if the aircraft has not armed again by then - whatever file it is in
+// by then: the AR9311s' recorder goes on in a new file when the stream's
+// parameter sets change (an air unit's mode), recording all along. One the
+// pilot started is theirs, and one they stopped (or the card ended: the
+// recorder then stops) stays stopped. The link going quiet (arm -1) stops
+// nothing: that is when a crash is being recorded.
 
 #include <cstdint>
 #include <string>
@@ -34,13 +37,16 @@ public:
             disarm_ms_ = now_ms ? now_ms : 1;
         }
         if (ours_ && action == Action::None) {
-            // Ours is the file the arming opened: once it has one, any other
-            // (REC pressed in between, the card ending it) is not ours to stop.
+            // Ours is the recording the arming started, followed from file to
+            // file while it records: the recorder stopping at all (REC pressed
+            // in between, the card ending it) makes the next one not ours.
             if (file_.empty()) {
                 if (recording && !file.empty()) file_ = file;
                 else if (!recording && now_ms - start_ms_ >= kOpenWithinMs) ours_ = false;   // it never started
-            } else if (!recording || file != file_) {
+            } else if (!recording) {
                 ours_ = false;
+            } else if (!file.empty()) {
+                file_ = file;   // split into a new file, still recording
             }
         }
         if (ours_ && disarm_ms_ && now_ms - disarm_ms_ >= kStopAfterMs) {
@@ -51,7 +57,7 @@ public:
         if (arm >= 0) seen_ = arm;
         return action;
     }
-    // The file a start by arming opened ("" when none is ours).
+    // The file the recording a start by arming opened is in now ("" when none is ours).
     const std::string& file() const { return file_; }
 
 private:

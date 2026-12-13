@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
                 now += 40000;
                 if (model.backend.vrx.connected) model.backend.vrx.stamp_us = now;
                 if (model.backend.video.height) model.backend.video.stamp_us=now;
+                if (model.backend.media.video_stamp_us) model.backend.media.video_stamp_us=now;
                 controller.tick(now); view.update(now); lv_tick_inc(40); lv_refr_now(display.lv_display());
             };
             auto shot = [&](const std::string& name) {
@@ -126,11 +127,42 @@ int main(int argc, char** argv) {
             for(int i=0;i<16;++i) model.backend.channels.readings.push_back({5650+i*20,-95+(i*7)%40,-90+(i*7)%40,true,"FCC"});
             ++model.menu_version; shot("channel_band");
             model.channel_open=false; ++model.menu_version;
-            model.scene=SceneMode::GalleryBrowse;
-            for(int i=0;i<5;++i) model.backend.recordings.push_back({"2026-12-08_14-3"+std::to_string(i)+"-07_kestrel_flight.ts",uint64_t(40+i)<<20,nullptr});
-            shot("gallery");
-            model.gallery_delete_name=model.backend.recordings[0].name; shot("gallery_delete");
-            model.gallery_delete_name.clear(); model.scene=SceneMode::Live; model.backend.recordings.clear();
+            {
+                // The gallery's strip: five recordings (newest first, as the
+                // card lists them), their previews and the live picture made
+                // up - a sky over a horizon, a hue each.
+                auto scene_picture=[](int w,int h,int hue) {
+                    auto p=std::make_shared<media::Thumbnail>();p->width=w;p->height=h;p->argb.resize(size_t(w)*h);
+                    for(int y=0;y<h;++y)for(int x=0;x<w;++x) {
+                        const bool sky=y<h*(45+(x*10/w))/100;
+                        const int r=sky?60+hue:40+hue/2,g=sky?110+y*80/h:90+hue/3,b=sky?190:50;
+                        p->argb[size_t(y)*w+x]=0xff000000u|uint32_t(std::min(r,255))<<16|uint32_t(std::min(g,255))<<8|uint32_t(b);
+                    }
+                    return std::shared_ptr<const media::Thumbnail>(p);
+                };
+                for(int i=0;i<5;++i)
+                    model.backend.recordings.push_back({"fpvOS_2026120"+std::to_string(8-i)+"_14300"+std::to_string(i)+".mp4",uint64_t(40+i*7)<<20,
+                                                        scene_picture(320,180,30*i),61.0+i*45});
+                model.backend.recordings[3].thumbnail=nullptr;   // one not made yet
+                model.backend.live_picture=scene_picture(480*h/1080,270*h/1080,160);
+                model.backend.media.video_stamp_us=now;
+                controller.set_scene(SceneMode::GalleryBrowse); shot("gallery");
+                controller.key(Key::Left); shot("gallery_newest");
+                for(int i=0;i<4;++i) controller.key(Key::Left);
+                shot("gallery_oldest");
+                controller.key(Key::Right); shot("gallery_no_preview");
+                for(int i=0;i<5;++i) controller.key(Key::Right);
+                shot("gallery_stats");
+                controller.key(Key::Left); controller.key(Key::Left); controller.key(Key::Down); shot("gallery_actions");
+                controller.key(Key::Right); controller.key(Key::Enter); shot("gallery_delete");
+                controller.key(Key::Back); controller.key(Key::Back); controller.key(Key::Right);
+                model.backend.media.video_stamp_us=0; shot("gallery_last_frame");
+                model.backend.live_picture=nullptr; shot("gallery_no_video");
+                model.backend.live_picture=scene_picture(480*h/1080,270*h/1080,160); model.backend.media.video_stamp_us=now;
+                controller.key(Key::Back); shot("gallery_closed");
+                model.backend.recordings.clear(); controller.set_scene(SceneMode::GalleryBrowse); shot("gallery_empty");
+                controller.set_scene(SceneMode::Live);
+            }
             model.show_hud=false; shot("recording_hud_hidden");
             model.show_hud=true; model.backend.media.recording=false;
             model.backend.vrx.mcs=8; model.menu_open=true;
@@ -265,6 +297,19 @@ int main(int argc, char** argv) {
                 v->sync_mode = 3; v->sync_name = "LEAD"; v->sync_holding = false; v->sync_why = "measuring the screen's refresh";
                 model.backend.stats = v; ++model.backend.stats_revision;
                 shot("stats_slices");
+                // The same page from the gallery's STATS tile, and Back to the strip.
+                // The tile holds a still of the page (the app's one view as the
+                // strip opens), the live picture in its slot.
+                model.stats_open = false; ++model.menu_version;
+                controller.set_scene(SceneMode::GalleryBrowse); controller.key(Key::Right);
+                shot("gallery_on_stats_waiting");   // before the still comes: STATS
+                model.backend.stats_still = v; ++model.backend.stats_still_revision; shot("gallery_on_stats");
+                controller.key(Key::Left); shot("gallery_stats_neighbour");
+                controller.key(Key::Right);
+                controller.key(Key::Enter); model.backend.stats_still.reset(); shot("gallery_stats_open");
+                controller.key(Key::Back); model.backend.stats_still = v; ++model.backend.stats_still_revision; shot("gallery_stats_back");
+                model.backend.stats_still.reset();
+                controller.set_scene(SceneMode::Live);
                 model.stats_open = false; model.backend.stats.reset(); ++model.menu_version;
             }
             // The panel in the middle of the screen (ui/prompt.hpp): a mode on

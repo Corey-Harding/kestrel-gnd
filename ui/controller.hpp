@@ -14,6 +14,10 @@ public:
     void key(Key key, bool repeat = false);
     void open_menu();
     void set_scene(SceneMode scene);
+    // The gallery (ui/gallery_strip): the card listed again (backend.recordings
+    // changed) - the selection stays on what it was on; Back - the live picture.
+    void gallery_listed();
+    void close_gallery();
     // The craft's arm state: 1 armed, 0 disarmed, -1 not known (no word from
     // the FC within 2 s).
     int arm_state(uint64_t now) const;
@@ -53,6 +57,7 @@ private:
     int arm_seen_ = -1;          // the last arm state known (not -1)
     bool armed_edge_ = false;    // an arming not taken yet (take_arming)
     void cancel_edit();
+    void gallery_select(int tile);
     // A row that takes effect as it is stepped (MenuRow::live, or one of the
     // UI's own where MenuCaps::live_preferences), and applying it.
     bool live_row(const MenuRow& row) const;

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <optional>
+#include <map>
 
 namespace kestrel_ui {
 class View {
@@ -86,10 +87,35 @@ private:
     std::shared_ptr<const StatsView> stats_view_, stats_figures_;
     void update_stats(uint64_t now);
     void draw_stats(lv_layer_t* layer);
+    struct Picture;
+    void draw_stats_page(lv_layer_t* layer, const StatsView* view, const StatsView* figures, float bx, float by, float bw,
+                         float bh, const Picture* live);
     lv_obj_t* gallery_=nullptr;
     std::string gallery_signature_;
-    std::array<lv_image_dsc_t,6> thumbnail_images_{};
-    std::array<std::shared_ptr<const media::Thumbnail>,6> thumbnails_{};
+    // The strip's pictures as LVGL images: the recordings' previews by name
+    // (the tiles near the screen, at most five) and the live tile's.
+    struct Picture { std::shared_ptr<const media::Thumbnail> image; lv_image_dsc_t dsc{}; };
+    std::map<std::string, Picture> thumbnails_;
+    Picture live_picture_;
+    // The STATS tile's still: the view the strip opened with, and the live
+    // picture as it was then (the first one, if none had come yet).
+    std::shared_ptr<const StatsView> stats_tile_view_;
+    Picture stats_tile_live_;
+    static void set_picture(Picture& p, std::shared_ptr<const media::Thumbnail> image, bool opaque = false);
+    // The strip's pictures scaled once to the size they are drawn at, opaque:
+    // a scaled draw is a transform per pixel (the live tile cost the
+    // SteadyDigital ~230 ms of a 340 ms redraw), a copy a fraction of that.
+    // Those no redraw used since the last update() go then.
+    struct Scaled { std::shared_ptr<const media::Thumbnail> from; int w = 0, h = 0; Picture pic; bool used = false; };
+    std::vector<Scaled> scaled_;
+    bool scaled_drawn_ = false;
+    const Picture& scaled_picture(const Picture& p, int w, int h, bool drawing = true);
+    // The selected tile's neighbours, scaled ahead to the size they take
+    // when selected, so that a key draws them as they are.
+    void prescale_neighbours();
+    int prescaled_for_ = -1;   // the selection the neighbours were scaled for
+    void drop_scaled(bool all);
+    void draw_strip(lv_layer_t* layer);
     bool old_status_ = false;
     VideoReveal::State old_reveal_ = VideoReveal::State::Background;
     uint64_t now_ = 0;

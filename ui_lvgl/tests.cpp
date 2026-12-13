@@ -248,6 +248,7 @@ int main(int argc, char** argv) {
         {
             Model gallery;Controller gc(gallery);gc.set_scene(SceneMode::GalleryBrowse);
             gallery.backend.recordings={{"one.mp4",1},{"two.mp4",2}};
+            gc.gallery_listed();gc.key(Key::Left);   // the newest, left of the live tile
             std::string action;
             gc.apply_receiver=[&](const std::string& id,int){action=id;return std::string("Action requested");};
             gc.key(Key::Record);gc.key(Key::Record,true);
@@ -256,7 +257,7 @@ int main(int argc, char** argv) {
             gc.key(Key::Enter);
             check(action.empty() && gallery.feedback=="HUD export unavailable" && !gallery.gallery_action_name.empty(),"Unimplemented export is visible but cannot dispatch");
             gc.key(Key::Down);gc.key(Key::Down,true);
-            check(gallery.gallery_selected==0 && gallery.gallery_action==RecordingAction::Delete,"Actions arrows do not move gallery selection");
+            check(gallery.gallery_selected==1 && gallery.gallery_action==RecordingAction::Delete,"Actions arrows do not move gallery selection");
             gc.key(Key::Enter);
             check(gallery.gallery_delete_name=="one.mp4" && !gallery.gallery_delete_chosen,"Delete action opens confirmation on Cancel");
             gc.key(Key::Enter);

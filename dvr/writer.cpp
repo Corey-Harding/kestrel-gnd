@@ -25,7 +25,8 @@ uint64_t size_of(const std::string& path) {
 // dir's purgeable recordings, oldest first: their mtime and path. Those made
 // since this boot come last whatever their date: where the RTC is not read
 // the clock starts in 2017, and by date alone the flights just recorded would
-// be the first to go, before last month's.
+// be the first to go, before last month's. Then in the gallery's order
+// (dvr_lib::older: by number where there was no clock, else by date).
 std::vector<std::pair<time_t, std::string>> recordings_in(const std::string& dir, const std::string& keep) {
     std::vector<std::pair<time_t, std::string>> files;
     DIR* d = opendir(dir.c_str());
@@ -45,9 +46,12 @@ std::vector<std::pair<time_t, std::string>> recordings_in(const std::string& dir
         files.emplace_back(fst.st_mtime, path);
     }
     closedir(d);
+    auto as_recording = [](const std::pair<time_t, std::string>& f) {
+        return dvr_lib::Recording{f.second.substr(f.second.find_last_of('/') + 1), 0, (int64_t)f.first};
+    };
     std::sort(files.begin(), files.end(), [&](const auto& a, const auto& b) {
         const bool na = this_boot(a.first), nb = this_boot(b.first);
-        return na != nb ? nb : a < b;
+        return na != nb ? nb : dvr_lib::older(as_recording(a), as_recording(b));
     });
     return files;
 }

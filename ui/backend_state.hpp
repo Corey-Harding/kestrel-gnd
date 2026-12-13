@@ -176,8 +176,14 @@ struct ReceiverControl {
     std::vector<std::string> choice_help;
 };
 struct BackendState : ReceiverState {
-    struct Recording {std::string name;uint64_t bytes=0;std::shared_ptr<const media::Thumbnail> thumbnail;};
+    // duration_s: 0 when not known (not read yet, or not an MP4).
+    struct Recording {std::string name;uint64_t bytes=0;std::shared_ptr<const media::Thumbnail> thumbnail;double duration_s=0;};
     std::vector<Recording> recordings;
+    // The gallery's live tile: the last decoded live picture, sampled a few
+    // times a second while the gallery is open (the video plane cannot be
+    // shrunk into the tile), and when.
+    std::shared_ptr<const media::Thumbnail> live_picture;
+    uint64_t live_picture_us=0;
     bool export_busy=false;
     int export_percent=0;
     std::string export_file,export_message;
@@ -208,6 +214,11 @@ struct BackendState : ReceiverState {
     // them).
     std::shared_ptr<const StatsView> stats;
     uint64_t stats_revision = 0;
+    // The same, once, for the gallery strip's STATS tile (the AR9311s'): built
+    // as the strip opens and held still while it is up; let go of as it closes
+    // or the page opens (Back to the strip makes a new one).
+    std::shared_ptr<const StatsView> stats_still;
+    uint64_t stats_still_revision = 0;
     // Transport/session metadata belongs to the service, not the platform.
     ServiceState service;
 };

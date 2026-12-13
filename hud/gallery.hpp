@@ -8,6 +8,8 @@
 #include <thread>
 #include <vector>
 
+#include "ui/gallery_strip.hpp"
+
 // The goggle's gallery: Back on the live picture shrinks it into a tile on a
 // strip of every recording on the card, the newest next to it, so the strip
 // reads oldest to newest from left to right and the live picture is its right
@@ -18,7 +20,8 @@
 // time window and Back returns to the strip.
 //
 // This file is the logic only - the key handling, the animation and where
-// each tile sits. It draws nothing and touches no GL (osd_gallery.cpp draws),
+// each tile sits (the last, and the easing, from ui/gallery_strip, which the
+// AR9311s' gallery uses too). It draws nothing and touches no GL (osd_gallery.cpp draws),
 // which is what lets it be tested off the goggle.
 //
 // Threading: key() runs on the input thread, everything else on the OSD thread;
@@ -36,7 +39,7 @@ class Gallery {
             bool        stats = false;      // the stats screen's tile, right of the live one
         };
 
-        struct Rect { float x, y, w, h; };   // centre-based pixels, y up
+        using Rect = kestrel_ui::gallery::Rect;   // centre-based pixels, y up
 
         // What the drawing needs from one instant.
         struct Snapshot {
