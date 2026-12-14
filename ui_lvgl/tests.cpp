@@ -91,14 +91,14 @@ int main(int argc, char** argv) {
             // The receiver's own temperature: on its own stamp, link or none.
             Model local; local.backend.vrx.cpu_temperature_x100 = 5300; local.backend.vrx.local_stamp_us = 1000000;
             Controller lc(local);
-            const auto shown = lc.hud_data(2000000, false).panels[0].detail2;
+            const auto shown = canopy::row_text(lc.hud_data(2000000, false).panels[0].content.rows[1]);
             check(shown.find("53C") != std::string::npos, "VRX temperature shown without a link");
-            check(lc.hud_data(7000000, false).panels[0].detail2.find("--C") != std::string::npos,
+            check(canopy::row_text(lc.hud_data(7000000, false).panels[0].content.rows[1]).find("--C") != std::string::npos,
                   "VRX temperature stale 5 s after its last reading");
             // Its own TX power after it, as on the VRX Pro; nothing until the radio says it.
-            check(lc.hud_data(2000000, false).panels[0].detail2_tail.find("mW") == std::string::npos, "VRX power before it is known");
+            check(canopy::row_text(lc.hud_data(2000000, false).panels[0].content.rows[1]).find("mW") == std::string::npos, "VRX power before it is known");
             local.backend.link.gnd_live_dbm = 11;
-            check(lc.hud_data(2000000, false).panels[0].detail2_tail.find("25mW") != std::string::npos, "VRX TX power shown");
+            check(canopy::row_text(lc.hud_data(2000000, false).panels[0].content.rows[1]).find("25mW") != std::string::npos, "VRX TX power shown");
         }
         {
             // The receiver's supply warning, by its pack: Battery Type and Battery Cells.
@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
             Controller lc(local);
             auto alert = [&](int mv, int battery, int cells) {
                 local.backend.vrx.voltage_mv = mv; local.battery = battery; local.battery_cells = cells;
-                return lc.hud_data(2000000, false).panels[0].supply_alert;
+                return lc.hud_data(2000000, false).panels[0].content.rows[1].parts.back().alert;
             };
             check(alert(6968, 0, 0) == 1 && alert(6968, 1, 0) == 0, "2S at 3.48 V a cell: amber for LiPo, none for Li-ion");
             check(alert(6400, 1, 2) == 1 && alert(6100, 1, 2) == 2, "2S Li-ion: amber at 3.2 V a cell, red at 3.05 V");
@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
             check(alert(3250, 0, 1) == 2 && alert(3250, 1, 1) == 1, "1S only when set");
             local.backend.vrx.voltage_mv = 6560; local.battery = 1; local.battery_cells = 2; local.voltage_offset_mv = 900;
             const auto cal = lc.hud_data(2000000, false);
-            check(cal.panels[0].supply_alert == 0 && cal.panels[0].detail2_tail.find("7.5V") != std::string::npos,
+            check(cal.panels[0].content.rows[1].parts.back().alert == 0 && canopy::row_text(cal.panels[0].content.rows[1]).find("7.5V") != std::string::npos,
                   "Voltage offset applies to supply alert and canopy voltage");
             auto rv = std::find_if(cal.metrics.begin(), cal.metrics.end(), [](const HudMetric& x) { return x.id == HudMetricId::ReceiverVoltage; });
             check(rv != cal.metrics.end() && rv->valid && rv->value == "7.46", "Voltage offset applies to ReceiverVoltage metric");
@@ -307,9 +307,9 @@ int main(int argc, char** argv) {
         check(!model.hud_visible() && !controller.hud_data(2300000).enabled, "Gallery browsing hides the passive HUD");
         controller.set_scene(SceneMode::GalleryPlayback);
         check(!model.hud_visible(), "Legacy playback hides live HUD readings");
-        auto recorded=std::make_shared<HudData>();recorded->panels[0].primary="16.40";
+        auto recorded=std::make_shared<HudData>();recorded->panels[0].content.figures[0].value="16.40";
         model.backend.playback_hud=recorded;model.playback_hud_enabled=true;
-        check(model.hud_visible() && controller.hud_data(2300000).panels[0].primary=="16.40", "Playback uses recorded HUD values");
+        check(model.hud_visible() && controller.hud_data(2300000).panels[0].content.figures[0].value=="16.40", "Playback uses recorded HUD values");
         controller.key(Key::Up);check(!model.hud_visible() && !controller.hud_data(2300000).enabled,"Playback HUD can be hidden");
         controller.key(Key::Up);check(model.hud_visible(),"Playback HUD can be restored");
         controller.key(Key::Down);
@@ -338,8 +338,8 @@ int main(int argc, char** argv) {
         model.backend.flight.stamp_us = 3000000;
         model.backend.flight.have_rssi = true; model.backend.flight.rssi_pct = 45;
         controller.tick(3000000);
-        check(controller.hud_data(3000000).panels[1].upper_label == "RC RSSI" &&
-              controller.hud_data(3000000).panels[1].upper_level == 0.45f, "Controller supplies interpreted RC data to the passive HUD");
+        check(controller.hud_data(3000000).panels[1].content.tracks[0].label == "RC RSSI" &&
+              controller.hud_data(3000000).panels[1].content.tracks[0].level == 0.45f, "Controller supplies interpreted RC data to the passive HUD");
         const auto instruments = controller.hud_data(3000000);
         check(instruments.metric(HudMetricId::Rc)->valid && instruments.metric(HudMetricId::Rc)->value == "45" &&
               !instruments.metric(HudMetricId::Altitude)->valid && instruments.metric(HudMetricId::Altitude)->value == "--",
@@ -589,22 +589,22 @@ int main(int argc, char** argv) {
             m.menu.hud.card_logs = true;
             check(c.hud_data(now).panels[0].debug && !c.hud_data(now).panels[1].debug, "Debug's icon on the left blade only");
             m.debug = false; b.wifi_ap = false; m.menu.hud.card_logs = false;
-            check(h.panels[0].upper_label=="CELL","Cell gauge independent of primary voltage preference");
-            check(h.panels[1].secondary=="1234" && h.panels[0].detail1.find("1.23km")!=std::string::npos,"Calibrated distance in both wings");
-            check(h.panels[1].state=="STANDBY" && h.panels[1].detail1.find("5839@20MHz")!=std::string::npos &&
-                  h.panels[1].detail1.find("25mW (A)")!=std::string::npos,"Native link details populated (in standby: its 13 dBm, AUTO)");
+            check(h.panels[0].content.tracks[0].label=="CELL","Cell gauge independent of primary voltage preference");
+            check(h.panels[1].content.figures[1].value=="1234" && canopy::row_text(h.panels[0].content.rows[0]).find("1.23km")!=std::string::npos,"Calibrated distance in both wings");
+            check(h.panels[1].state=="STANDBY" && canopy::row_text(h.panels[1].content.rows[0]).find("5839@20MHz")!=std::string::npos &&
+                  canopy::row_text(h.panels[1].content.rows[0]).find("25mW (A)")!=std::string::npos,"Native link details populated (in standby: its 13 dBm, AUTO)");
             // The link's amber waits for it to settle (ui/link_warning.hpp):
             // with no picture monitored, 15 s after link-up for the range.
-            check(h.panels[1].lower_alert==0,"No link alert while a new link settles");
+            check(h.panels[1].content.tracks[1].link_alert==0,"No link alert while a new link settles");
             uint64_t later=now;
             for(int i=0;i<32;++i){ later+=500000; b.vrx.stamp_us=later; c.tick(later); }
             const auto settled=c.hud_data(later);
-            check(settled.panels[1].detail1_alert==2 && settled.panels[1].lower_alert==1,"Temperature and link alerts independent");
-            check(h.panels[1].detail2.find("4.4/9.7Mbps")!=std::string::npos && h.panels[1].detail2.find("42ms • 1080p60")!=std::string::npos,"Measured stream statistics and snapped camera mode");
+            check(settled.panels[1].content.rows[0].parts.back().alert==2 && settled.panels[1].content.tracks[1].link_alert==1,"Temperature and link alerts independent");
+            check(canopy::row_text(h.panels[1].content.rows[1]).find("4.4/9.7Mbps")!=std::string::npos && canopy::row_text(h.panels[1].content.rows[1]).find("42ms • 1080p60")!=std::string::npos,"Measured stream statistics and snapped camera mode");
             b.video.nslices=2; b.video.slice_ms={45,39,0,0};
-            check(c.hud_data(now).panels[1].detail2.find("45|39ms • 1080p60")!=std::string::npos,"Each slice's latency, top first, as the VRX Pro");
+            check(canopy::row_text(c.hud_data(now).panels[1].content.rows[1]).find("45|39ms • 1080p60")!=std::string::npos,"Each slice's latency, top first, as the VRX Pro");
             b.video.nslices=1;
-            check(c.hud_data(now).panels[1].detail2.find("42ms • 1080p60")!=std::string::npos,"One slice: the picture's latency");
+            check(canopy::row_text(c.hud_data(now).panels[1].content.rows[1]).find("42ms • 1080p60")!=std::string::npos,"One slice: the picture's latency");
             b.video.nslices=0;
             m.show_hud=false;
             c.tick(now+65000000);
@@ -615,8 +615,8 @@ int main(int argc, char** argv) {
             check(c.recording_text(now+67000000)=="REC 0:00","New recording resets timer");
             m.show_hud=true;
             h=c.hud_data(now+67000000);
-            check(h.panels[1].secondary.empty() && h.panels[1].detail1.find("mW")==std::string::npos && h.panels[1].detail2.find("ms")==std::string::npos,"Expired readings are not displayed as current");
-            check(h.panels[1].detail2.find("1080p")!=std::string::npos && h.panels[1].detail2.find("1080p60")==std::string::npos,
+            check(!h.panels[1].content.figures[1].known && canopy::row_text(h.panels[1].content.rows[0]).find("mW")==std::string::npos && canopy::row_text(h.panels[1].content.rows[1]).find("ms")==std::string::npos,"Expired readings are not displayed as current");
+            check(canopy::row_text(h.panels[1].content.rows[1]).find("1080p")!=std::string::npos && canopy::row_text(h.panels[1].content.rows[1]).find("1080p60")==std::string::npos,
                   "Pictures stopped: the size as last decoded, no rate (as the VRX Pro)");
         }
         {

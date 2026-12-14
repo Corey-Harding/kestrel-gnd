@@ -337,7 +337,7 @@ int main(int argc, char** argv) {
             if(display.presentations!=settled_menu)throw std::runtime_error("Unchanged menu version caused a redundant redraw");
             model.backend.recordings={{"recording_20260101_123456.mp4",12345678},{"another.mp4",4000000}};
             auto recorded_hud=std::make_shared<kestrel_ui::HudData>(controller.hud_data(now,true));
-            recorded_hud->panels[0].primary="16.40";
+            recorded_hud->panels[0].content.figures[0].value="16.40";
             model.backend.playback_hud=recorded_hud;
             for(auto scene:{kestrel_ui::SceneMode::GalleryBrowse,kestrel_ui::SceneMode::GalleryPlayback,kestrel_ui::SceneMode::GalleryBrowse,kestrel_ui::SceneMode::Live}) {
                 controller.set_scene(scene);

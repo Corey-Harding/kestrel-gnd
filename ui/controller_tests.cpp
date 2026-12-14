@@ -387,16 +387,16 @@ int main() {
             f.stamp_us = now; f.have_cell_v = true; f.cell_v = 3.4f; f.arm = 0; f.batt_alert = 2;
             c.tick(now);
             auto left = c.hud_data(now).panels[0];
-            check(left.primary_alert == 2 && left.upper_alert == 2 && left.upper_level >= kWarnedCellLevel,
+            check(left.content.figures[0].alert == 2 && left.content.tracks[0].alert == 2 && left.content.tracks[0].level >= kWarnedCellLevel,
                   "the canopy's headline and CELL in the crit colour");
             check(left.state == "LAND NOW", "LAND NOW first, then turns with DISARMED");
             m.hud_warnings = false;
             left = c.hud_data(now).panels[0];
-            check(left.primary_alert == 0 && left.state == "DISARMED", "Craft Battery's SCREEN off: no warning");
+            check(left.content.figures[0].alert == 0 && left.state == "DISARMED", "Craft Battery's SCREEN off: no warning");
             m.backend.vrx.local_stamp_us = now; m.backend.vrx.voltage_mv = 13600; m.battery_cells = 4;
-            check(c.hud_data(now).panels[0].supply_alert == 1, "a low supply in amber");
+            check(c.hud_data(now).panels[0].content.rows[1].parts.back().alert == 1, "a low supply in amber");
             m.supply_warning = false;
-            check(c.hud_data(now).panels[0].supply_alert == 0, "Receiver Battery's SCREEN off: the supply uncoloured");
+            check(c.hud_data(now).panels[0].content.rows[1].parts.back().alert == 0, "Receiver Battery's SCREEN off: the supply uncoloured");
         }
         {
             // The gallery's strip (ui/gallery_strip), as the VRX Pro's: the

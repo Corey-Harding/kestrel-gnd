@@ -103,8 +103,12 @@ std::string OSD::ui_apply(const std::string& id, int value) {
 
 // A change to the HUD's preferences from the menu: taken, what follows them
 // set going, and saved, in the one place they are (ui/preferences.hpp).
-void OSD::ui_save(const kestrel_ui::UiPreferences& p) {
+void OSD::ui_save(const kestrel_ui::UiPreferences& menu) {
     const kestrel_ui::UiPreferences was = prefs_;
+    // The menu has no row for the canopy's spots: the configurator's layout
+    // stands, whatever the menu's copy of the preferences says.
+    kestrel_ui::UiPreferences p = menu;
+    p.canopy_layout = was.canopy_layout;
     prefs_take(p);
     if (prefs_.ui_scale != was.ui_scale) osd_vars.ui_scale = prefs_.ui_scale / 10.0f;
     if (prefs_.debug != was.debug) {

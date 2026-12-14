@@ -1,5 +1,6 @@
 #pragma once
 #include "ui/arena.hpp"
+#include "ui/canopy_slots.hpp"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -11,19 +12,15 @@ namespace kestrel_ui {
 struct HudPanelData {
     bool visible = false, picked = false, fresh = false, armed = false;
     float shade = 0, rule = 0, block = 0, dim = 1, rail_dim = 1;
-    float upper_level = 0, lower_level = 0, state_opacity = 0;
+    float state_opacity = 0;
     // The arm wipe (ui/canopy.hpp): the rules are the accent where x <
     // arm_front, in design units; and, while it runs, the left word the
     // front is taking over (state is the new one).
     float arm_front = -60.0f;
     std::string state_old;
-    std::string primary = "--", primary_unit, secondary, secondary_unit;
-    // The right panel's third reading, beyond the distance: the video
-    // link's SNR (tertiary "24", unit "dB"), as the VRX Pro draws it.
-    std::string tertiary, tertiary_unit;
-    std::string state, upper_label, lower_label, detail1, detail2;
-    // Optional colored final reading, kept separate from the neutral row text.
-    std::string detail1_tail, detail2_tail;
+    std::string state;
+    // What each spot shows (ui/canopy_slots.hpp), as the layout picked it.
+    canopy::PanelContent content;
     // REC on the ARM line, before the state (the left panel): shown while
     // recording, its dot lit half of each second (rec_dot); or why a
     // recording went off, for 5 s.
@@ -32,9 +29,8 @@ struct HudPanelData {
     // as icons (ui/status_icons.hpp).
     bool wifi = false, debug = false;
     std::string rec_failed;
-    int detail1_alert = 0, detail2_alert = 0, lower_alert = 0, supply_alert = 0; // 0 normal, 1 amber, 2 red
-    int primary_alert = 0, upper_alert = 0, state_alert = 0; // 0 normal, 1 warn, 2 crit
-    bool primary_blink_dim = false;
+    int state_alert = 0;            // 0 normal, 1 warn, 2 crit: LOW BATT / LAND NOW
+    bool primary_blink_dim = false; // the pack's critical blink, this frame (the state word dims with it)
 };
 enum class HudMetricId : uint16_t {
     Voltage = 1, Current, Rc, Mcs, FrequencyRaw, ReceiverVoltage, CpuTemperature,

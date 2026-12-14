@@ -211,7 +211,6 @@ void HudView::panel(lv_layer_t* layer, bool left) {
     lv_area_t area{a.x, a.y, a.x + int(a.image.header.w) - 1, a.y + int(a.image.header.h) - 1};
     lv_draw_image(layer, &image, &area);
     const auto frame = canopy::screen_frame(width_, height_, scale_);
-    const float content = p.dim * p.block * (left && !p.fresh ? 0.75f : 1.0f);
     auto digits_width = [&](std::string value, float size) {
         for (char& c : value) if (c >= '0' && c <= '9') c = '0';
         return text_.design_advance(value, size);
@@ -228,48 +227,51 @@ void HudView::panel(lv_layer_t* layer, bool left) {
     };
     // The critical blink's dim half, as on the VRX Pro (hud/hud_canopy.cpp):
     // the alert colour itself darkened, drawn solid - not made see-through.
-    const float blink_k = p.primary_blink_dim ? 0.22f : 1.0f;
     auto darkened = [](const float* rgb, float k) { return std::array<float, 3>{rgb[0] * k, rgb[1] * k, rgb[2] * k}; };
-    if (left) {
-        const auto alert_rgb = darkened(theme_alert_color(p.primary_alert, th.text), blink_k);
-        const float* primary_rgb = p.primary_unit.empty() ? kNoValue : p.primary_alert ? alert_rgb.data() : th.text;
-        const float primary_alpha = p.primary_unit.empty() ? 1.0f : content;
-        text_.panel(layer, p.primary, true, 14, 512, canopy::kTextBig, false, primary_rgb, primary_alpha);
-        float x = 14 + digits_width(p.primary, canopy::kTextBig);
-        if (!p.primary_unit.empty()) {
-            text_.panel(layer, p.primary_unit, true, x, baseline(canopy::kTextUnit), canopy::kTextUnit, false,
-                        p.primary_alert ? alert_rgb.data() : th.text,
-                        p.primary_alert ? content : content * 0.72f);
-            x += text_.design_advance(p.primary_unit, canopy::kTextUnit);
-        }
-        if (!p.secondary.empty()) {
-            x += 10 * frame.U / frame.UX;
-            text_.panel(layer, "\xe2\x80\xa2", true, x, baseline(canopy::kTextUnit), canopy::kTextUnit, false, kBulletGrey, content);
-            x += text_.design_advance("\xe2\x80\xa2", canopy::kTextUnit) + 10 * frame.U / frame.UX;
-            state_x = x;
-            text_.panel(layer, p.secondary, true, x, baseline(canopy::kTextUnit), canopy::kTextUnit, false, th.text, content * 0.82f);
-            x += digits_width(p.secondary, canopy::kTextUnit);
-            text_.panel(layer, p.secondary_unit, true, x, baseline(canopy::kTextSmall), canopy::kTextSmall, false, th.text, content * 0.72f);
-        }
-    } else if (!p.primary_unit.empty()) {
-        text_.panel(layer, p.primary_unit, false, 14, baseline(canopy::kTextSmall), canopy::kTextSmall, true, th.text, content * 0.72f);
-        text_.panel(layer, p.primary, false, 14 + text_.design_advance(p.primary_unit, canopy::kTextSmall), 512, canopy::kTextBig, true, th.text, content);
-    } else text_.panel(layer, p.primary, false, 14, 512, canopy::kTextBig, true, kNoValue, 1.0f);
-    if (!left && !p.secondary.empty()) {
-        float x = 14 + digits_width(p.primary, canopy::kTextBig) + text_.design_advance(p.primary_unit, canopy::kTextSmall) + 10 * frame.U / frame.UX;
-        text_.panel(layer, "•", false, x, baseline(canopy::kTextUnit), canopy::kTextUnit, true, kBulletGrey, content);
-        x += text_.design_advance("•", canopy::kTextUnit) + 10 * frame.U / frame.UX;
-        text_.panel(layer, p.secondary_unit, false, x, baseline(canopy::kTextSmall), canopy::kTextSmall, true, th.text, content * .72f);
-        x += text_.design_advance(p.secondary_unit, canopy::kTextSmall);
-        text_.panel(layer, p.secondary, false, x, baseline(canopy::kTextUnit), canopy::kTextUnit, true, th.text, content * .82f);
-        x += digits_width(p.secondary, canopy::kTextUnit) + 10 * frame.U / frame.UX;
-        if (!p.tertiary.empty()) {
-            // The SNR beyond the distance, as the VRX Pro (hud/hud_canopy.cpp).
-            text_.panel(layer, "\xe2\x80\xa2", false, x, baseline(canopy::kTextUnit), canopy::kTextUnit, true, kBulletGrey, content);
-            x += text_.design_advance("\xe2\x80\xa2", canopy::kTextUnit) + 10 * frame.U / frame.UX;
-            text_.panel(layer, p.tertiary_unit, false, x, baseline(canopy::kTextSmall), canopy::kTextSmall, true, th.text, content * .72f);
-            x += text_.design_advance(p.tertiary_unit, canopy::kTextSmall);
-            text_.panel(layer, p.tertiary, false, x, baseline(canopy::kTextUnit), canopy::kTextUnit, true, th.text, content * .82f);
+    // What each spot shows (ui/canopy_slots.hpp); a reading from a flight
+    // controller gone quiet at 0.75 (stale).
+    const auto& c = p.content;
+    auto alpha_of = [&](bool stale) { return p.dim * p.block * (stale ? 0.75f : 1.0f); };
+    // Headline: the big figure at the screen edge, then the smaller ones
+    // inboard, a bullet before each; on the left the state word lines up on
+    // the first smaller one. Right blade mirrored: units outboard of values.
+    {
+        const float gap = 10 * frame.U / frame.UX;
+        float x = 14;
+        bool any = false, first_small = true;
+        for (int i = 0; i < canopy::kFigures; ++i) {
+            const auto& fig = c.figures[i];
+            const bool big = i == 0;
+            if (!fig.shown || (!big && !fig.known)) continue;
+            const float a = alpha_of(fig.stale);
+            if (any) {
+                text_.panel(layer, "\xe2\x80\xa2", left, x, baseline(canopy::kTextUnit), canopy::kTextUnit, !left, kBulletGrey, a);
+                x += text_.design_advance("\xe2\x80\xa2", canopy::kTextUnit) + gap;
+            }
+            any = true;
+            if (!big && first_small) { if (left) state_x = x; first_small = false; }
+            if (!fig.known) {
+                text_.panel(layer, fig.value, left, x, 512, canopy::kTextBig, !left, kNoValue, 1.0f);
+                x += text_.design_advance(fig.value, canopy::kTextBig) + gap;
+                continue;
+            }
+            const float vsize = big ? canopy::kTextBig : canopy::kTextUnit;
+            const float usize = canopy::figure_unit_size(big, fig.unit);
+            const auto alert_rgb = darkened(theme_alert_color(fig.alert, th.text), fig.blink ? 0.22f : 1.0f);
+            const float* rgb = fig.alert ? alert_rgb.data() : th.text;
+            const float va = fig.alert ? a : a * (big ? 1.0f : 0.82f), ua = fig.alert ? a : a * 0.72f;
+            if (left) {
+                text_.panel(layer, fig.value, true, x, baseline(vsize), vsize, false, rgb, va);
+                x += digits_width(fig.value, vsize);
+                text_.panel(layer, fig.unit, true, x, baseline(usize), usize, false, rgb, ua);
+                x += text_.design_advance(fig.unit, usize);
+            } else {
+                text_.panel(layer, fig.unit, false, x, baseline(usize), usize, true, rgb, ua);
+                x += text_.design_advance(fig.unit, usize);
+                text_.panel(layer, fig.value, false, x, baseline(vsize), vsize, true, rgb, va);
+                x += digits_width(fig.value, vsize);
+            }
+            x += gap;
         }
     }
     const float* red = canopy::kAlertRed;
@@ -372,22 +374,27 @@ void HudView::panel(lv_layer_t* layer, bool left) {
             }
         }
     }
-    const float label_width = left ? text_.design_advance(p.upper_label, canopy::kTextLabel) :
-        std::max(text_.design_advance(p.upper_label, canopy::kTextLabel), text_.design_advance(p.lower_label, canopy::kTextLabel));
-    const float start = 14 + label_width + 12;
-    const float* upper_label_rgb = left ? theme_alert_color(p.upper_alert, th.text) : th.text;
-    const float* upper_track_rgb = left ? theme_alert_color(p.upper_alert, th.data) : th.data;
-    // Blinking, CELL darkened as the headline, and only the track's lit
-    // segments dimmed: the unlit ones keep their faint 0.12 (canvas_gles.cpp's
-    // seg_track).
-    const float upper_k = left && p.upper_alert ? blink_k : 1.0f;
-    const auto upper_label_dark = darkened(upper_label_rgb, upper_k);
-    text_.panel(layer, p.upper_label, left, 14, 527, canopy::kTextLabel, !left, upper_label_dark.data(), content);
-    // In the colour of its track, the link warning's (hud/hud_canopy.cpp).
-    text_.panel(layer, p.lower_label, left, 14, 537, canopy::kTextLabel, !left, alert_color(p.lower_alert, th.accent), content);
-    track(layer, left, start, 271, 525, 9, canopy::kTrackSegs, p.upper_level, upper_track_rgb, content, p.block, upper_k);
-    // The right's lower one is VIDEO, in twelfths as on the VRX Pro (ui/canopy.hpp).
-    track(layer, left, start, 271, 534, 4, left ? canopy::kTrackSegs : canopy::kVideoTrackSegs, p.lower_level, alert_color(p.lower_alert, th.accent), content, p.block);
+    // The two tracks, their names before them: the thick one, the thin one
+    // under it. A data track is named in the text colour, an accent one in
+    // its own; the pack's warning (alert) and the video link's (link_alert)
+    // colour both. Blinking, the name darkened as the headline and only the
+    // track's lit segments dimmed: the unlit ones keep their faint 0.12.
+    {
+        float label_width = 0;
+        for (const auto& t : c.tracks) if (t.shown) label_width = std::max(label_width, text_.design_advance(t.label, canopy::kTextLabel));
+        const float start = 14 + label_width + 12;
+        for (int i = 0; i < canopy::kTracks; ++i) {
+            const auto& t = c.tracks[i];
+            if (!t.shown) continue;
+            const bool data = t.color == canopy::TrackColor::Data;
+            const float k = t.alert && t.blink ? 0.22f : 1.0f;
+            const float* track_rgb = t.alert ? theme_alert_color(t.alert, th.data) : alert_color(t.link_alert, data ? th.data : th.accent);
+            const auto label_rgb = darkened(t.alert ? theme_alert_color(t.alert, th.text) : alert_color(t.link_alert, data ? th.text : th.accent), k);
+            const float a = alpha_of(t.stale);
+            text_.panel(layer, t.label, left, 14, i == 0 ? 527 : 537, canopy::kTextLabel, !left, label_rgb.data(), a);
+            track(layer, left, start, 271, i == 0 ? 525 : 534, i == 0 ? 9 : 4, t.segments, t.level, track_rgb, a, p.block, k);
+        }
+    }
     if (!p.state.empty()) {
         const float state_y = 456 + canopy::kTextState * scale_ / frame.U / 2;
         const bool state_blink = p.state_alert && p.primary_blink_dim;
@@ -493,71 +500,53 @@ void HudView::panel(lv_layer_t* layer, bool left) {
             else { part(th.accent, true); part(th.text, false); }
         }
     }
-    // The two rows are the link's distance and this unit's own readings: the
-    // right panel's brightness, not a stale flight controller's 0.75
-    // (hud_canopy.cpp likewise).
-    const float row_content = p.dim * p.block;
-    // Set as the VRX Pro sets these rows (hud/hud_canopy.cpp), in pieces: an
-    // icon in a slot of its own (iw), igap (8 columns) between it and the
-    // text either side, a bullet before an icon standing alone with igap each
-    // side, and 1.6 igap before the supply. In the strings (ui/hud_data.cpp)
-    // the spaces around them mark where those gaps go.
-    struct Piece { std::string text; bool icon; float gap; bool bullet = false; };   // gap: before it
+    // The two rows: whose reading it is (an icon in a slot of its own, at the
+    // screen edge), then its pieces - on the right blade ending against the
+    // icon. Set as the VRX Pro sets them (hud/hud_canopy.cpp): igap (8
+    // columns) between an icon and the text either side, a bullet before an
+    // icon at 0.68 of the row's colour, each part's gap in tenths of igap
+    // (1.6 before the supply). They take the radio's brightness, not a stale
+    // flight controller's 0.75 (hud_canopy.cpp likewise).
+    const float row_alpha = p.dim * p.block;
     const float igap = 8, icon_slot = 14 * 1.35f * frame.U / frame.UX;
-    auto pieces = [&](const std::string& s) {
-        std::vector<Piece> out; std::string cur; float gap = 0;
-        auto rtrim = [](std::string& t) { while (!t.empty() && t.back() == ' ') t.pop_back(); };
-        auto flush = [&] { if (!cur.empty()) { out.push_back({cur, false, gap}); gap = igap; } cur.clear(); };
-        const std::string bullet = "\xe2\x80\xa2";
-        for (size_t i = 0; i < s.size();) {
-            if (i + 2 < s.size() && uint8_t(s[i]) == 0xee && uint8_t(s[i + 1]) == 0x80) {
-                rtrim(cur);
-                if (cur.size() >= bullet.size() && cur.compare(cur.size() - bullet.size(), bullet.size(), bullet) == 0) {
-                    cur.erase(cur.size() - bullet.size()); rtrim(cur); flush();
-                    out.push_back({bullet, false, out.empty() ? 0 : igap, true}); gap = igap;
-                } else flush();
-                out.push_back({s.substr(i, 3), true, out.empty() ? 0 : igap}); gap = igap;
-                for (i += 3; i < s.size() && s[i] == ' '; ++i) {}
-                continue;
-            }
-            if (s.compare(i, 3, "   ") == 0) {
-                size_t j = i; while (j < s.size() && s[j] == ' ') ++j;
-                if (!(j + 1 < s.size() && uint8_t(s[j]) == 0xee)) { flush(); gap = igap * 1.6f; }
-                cur.append(s, i, j - i); i = j;
-                if (cur.find_first_not_of(' ') == std::string::npos) cur.clear();
-                continue;
-            }
-            cur += s[i++];
+    auto glyph = [](canopy::RowIcon i) -> const char* {
+        switch (i) {
+        case canopy::RowIcon::Drone: return "\xee\x80\x80";
+        case canopy::RowIcon::Goggles: return "\xee\x80\x81";
+        case canopy::RowIcon::Distance: return "\xee\x80\x82";
+        default: return "";
         }
-        flush();
-        return out;
     };
-    auto run = [&](const std::string& s, float x, float y, const float* rgb) {
-        const auto ps = pieces(s);
-        // The bullet before an icon at 0.68 of the row's colour, as the VRX Pro.
-        const float dimmed[3] = {rgb[0] * 0.68f, rgb[1] * 0.68f, rgb[2] * 0.68f};
-        auto ink = [&](const Piece& p) { return p.bullet ? dimmed : rgb; };
-        if (left) {
-            for (const auto& p : ps) {
-                x += p.gap;
-                text_.panel(layer, p.text, true, x, y, canopy::kTextRow, false, ink(p), row_content);
-                x += p.icon ? icon_slot : text_.design_advance(p.text, canopy::kTextRow);
-            }
-        } else {
-            // From the screen edge inwards: the last piece first.
-            for (auto p = ps.rbegin(); p != ps.rend(); ++p) {
-                text_.panel(layer, p->text, false, x, y, canopy::kTextRow, true, ink(*p), row_content);
-                x += (p->icon ? icon_slot : text_.design_advance(p->text, canopy::kTextRow)) + p->gap;
-            }
+    for (int i = 0; i < canopy::kRows; ++i) {
+        const auto& r = c.rows[i];
+        if (!r.shown) continue;
+        const float y = i == 0 ? 560 : 584;
+        struct Piece { std::string text; std::array<float, 3> rgb; float gap; bool icon; };
+        std::vector<Piece> pieces;
+        for (const auto& part : r.parts) {
+            const float g = pieces.empty() ? 0.0f : igap * part.gap / 10.0f;
+            if (part.kind == canopy::RowPart::Kind::Icon) pieces.push_back({glyph(part.icon), darkened(th.text, 1), g, true});
+            else if (part.kind == canopy::RowPart::Kind::Bullet) pieces.push_back({part.text, darkened(th.text, 0.68f), g, false});
+            else pieces.push_back({part.text, darkened(alert_color(part.alert, th.text), 1), g, false});
         }
-        return x;
-    };
-    auto row = [&](const std::string& body, const std::string& tail, float y, const float* body_color, const float* tail_color) {
-        if (left) run(tail, run(body, 14, y, body_color), y, tail_color);
-        else run(body, run(tail, 14, y, tail_color), y, body_color);
-    };
-    row(p.detail1, p.detail1_tail, 560, th.text, alert_color(p.detail1_alert, th.text));
-    row(p.detail2, p.detail2_tail, 584, alert_color(p.detail2_alert, th.text), alert_color(p.supply_alert, th.text));
+        auto width = [&](const Piece& piece) { return piece.icon ? icon_slot : text_.design_advance(piece.text, canopy::kTextRow); };
+        float x = 14;
+        if (r.icon != canopy::RowIcon::None) {
+            text_.panel(layer, glyph(r.icon), left, x, y, canopy::kTextRow, !left, th.text, row_alpha);
+            x += icon_slot + igap;
+        }
+        if (left)
+            for (const auto& piece : pieces) {
+                x += piece.gap;
+                text_.panel(layer, piece.text, true, x, y, canopy::kTextRow, false, piece.rgb.data(), row_alpha);
+                x += width(piece);
+            }
+        else
+            for (auto it = pieces.rbegin(); it != pieces.rend(); ++it) {
+                text_.panel(layer, it->text, false, x, y, canopy::kTextRow, true, it->rgb.data(), row_alpha);
+                x += width(*it) + it->gap;
+            }
+    }
 }
 void HudView::status(lv_layer_t* layer) {
     if (!data_.show_status) return;

@@ -124,13 +124,25 @@ HudData Controller::hud_data(uint64_t now,bool recording_snapshot) const {
     // Armed colours both canopies' rules, as on the VRX Pro (hud_canopy.cpp);
     // only the left one says ARMED.
     left.armed = right.armed = shown_arm_state() == 1;
-    const bool use_cell = m.per_cell && f.have_cell_v;
-    left.upper_label = "CELL";
-    left.lower_label = "SAG";
-    if (flight_heard && (use_cell || f.have_pack_v)) {
-        left.primary = number(use_cell ? f.cell_v : f.pack_v, "%.2f"); left.primary_unit = "V";
-    }
-    if (flight_heard && f.have_amps) { left.secondary = number(f.amps, "%.1f"); left.secondary_unit = "A"; }
+    // The spots (ui/canopy_slots.hpp) from this receiver's readings: the
+    // layout picks what each one shows. As last heard, dimmed once stale.
+    canopy::Readings r;
+    r.fc_fresh = fresh;
+    r.per_cell = m.per_cell;
+    r.have_cell_v = flight_heard && f.have_cell_v; r.cell_v = f.cell_v;
+    r.have_pack_v = flight_heard && f.have_pack_v; r.pack_v = f.pack_v;
+    r.have_amps = flight_heard && f.have_amps; r.amps = f.amps;
+    r.have_speed = flight_heard && f.have_speed; r.speed_kmh = f.speed_kmh;
+    r.have_alt = flight_heard && f.have_alt; r.alt_m = f.alt_m;
+    r.have_lq = flight_heard && f.have_lq; r.lq_pct = f.lq_pct;
+    r.have_rssi = flight_heard && f.have_rssi; r.rssi_pct = f.rssi_pct;
+    r.have_dbm = flight_heard && f.have_dbm; r.rssi_dbm = f.rssi_dbm;
+    r.have_batt_pct = flight_heard && f.have_batt_pct; r.batt_pct = f.batt_pct;
+    r.have_gps = flight_heard && f.have_gps; r.sats = f.sats;
+    r.have_timer = flight_heard && f.have_timer; r.timer_s = f.timer_s;
+    r.have_mode = flight_heard && f.have_mode;
+    if (r.have_mode) r.mode.assign(f.mode, std::find(f.mode, f.mode + sizeof(f.mode), '\0'));
+    if (r.have_cell_v) { r.cell_level = cell_level(f.cell_v); r.sag_level = sag_.level(f.cell_v); }
     left.recording = !recording_time(now).empty();   // ALERTS > Recording's SCREEN
     left.wifi = m.backend.wifi_ap;
     left.debug = m.debug && m.menu.hud.card_logs;   // only where Debug is offered
@@ -150,65 +162,46 @@ HudData Controller::hud_data(uint64_t now,bool recording_snapshot) const {
         left.arm_front = right.arm_front = canopy::arm_front(left.armed, wipe);
         if (wiping) left.state_old = state_old_;
     }
-    if (flight_heard && f.have_cell_v) {
-        left.upper_level = cell_level(f.cell_v);
-        left.lower_level = sag_.level(f.cell_v);
-    }
     // ALERTS > AIR UNIT > Battery's SCREEN (ui/hud_battery.hpp); the vector HUD has no canopy to warn on.
     const int batt_alert = pack_alert(m.hud_warnings && m.hud_style != "vector", fresh, f.batt_alert);
     if (batt_alert > 0) {
-        left.primary_alert = batt_alert;
-        left.upper_alert = batt_alert;
-        left.primary_blink_dim = pack_blink_dim(batt_alert, now);
-        if (f.have_cell_v) left.upper_level = std::max(kWarnedCellLevel, left.upper_level);
+        r.batt_alert = batt_alert;
+        r.batt_blink = left.primary_blink_dim = pack_blink_dim(batt_alert, now);
         // In turns from when it began, after ARMED's hold (Controller::tick).
         if (const char* warning = warn_since_ ? pack_warning(batt_alert, !left.state.empty(), now, warn_since_) : nullptr) {
             left.state = warning; left.state_old.clear();   // a warning holds the slot as it is
             left.state_alert = batt_alert;
         }
     }
-    // The rows read as on the VRX Pro's canopy (hud/hud_canopy.cpp): what is
-    // known, nothing in place of what is not.
-    const bool have_mode = flight_heard && f.have_mode;
-    left.detail1 = std::string("\xee\x80\x80   ") +
-        (have_mode ? std::string(f.mode, std::find(f.mode, f.mode + sizeof(f.mode), '\0')) : std::string());
     const auto& link = m.backend.link;
     const bool linked = t.link_valid(now);
-    const int distance = linked ? link.distance_m : -1;
-    if (distance >= 0) left.detail1 += std::string(have_mode ? "  • " : "• ") + "\xee\x80\x82 " + (distance >= 1000 ? number(distance / 1000.0f, "%.2fkm") : std::to_string(distance) + "m");
-    const bool temperature = t.local_fresh(now) && t.cpu_temperature_x100 != Telemetry::unavailable;
+    r.dist_m = linked ? link.distance_m : -1;
+    r.snr_db = linked && link.radio_valid ? std::max(0.0f, link.snr_db) : -1.0f;
     // The VRX Pro's thresholds and words (ui/canopy.hpp).
-    const auto temperature_alert = canopy::temperature_alert;
-    left.detail2 = "\xee\x80\x81   " + (temperature ? number(t.cpu_temperature_x100 / 100.0f, "%.0fC") : "--C");
-    left.detail2_alert = temperature ? temperature_alert(t.cpu_temperature_x100 / 100.0f) : 0;
+    r.have_vrx_temp = t.local_fresh(now) && t.cpu_temperature_x100 != Telemetry::unavailable;
+    r.vrx_temp_c = t.cpu_temperature_x100 / 100.0f;
     // Local hardware readings may be absent independently of the RF link.
     const int v_mv = m.calibrated_voltage_mv();
-    left.detail2_tail = t.local_fresh(now) && v_mv > 0 ? "   " + number(v_mv / 1000.0f, "%.1fV") : std::string();
-    // Its own TX power (the uplink) as the radio pushes it, after the
-    // temperature, as on the VRX Pro (hud_canopy.cpp), on the VRX's stock scale.
+    if (t.local_fresh(now) && v_mv > 0) r.vrx_volts = v_mv / 1000.0f;
+    // Its own TX power (the uplink) as the radio pushes it, on the VRX's stock scale.
     if (const int dbm = link.gnd_live_dbm; dbm > 0) {
         const int mw = ar_pwr_mw_from_dbm(dbm);
-        left.detail2_tail = (mw >= 1000 ? number(mw / 1000.0f, " \xe2\x80\xa2 %.1fW") : " \xe2\x80\xa2 " + std::to_string(mw) + "mW") + left.detail2_tail;
+        r.vrx_pwr = mw >= 1000 ? number(mw / 1000.0f, "%.1fW") : std::to_string(mw) + "mW";
     }
     // The pack the user set (Battery Type, Battery Cells), else the cells
     // inferred; ALERTS > GROUND UNIT > Battery's SCREEN.
-    if (t.local_fresh(now) && m.supply_warning) left.supply_alert = std::max(0, supply_alert(v_mv, m.battery_cells, m.battery == 1));
+    if (t.local_fresh(now) && m.supply_warning) r.supply_alert = std::max(0, supply_alert(v_mv, m.battery_cells, m.battery == 1));
     const auto rc = m.rc_signal(now);
-    right.upper_label = rc.label(); right.upper_level = rc.level(); right.lower_label = "VIDEO";
-    if (flight_heard && f.have_speed) { right.primary = number(f.speed_kmh, "%.0f"); right.primary_unit = "km/h"; }
-    if (distance >= 0) { right.secondary = std::to_string(distance); right.secondary_unit = "m"; }
-    // The video link's SNR beside it: how far, and how well it hears there
-    // (hud/hud_canopy.cpp: whenever linked, never below 0).
-    if (linked && link.radio_valid) { right.tertiary = number(std::max(0.0f, link.snr_db), "%.0f"); right.tertiary_unit = "dB"; }
+    r.rc_label = rc.label(); r.have_rc = rc.source != RcSource::Unavailable; r.rc_level = rc.level();
     if (linked && link.standby) { right.state = "STANDBY"; right.state_opacity = 1; }
     if (visual.mark > 0) { right.state = "IDLE"; right.state_opacity = visual.mark; }
-    right.lower_alert = warning_.level();
+    r.link_warn = warning_.level();
     // The VIDEO track is the range left, the warning's own blocks (as on the
     // VRX Pro), not the MCS rung; through a loss, the last reading until the
     // link hold runs out (hud/osd_frame.cpp), red from the frozen picture.
     {
         const auto& h = arena_held_;
-        right.lower_level = link_held(now) && h.any
+        r.range_norm = link_held(now) && h.any
             ? gnd::link_range(true, h.mcs, h.bw_step, h.air_power_mw, h.air_live_dbm).norm : 0.0f;
     }
     // The air unit's row holds its last channel, width, power and temperature
@@ -228,15 +221,14 @@ HudData Controller::hud_data(uint64_t now,bool recording_snapshot) const {
     const VtxLine vtx = vtx_line(frequency_valid ? t.frequency_mhz : 0, heard ? held.bw_step : -1,
                                  heard ? vtx_power_text(held.air_power_mw, held.air_live_dbm, held.standby) : std::string(),
                                  have_temp, held.temperature_c);
-    right.detail1 = vtx.head;
-    right.detail1_tail = vtx.temp + "   \xee\x80\x80";
-    right.detail1_alert = have_temp ? temperature_alert(held.temperature_c) : 0;
+    r.vtx_head = vtx.head; r.vtx_temp = vtx.temp;
+    r.vtx_temp_alert = have_temp ? canopy::temperature_alert(held.temperature_c) : 0;
     // The rates and latency as the VRX Pro's (hud/hud_canopy.cpp): the
     // video's while pictures come, the link's while it is up, and the
     // picture's size as last decoded.
     const auto& v = m.backend.video;
     const bool active = video_active(now);
-    right.detail2 = rate_line(active ? video_mbps_ : 0, linked ? link.link_mbps : 0,
+    r.rate_line = rate_line(active ? video_mbps_ : 0, linked ? link.link_mbps : 0,
                               // Each slice's, top first, when timed so (the VRX Pro's
                               // too): a whole picture's lower rows are lit later.
                               active && v.latency_ms >= 0 ? float(v.latency_ms) : -1,
@@ -244,7 +236,9 @@ HudData Controller::hud_data(uint64_t now,bool recording_snapshot) const {
                               // The rate only while pictures arrive: the VRX Pro shows
                               // the rate it measures each second (hud/hud_canopy.cpp),
                               // none once a second has passed without one.
-                              int(v.height), v.stamp_us && now - v.stamp_us < 1000000 ? int(v.fps) : 0) + "   \xee\x80\x81";
+                              int(v.height), v.stamp_us && now - v.stamp_us < 1000000 ? int(v.fps) : 0);
+    const auto spots = canopy::content(m.canopy_layout, r);
+    left.content = spots[0]; right.content = spots[1];
     // ARENA in place of the canopy, as on the VRX Pro (hud_arena.cpp).
     if ((data.arena_style = m.arena_style())) {
         for (auto& p : data.panels) p.visible = false;
@@ -267,7 +261,7 @@ HudData Controller::hud_data(uint64_t now,bool recording_snapshot) const {
     signal.metered = true; signal.level = rc.level(); signal.scale = {"0", "25", "50", "75", "100"};
     // t.mcs is the radio's index; the MCS it names is two under it (ar_mcs_label).
     auto& video = add(HudMetricId::Mcs, "VIDEO MCS", t.link_valid(now) && t.mcs >= 0, std::to_string(ar_mcs_label(t.mcs)));
-    video.metered = true; video.level = right.lower_level;
+    video.metered = true; video.level = r.range_norm;
     add(HudMetricId::FrequencyRaw, t.frequency_mhz > 0 ? "FREQUENCY" : "FREQ RAW", frequency_valid, frequency);
     add(HudMetricId::ReceiverVoltage, "RX SUPPLY", t.local_fresh(now) && v_mv > 0, number(v_mv / 1000.0f, "%.2f"), "V");
     add(HudMetricId::CpuTemperature, "VRX CPU", t.local_fresh(now) && t.cpu_temperature_x100 != Telemetry::unavailable, number(t.cpu_temperature_x100 / 100.0f, "%.0f"), "C");

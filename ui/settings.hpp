@@ -5,6 +5,7 @@
 // reads them all into the UI's preferences, and writes them back.
 
 #include "base/settings.hpp"
+#include "ui/canopy_slots.hpp"
 
 namespace hud::setting {
 
@@ -57,6 +58,11 @@ inline constexpr Setting<int> rx_voltage_offset_mv{"rx_voltage_offset_mv", 0};
 // (motion/tricks.hpp); and the best flight's score, kept for the next.
 inline constexpr Setting<int> trick_mode{"trick_mode", 1};   // 0 OFF 1 AUTO (armed only) 2 ON (armed or not)
 inline constexpr Setting<int> trick_best{"trick_best", 0};
+// What each of the canopy's spots shows: canopy_<left|right>_<spot>, a field's
+// id or "none" (ui/canopy_slots.hpp), set from the fpvOS configurator.
+inline MadeSetting<std::string> canopy_slot(int side, canopy::Slot slot) {
+    return {canopy::setting_key(side, slot), canopy::field_id(canopy::default_layout().at(side, slot))};
+}
 // The trick library's record of each trick (motion::trick_moves()'s ids): times landed, and the most
 // turns landed with.
 inline MadeSetting<int> trick_landed(const char* id) { return {std::string("trick_landed_") + id, 0}; }

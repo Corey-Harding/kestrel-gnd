@@ -17,6 +17,7 @@
 #include "hud/vec_icons.hpp"
 #include "ui/hud_theme.hpp"
 #include "ui/canopy.hpp"
+#include "ui/canopy_slots.hpp"
 #include "ui/hud_battery.hpp"
 #include "ui/right_panel_text.hpp"
 #include "ui/status_icons.hpp"
@@ -116,7 +117,6 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
     static const bool feather = settings_.get(hud::setting::hud_feather);
     canvas_->set_feather(feather ? in.frustum_h / 540.0f * 1.2f : 0.0f);
     const float kWhiteR = TH.text[0],   kWhiteG = TH.text[1],   kWhiteB = TH.text[2];
-    const float kCyanR  = TH.data[0],   kCyanG  = TH.data[1],   kCyanB  = TH.data[2];
     const float kLimeR  = TH.accent[0], kLimeG  = TH.accent[1], kLimeB  = TH.accent[2];
     const float kShadeR = TH.ground[0], kShadeG = TH.ground[1], kShadeB = TH.ground[2];
     const float kIdleR  = TH.quiet[0],  kIdleG  = TH.quiet[1],  kIdleB  = TH.quiet[2];
@@ -127,27 +127,6 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
     // themed: this is a safety signal, not a hue that changes with taste.
     // Thresholds: canopy::temperature_alert (70/85 C), shared with the Ascent.
     // Colours: canopy::alert_rgb.
-    auto alert_into = [](int alert, float base_r, float base_g, float base_b, float& r, float& g, float& b) {
-        const float base[3] = {base_r, base_g, base_b};
-        const float* c = canopy::alert_rgb(alert, base);
-        r = c[0]; g = c[1]; b = c[2];
-    };
-    auto temp_rgb = [&](float c, float base_r, float base_g, float base_b,
-                        float& r, float& g, float& b) {
-        alert_into(canopy::temperature_alert(c), base_r, base_g, base_b, r, g, b);
-    };
-
-    // The goggle's own supply, as every receiver judges it
-    // (kestrel_ui::supply_alert): per cell, over the pack set in ALERTS >
-    // Battery Type / Battery Cells (else the cells inferred), on the reading
-    // calibrated by Voltage Offset (in.vrx_volts); with its Battery's
-    // SCREEN off, never coloured.
-    auto volt_rgb = [&](float volts, float base_r, float base_g, float base_b,
-                        float& r, float& g, float& b) {
-        alert_into(prefs_.supply_warning ? kestrel_ui::supply_alert((int)lroundf(volts * 1000.0f), prefs_.battery_cells, prefs_.battery == 1) : 0,
-                   base_r, base_g, base_b, r, g, b);
-    };
-
     // Panel height in real pixels, so the vector icons can be rasterized at
     // the size they are actually drawn rather than upsampled from a fixed one.
     const int screen_px_h = (dev && dev->has_output())
@@ -268,9 +247,6 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
     // carried into the icon rows below - dimming units down there just made
     // them look muddy, and those rows read better all one white.
     const float kUnitStep = 0.72f;
-    const float ur = kWhiteR * dim * kUnitStep,
-                ug = kWhiteG * dim * kUnitStep,
-                ub = kWhiteB * dim * kUnitStep;
 
     // How far to step past a number, measured as if every digit were a 0.
     // The face is proportional - 1 is narrower than 0 - so advancing by the
@@ -287,6 +263,161 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
             ref[i] = isdigit((unsigned char)sN[i]) ? '0' : sN[i];
         ref[n] = 0;
         return canvas_->text_width(ref, size);
+    };
+
+    // What each spot shows (ui/canopy_slots.hpp), as HUD > the configurator's
+    // layout picks it, from this unit's readings - the AR9311s fill the same
+    // Readings (ui/hud_data.cpp), so the two canopies say the same.
+    canopy::Readings rd;
+    rd.fc_fresh = bf_fresh;
+    rd.per_cell = prefs_.per_cell;
+    rd.have_cell_v = in.bf.have_cell_v; rd.cell_v = in.bf.cell_v;
+    rd.have_pack_v = in.bf.have_pack_v; rd.pack_v = in.bf.pack_v;
+    rd.have_amps = in.bf.have_amps; rd.amps = in.bf.amps;
+    rd.have_speed = in.bf.have_speed; rd.speed_kmh = in.bf.speed_kmh;
+    rd.have_alt = in.bf.have_alt; rd.alt_m = in.bf.alt_m;
+    rd.have_lq = in.bf.have_lq; rd.lq_pct = in.bf.lq_pct;
+    rd.have_rssi = in.bf.have_rssi; rd.rssi_pct = in.bf.rssi_pct;
+    rd.have_dbm = in.bf.have_dbm; rd.rssi_dbm = in.bf.rssi_dbm;
+    rd.have_batt_pct = in.bf.have_batt_pct; rd.batt_pct = in.bf.batt_pct;
+    rd.have_gps = in.bf.have_gps; rd.sats = in.bf.sats;
+    rd.have_timer = in.bf.have_timer; rd.timer_s = in.bf.timer_s;
+    rd.have_mode = in.bf.have_mode;
+    if (rd.have_mode) rd.mode.assign(in.bf.mode, strnlen(in.bf.mode, sizeof(in.bf.mode)));
+    {
+        const float cell = in.bf.have_cell_v ? in.bf.cell_v : 0.0f;
+        rd.cell_level = kestrel_ui::cell_level(cell);
+        rd.sag_level = canopy_sag_.level(cell);
+    }
+    rd.batt_alert = batt_alert; rd.batt_blink = batt_blink;
+    rd.dist_m = in.dist_m; rd.snr_db = in.snr_db;
+    // RC: Link Quality only. RSSI (a percentage, or CRSF's dBm) is a signal
+    // strength, not how much of the control stream is getting through, and
+    // mixing the two made the same track mean different things on different
+    // receivers. No LQ element, empty track.
+    // Named as every receiver names it (kestrel_ui::RcSignal::label): RC LQ,
+    // or RC -- where the FC sends none.
+    rd.rc_label = in.bf.have_lq ? "RC LQ" : "RC --"; rd.have_rc = in.bf.have_lq; rd.rc_level = in.bf.lq_pct / 100.0f;
+    rd.range_norm = in.range_norm; rd.link_warn = in.link_warn;
+    rd.have_vrx_temp = true; rd.vrx_temp_c = in.vrx_temp_c;
+    rd.vrx_pwr = in.vrx_pwr; rd.vrx_volts = in.vrx_volts;
+    // The goggle's own supply, as every receiver judges it
+    // (kestrel_ui::supply_alert): per cell, over the pack set in ALERTS >
+    // Battery Type / Battery Cells (else the cells inferred), on the reading
+    // calibrated by Voltage Offset (in.vrx_volts); with its Battery's
+    // SCREEN off, never coloured.
+    rd.supply_alert = prefs_.supply_warning && in.vrx_volts > 0.5f
+        ? std::max(0, kestrel_ui::supply_alert((int)lroundf(in.vrx_volts * 1000.0f), prefs_.battery_cells, prefs_.battery == 1)) : 0;
+    {
+        // In every receiver's words (ui/right_panel_text.hpp): the channel and
+        // how wide the video link is on it ("5839@20MHz" - the width moves at
+        // run time), the power, the temperature; and rate, latency (each
+        // slice's, top first, in every frame mode), then mode.
+        const kestrel_ui::VtxLine vtx = kestrel_ui::vtx_line(in.link_freq_mhz, in.link_bw_idx, in.vtx_pwr,
+                                                             in.vtx_temp_valid, in.vtx_temp_c);
+        rd.vtx_head = vtx.head; rd.vtx_temp = vtx.temp;
+        rd.vtx_temp_alert = in.vtx_temp_valid ? canopy::temperature_alert(in.vtx_temp_c) : 0;
+        rd.rate_line = kestrel_ui::rate_line(in.mbps, in.link_mbps, in.have_lat ? in.lat_med_ms : -1.0f,
+                                             in.lat_slice_ms, in.lat_nslices, in.v_h, in.fps);
+    }
+    const auto spots = canopy::content(prefs_.canopy_layout, rd);
+    // Each reading's brightness: the panel's, and 0.75 more from a flight
+    // controller gone quiet.
+    auto item_dim = [&](bool stale) { return f_block * idle_dim * (stale ? 0.75f : 1.0f); };
+
+    // Headline: the big figure at the screen edge, then the smaller ones
+    // inboard, a bullet before each - voltage and current on the left, speed,
+    // distance and SNR on the right by default. Units sit a step below the
+    // value they belong to: the figure is what you read, the unit only says
+    // what it is in. The state label (left) lines up on the first smaller one.
+    auto draw_figures = [&](bool left, const canopy::PanelContent& c, float* state_x_out) {
+        const float base = MY(512.0f) + 0.25f * T_BIG;   // one baseline for the row
+        const float dir = left ? 1.0f : -1.0f;
+        float x = left ? LXo(kEdge) : RXo(kEdge);
+        bool any = false, first_small = true;
+        for (int i = 0; i < canopy::kFigures; i++) {
+            const auto& fig = c.figures[i];
+            const bool big = (i == 0);
+            if (!fig.shown || (!big && !fig.known)) continue;
+            const float d = item_dim(fig.stale);
+            if (any) {
+                const float bd = f_block * idle_dim * 0.42f;
+                canvas_->text("\xE2\x80\xA2", x, BL(base, T_UNIT), T_UNIT, !left, bd, bd, bd);
+                x += dir * (canvas_->text_width("\xE2\x80\xA2", T_UNIT) + 10.0f * U);
+            }
+            any = true;
+            if (!big && first_small) {
+                if (left && state_x_out) *state_x_out = x;   // the state label lines up here
+                first_small = false;
+            }
+            if (!fig.known) {
+                canvas_->text("--", x, BL(base, T_BIG), T_BIG, !left, 0.45f, 0.45f, 0.45f);
+                x += dir * (canvas_->text_width("--", T_BIG) + 10.0f * U);
+                continue;
+            }
+            const float vs = big ? T_BIG : T_UNIT;
+            const float us = canopy::figure_unit_size(big, fig.unit) * sd;
+            float v[3], u[3];
+            if (fig.alert) {
+                // The flight pack's warning: value and unit in the theme's
+                // warn or crit colour, the headline blinking when critical.
+                const float* a = fig.alert == 2 ? TH.crit : TH.warn;
+                const float k = d * (fig.blink ? 0.22f : 1.0f);
+                for (int j = 0; j < 3; j++) v[j] = u[j] = a[j] * k;
+            } else {
+                for (int j = 0; j < 3; j++) {
+                    v[j] = big ? TH.text[j] * d : d * 0.82f;
+                    u[j] = TH.text[j] * d * kUnitStep;
+                }
+            }
+            const char* value = fig.value.c_str();
+            const char* unit = fig.unit.c_str();
+            if (left) {
+                canvas_->text(value, x, BL(base, vs), vs, false, v[0], v[1], v[2]);
+                x += num_adv(value, vs);
+                if (*unit) canvas_->text(unit, x, BL(base, us), us, false, u[0], u[1], u[2]);
+                x += canvas_->text_width(unit, us);
+            } else {
+                if (*unit) canvas_->text(unit, x, BL(base, us), us, true, u[0], u[1], u[2]);
+                x -= canvas_->text_width(unit, us);
+                canvas_->text(value, x, BL(base, vs), vs, true, v[0], v[1], v[2]);
+                x -= num_adv(value, vs);
+            }
+            x += dir * 10.0f * U;
+        }
+    };
+
+    // The two tracks, their names before them: the thick one, and the thin
+    // one under it. Track names sit at the same strength as the track they
+    // name - they are part of the gauge, not a caption under it. A data track
+    // (CELL, RC) is named in the text colour, an accent one (SAG, VIDEO) in
+    // its own; the flight pack's warning and the video link's (amber, then
+    // red, with the screen-edge glow, osd.cpp) colour name and track alike.
+    auto draw_tracks = [&](bool left, const canopy::PanelContent& c) {
+        // The track starts a fixed gap after the widest of the names, not at
+        // a hard-coded inset: this font is condensed, and a guessed inset
+        // left a third of the panel empty between a name and its track.
+        float lab_w = 0.0f;
+        for (const auto& t : c.tracks)
+            if (t.shown) lab_w = fmaxf(lab_w, canvas_->text_width(t.label.c_str(), T_LABEL));
+        float tx0, tw;
+        if (left) { tx0 = LXo(kEdge) + lab_w + kLabelGap * UX; tw = LXo(271.0f) - tx0; }
+        else      { tx0 = RXo(271.0f); tw = (RXo(kEdge) - lab_w - kLabelGap * UX) - tx0; }
+        for (int i = 0; i < canopy::kTracks; i++) {
+            const auto& t = c.tracks[i];
+            if (!t.shown) continue;
+            const float d = item_dim(t.stale) * (t.blink ? 0.22f : 1.0f);
+            const bool data = t.color == canopy::TrackColor::Data;
+            const float* warn = t.alert == 2 ? TH.crit : TH.warn;
+            const float* trgb = t.alert ? warn : canopy::alert_rgb(t.link_alert, data ? TH.data : TH.accent);
+            const float* lrgb = t.alert ? warn : canopy::alert_rgb(t.link_alert, data ? TH.text : TH.accent);
+            canvas_->text(t.label.c_str(), left ? LXo(kEdge) : RXo(kEdge), MY(i == 0 ? 527.0f : 537.0f), T_LABEL, !left,
+                          lrgb[0] * d, lrgb[1] * d, lrgb[2] * d);
+            const bool thin = t.segments == canopy::kSegmentsThin;
+            const float lo = i == 0 ? 0.70f : thin ? 0.55f : 0.60f, hi = thin ? 0.85f : 1.00f;
+            canvas_->seg_track(tx0, MY(i == 0 ? 525.0f : 534.0f), tw, (i == 0 ? 9.0f : 4.0f) * U, t.segments,
+                               t.level, left, trgb[0], trgb[1], trgb[2], lo * d, hi * d, f_block);
+        }
     };
 
     // Arm state colours the rules, and changing it is not instant: the new
@@ -449,44 +580,7 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
     // a fixed offset - the label is drawn after it now.
     float state_x = LXo(kEdge + 46.0f);
 
-    // Headline: voltage, then current in the small slot. Voltage is per cell by
-    // default — the same number on any pack size, where a pack figure means
-    // nothing until you know the cell count.
-    {
-        float x    = LXo(kEdge);
-        float base = MY(512.0f) + 0.25f * T_BIG;   // one baseline for the row
-        bool have_v = !prefs_.per_cell ? in.bf.have_pack_v : in.bf.have_cell_v;
-        float vv    = !prefs_.per_cell ? in.bf.pack_v      : in.bf.cell_v;
-        if (have_v) {
-            snprintf(buf, sizeof(buf), "%.2f", vv);
-            if (batt_rgb) {
-                const float k = dim * (batt_blink ? 0.22f : 1.0f);
-                canvas_->text(buf, x, BL(base, T_BIG), T_BIG, false, batt_rgb[0] * k, batt_rgb[1] * k, batt_rgb[2] * k);
-                x += num_adv(buf, T_BIG);
-                canvas_->text("V", x, BL(base, T_UNIT), T_UNIT, false, batt_rgb[0] * k, batt_rgb[1] * k, batt_rgb[2] * k);
-            } else {
-                canvas_->text(buf, x, BL(base, T_BIG), T_BIG, false,
-                          kWhiteR * dim, kWhiteG * dim, kWhiteB * dim);
-                x += num_adv(buf, T_BIG);
-                canvas_->text("V", x, BL(base, T_UNIT), T_UNIT, false, ur, ug, ub);
-            }
-            x += canvas_->text_width("V", T_UNIT) + 10.0f * U;
-        } else {
-            canvas_->text("--", x, BL(base, T_BIG), T_BIG, false, 0.45f, 0.45f, 0.45f);
-            x += canvas_->text_width("--", T_BIG) + 10.0f * U;
-        }
-        if (in.bf.have_amps) {
-            canvas_->text("\xE2\x80\xA2", x, BL(base, T_UNIT), T_UNIT, false,
-                      dim * 0.42f, dim * 0.42f, dim * 0.42f);
-            x += canvas_->text_width("\xE2\x80\xA2", T_UNIT) + 10.0f * U;
-            state_x = x;                            // the state label lines up here
-            snprintf(buf, sizeof(buf), "%.1f", in.bf.amps);
-            canvas_->text(buf, x, BL(base, T_UNIT), T_UNIT, false,
-                      dim * 0.82f, dim * 0.82f, dim * 0.82f);
-            x += num_adv(buf, T_UNIT);
-            canvas_->text("A", x, BL(base, T_SMALL), T_SMALL, false, ur, ug, ub);
-        }
-    }
+    draw_figures(true, spots[0], &state_x);
 
     // Top rule, interrupted by the state label. Disarmed says so; armed hands
     // the slot to the flight timer once the transition has been seen.
@@ -692,42 +786,7 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
         // the blade. Two rails, and the ground's own tip, carry the shape.
     }
 
-    // Track 1 — cell level, 3.30V empty to 4.20V full.
-    // Track 2 — sag: how far the cell is below its own 10 s average
-    // (kestrel_ui::CellSag). It is the same reading as the headline, shown as
-    // stress rather than state, and it is only meaningful next to the current
-    // draw. 0.5V of droop is the whole track; that is a hard pull on a tired
-    // pack and about the point a 4S starts hitting its low-voltage cut.
-    {
-        const float cell = in.bf.have_cell_v ? in.bf.cell_v : 0.0f;
-        float lvl = kestrel_ui::cell_level(cell);
-        const float sag = canopy_sag_.level(cell);
-        if (batt_rgb && in.bf.have_cell_v) lvl = fmaxf(kestrel_ui::kWarnedCellLevel, lvl);
-        const float* cell_rgb = batt_rgb ? batt_rgb : TH.text;
-        const float* track_rgb = batt_rgb ? batt_rgb : TH.data;
-        const float ck = dim * (batt_blink ? 0.22f : 1.0f);
-        // Track names sit at the same strength as the track they name - they
-        // are part of the gauge, not a caption under it, and held back at
-        // 0.55/0.62 they read as disabled next to a lit bar.
-        canvas_->text("CELL", LXo(kEdge), MY(527.0f), T_LABEL, false,
-                  cell_rgb[0] * ck, cell_rgb[1] * ck, cell_rgb[2] * ck);
-        // The track starts a fixed gap after the widest of the two names, not
-        // at a hard-coded inset. The inset was a guess at how wide the labels
-        // would render, and this font is condensed and unspaced where the
-        // design's was not - so the guess left a third of the panel empty
-        // between a name and the thing it names. Measure instead.
-        float lab_w = fmaxf(canvas_->text_width("CELL", T_LABEL), canvas_->text_width("SAG", T_LABEL));
-        float tx0   = LXo(kEdge) + lab_w + kLabelGap * UX;
-        float tw    = LXo(271.0f) - tx0;
-        canvas_->seg_track(tx0, MY(525.0f), tw, 9.0f * U, kSegsMain,
-                       lvl, true, track_rgb[0], track_rgb[1], track_rgb[2], 0.70f * ck, 1.00f * ck,
-                       f_block);
-        canvas_->text("SAG", LXo(kEdge), MY(537.0f), T_LABEL, false,
-                  kLimeR * dim, kLimeG * dim, kLimeB * dim);
-        canvas_->seg_track(tx0, MY(534.0f), tw, 4.0f * U, kSegsMain,
-                       sag, true, kLimeR, kLimeG, kLimeB, 0.60f * dim, 1.00f * dim,
-                       f_block);
-    }
+    draw_tracks(true, spots[0]);
 
     // The two bottom rows are read by whose reading they are: the aircraft
     // first, this box second. Each opens with the icon that says which, so the
@@ -757,84 +816,60 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
     };
     // Icon and label are one object, so they share a colour - and that colour
     // is the theme's text white, the same one the voltage reading above uses.
-    // They used to be two different dimmed tints (a 0.8/0.85/0.9 icon and a
-    // flat 0.62 grey label), which read as muddy next to a white number on
-    // the same panel.
-    // The two rows are the link's distance and this unit's own readings, not
-    // the flight controller's, so they take the right panel's brightness and
-    // not the 0.75 of a stale flight controller.
-    const float row_dim = f_block * idle_dim;
-    const float ir = kWhiteR * row_dim, ig = kWhiteG * row_dim, ib = kWhiteB * row_dim;
-    const float tr = ir, tg = ig, tb = ib;
-
-    // Drone row: what the aircraft is doing, and how far away it is doing it.
-    {
-        float base = MY(560.0f) + 0.25f * T_ROW;
-        float x    = LXo(kEdge);
-        icon(VecIcon::Drone, x, base, ir, ig, ib);
-        x += iw + igap;
-        if (in.bf.have_mode) {
-            canvas_->text(in.bf.mode, x, BL(base, T_ROW), T_ROW, false, tr, tg, tb);
-            x += canvas_->text_width(in.bf.mode, T_ROW) + igap;
+    // The rows are mostly the link's and this unit's own readings, not the
+    // flight controller's, so they take the radio's brightness and not the
+    // 0.75 of a stale flight controller. Each opens with the icon that says
+    // whose reading it is, at the outboard end where the eye arrives; on the
+    // right blade the pieces end against it.
+    auto draw_rows = [&](bool left, const canopy::PanelContent& c) {
+        const float rdim = f_block * idle_dim;
+        const float wr = kWhiteR * rdim, wg = kWhiteG * rdim, wb = kWhiteB * rdim;
+        auto vec = [](canopy::RowIcon i) {
+            return i == canopy::RowIcon::Goggles ? VecIcon::Goggles
+                 : i == canopy::RowIcon::Distance ? VecIcon::Distance : VecIcon::Drone;
+        };
+        auto width = [&](const canopy::RowPart& part) {
+            return part.kind == canopy::RowPart::Kind::Icon ? iw : canvas_->text_width(part.text.c_str(), T_ROW);
+        };
+        // A piece at x: its left edge on the left blade, its right edge on the right.
+        auto draw = [&](const canopy::RowPart& part, float x, float base) {
+            if (part.kind == canopy::RowPart::Kind::Icon) {
+                icon(vec(part.icon), left ? x : x - iw, base, wr, wg, wb);
+            } else if (part.kind == canopy::RowPart::Kind::Bullet) {
+                canvas_->text(part.text.c_str(), x, BL(base, T_ROW), T_ROW, !left, wr * 0.68f, wg * 0.68f, wb * 0.68f);
+            } else {
+                const float* rgb = canopy::alert_rgb(part.alert, TH.text);
+                canvas_->text(part.text.c_str(), x, BL(base, T_ROW), T_ROW, !left, rgb[0] * rdim, rgb[1] * rdim, rgb[2] * rdim);
+            }
+        };
+        for (int i = 0; i < canopy::kRows; i++) {
+            const auto& r = c.rows[i];
+            if (!r.shown) continue;
+            const float base = MY(i == 0 ? 560.0f : 584.0f) + 0.25f * T_ROW;
+            const bool has_icon = r.icon != canopy::RowIcon::None;
+            if (left) {
+                float x = LXo(kEdge);
+                if (has_icon) { icon(vec(r.icon), x, base, wr, wg, wb); x += iw + igap; }
+                for (size_t k = 0; k < r.parts.size(); k++) {
+                    if (k) x += igap * r.parts[k].gap / 10.0f;
+                    draw(r.parts[k], x, base);
+                    x += width(r.parts[k]);
+                }
+            } else {
+                float x = RXo(kEdge);
+                if (has_icon) { icon(vec(r.icon), x - iw, base, wr, wg, wb); x -= iw + igap; }
+                for (size_t k = r.parts.size(); k-- > 0;) {
+                    draw(r.parts[k], x, base);
+                    x -= width(r.parts[k]);
+                    if (k) x -= igap * r.parts[k].gap / 10.0f;
+                }
+            }
         }
-        if (in.dist_m >= 0) {
-            canvas_->text("\xE2\x80\xA2", x, BL(base, T_ROW), T_ROW, false,
-                      tr * 0.68f, tg * 0.68f, tb * 0.68f);
-            x += canvas_->text_width("\xE2\x80\xA2", T_ROW) + igap;
-            icon(VecIcon::Distance, x, base, ir, ig, ib);
-            x += iw + igap;
-            if (in.dist_m >= 1000) snprintf(buf, sizeof(buf), "%.2fkm", in.dist_m / 1000.0f);
-            else                        snprintf(buf, sizeof(buf), "%dm", in.dist_m);
-            canvas_->text(buf, x, BL(base, T_ROW), T_ROW, false, tr, tg, tb);
-        }
-    }
-
-    // Goggle row: this unit's own SoC temperature. The barrel-jack battery
-    // belongs beside it, but nothing reads that ADC yet (the baseband's
-    // PRJ_CMD_GET_ADC_VALUE path is unwired), so the slot stays empty rather
-    // than showing an invented voltage.
-    {
-        float base = MY(584.0f) + 0.25f * T_ROW;
-        float x    = LXo(kEdge);
-        icon(VecIcon::Goggles, x, base, ir, ig, ib);
-        x += iw + igap;
-        snprintf(buf, sizeof(buf), "%.0fC", in.vrx_temp_c);   // the goggles icon says whose
-        float vr, vg, vb;
-        temp_rgb(in.vrx_temp_c, tr, tg, tb, vr, vg, vb);
-        canvas_->text(buf, x, BL(base, T_ROW), T_ROW, false, vr, vg, vb);
-        x += canvas_->text_width(buf, T_ROW);              // the end of what is drawn so far
-
-        // Its own TX power (the uplink), as the radio pushes it.
-        if (in.vrx_pwr[0]) {
-            snprintf(buf, sizeof(buf), " \xE2\x80\xA2 %s", in.vrx_pwr);
-            canvas_->text(buf, x, BL(base, T_ROW), T_ROW, false, tr, tg, tb);
-            x += canvas_->text_width(buf, T_ROW);
-        }
-
-        // The goggle's own supply, beside its temperature - the two readings
-        // that are about this unit rather than the aircraft. Drawn only when
-        // the ADC has actually produced a value; an unwired or failed read
-        // leaves the slot empty instead of showing a plausible-looking zero.
-        if (in.vrx_volts > 0.5f) {
-            x += igap * 1.6f;
-            float br, bg, bb;
-            volt_rgb(in.vrx_volts, tr, tg, tb, br, bg, bb);
-            snprintf(buf, sizeof(buf), "%.1fV", in.vrx_volts);
-            canvas_->text(buf, x, BL(base, T_ROW), T_ROW, false, br, bg, bb);
-            x += canvas_->text_width(buf, T_ROW);
-        }
-    }
+    };
+    draw_rows(true, spots[0]);
 
     // ---------------- RIGHT PANEL — the links ----------------
     canvas_->set_transform(mvp_rs);
-
-    // idle_dim already carries the link state, and it is the deeper of the
-    // two - stacking the old 0.75 on top of it only made the right panel
-    // darker than the left for the same condition.
-    const float ldim = idle_dim * f_block;
-    const float lur = kWhiteR * ldim * kUnitStep,
-                lug = kWhiteG * ldim * kUnitStep,
-                lub = kWhiteB * ldim * kUnitStep;
 
     {
         float xs[4], tops[4], bots[4];
@@ -981,133 +1016,11 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
     // vertex where the bottom angled edge begins (mirrored on this panel).
     rule(false, -kBleed, kFrameEnd, MY(596.0f), 2.2f * U, kRailAlpha);
 
-    // Headline: distance in the small slot, ground speed in the big one —
-    // mirroring voltage and current on the left.
-    {
-        float x    = RXo(kEdge);
-        float base = MY(512.0f) + 0.25f * T_BIG;   // one baseline for the row
-        if (in.bf.have_speed) {
-            canvas_->text("km/h", x, BL(base, T_SMALL), T_SMALL, true, lur, lug, lub);
-            x -= canvas_->text_width("km/h", T_SMALL);
-            snprintf(buf, sizeof(buf), "%.0f", in.bf.speed_kmh);
-            canvas_->text(buf, x, BL(base, T_BIG), T_BIG, true,
-                      kWhiteR * dim, kWhiteG * dim, kWhiteB * dim);
-            x -= num_adv(buf, T_BIG) + 10.0f * U;   // held still as the digits change
-        } else {
-            canvas_->text("--", x, BL(base, T_BIG), T_BIG, true, 0.45f, 0.45f, 0.45f);
-            x -= canvas_->text_width("--", T_BIG) + 10.0f * U;
-        }
-        if (in.dist_m >= 0) {
-            canvas_->text("\xE2\x80\xA2", x, BL(base, T_UNIT), T_UNIT, true,
-                      ldim * 0.42f, ldim * 0.42f, ldim * 0.42f);
-            x -= canvas_->text_width("\xE2\x80\xA2", T_UNIT) + 10.0f * U;
-            canvas_->text("m", x, BL(base, T_SMALL), T_SMALL, true, lur, lug, lub);
-            x -= canvas_->text_width("m", T_SMALL);
-            snprintf(buf, sizeof(buf), "%d", in.dist_m);
-            canvas_->text(buf, x, BL(base, T_UNIT), T_UNIT, true,
-                      ldim * 0.82f, ldim * 0.82f, ldim * 0.82f);
-            x -= num_adv(buf, T_UNIT) + 10.0f * U;
-        }
-        // The video link's SNR beside the distance: how far, and how well it
-        // hears at that distance.
-        if (in.snr_db >= 0.0f) {
-            canvas_->text("\xE2\x80\xA2", x, BL(base, T_UNIT), T_UNIT, true,
-                      ldim * 0.42f, ldim * 0.42f, ldim * 0.42f);
-            x -= canvas_->text_width("\xE2\x80\xA2", T_UNIT) + 10.0f * U;
-            canvas_->text("dB", x, BL(base, T_SMALL), T_SMALL, true, lur, lug, lub);
-            x -= canvas_->text_width("dB", T_SMALL);
-            snprintf(buf, sizeof(buf), "%.0f", in.snr_db);
-            canvas_->text(buf, x, BL(base, T_UNIT), T_UNIT, true,
-                      ldim * 0.82f, ldim * 0.82f, ldim * 0.82f);
-        }
-    }
+    draw_figures(false, spots[1], nullptr);
 
-    // Track 1 — the control link, from Betaflight's Link Quality element.
-    // Track 2 — the video link's MCS rung. They are different systems
-    // that fail independently, which is why both are named.
-    {
-        // Link Quality only. RSSI (a percentage, or CRSF's dBm) is a signal
-        // strength, not how much of the control stream is getting through,
-        // and mixing the two made the same track mean different things on
-        // different receivers. No LQ element, empty track.
-        float rc = 0.0f;
-        bool have_rc = false;
-        if (in.bf.have_lq) { rc = in.bf.lq_pct / 100.0f; have_rc = true; }
-        // Named as every receiver names it (kestrel_ui::RcSignal::label):
-        // RC LQ, or RC -- where the FC sends none.
-        const char* rc_label = have_rc ? "RC LQ" : "RC --";
-        canvas_->text(rc_label, RXo(kEdge), MY(527.0f), T_LABEL, true,
-                  kWhiteR * ldim, kWhiteG * ldim, kWhiteB * ldim);
-        float rlab_w = fmaxf(canvas_->text_width(rc_label, T_LABEL), canvas_->text_width("VIDEO", T_LABEL));
-        float rx0    = RXo(271.0f);
-        float rtw    = (RXo(kEdge) - rlab_w - kLabelGap * UX) - rx0;
-        canvas_->seg_track(rx0, MY(525.0f), rtw, 9.0f * U, kSegsMain,
-                       have_rc ? rc : 0.0f, false, kCyanR, kCyanG, kCyanB,
-                       0.70f * ldim, 1.00f * ldim, f_block);
-        // Amber, then red, with the screen-edge warning (osd.cpp, off these blocks):
-        // the track that explains the glow wears its colour.
-        float vr, vg, vb;
-        alert_into(in.link_warn, kLimeR, kLimeG, kLimeB, vr, vg, vb);
-        canvas_->text("VIDEO", RXo(kEdge), MY(537.0f), T_LABEL, true,
-                  vr * ldim, vg * ldim, vb * ldim);
-        canvas_->seg_track(rx0, MY(534.0f), rtw, 4.0f * U, kSegsThin,
-                       in.range_norm, false, vr, vg, vb,
-                       0.55f * ldim, 0.85f * ldim, f_block);
-    }
+    draw_tracks(false, spots[1]);
 
-    // The two bottom rows are the same idea as the left panel's, mirrored:
-    // whose reading it is, said by the icon, at the outboard end where the eye
-    // arrives. Air unit first, this box second - so on both panels the drone's
-    // row sits above the goggle's.
-    // Same metrics as the left panel; only the dimming differs, because this
-    // side follows the radio and that one follows the flight controller.
-    const float lir = kWhiteR * ldim, lig = kWhiteG * ldim, lib = kWhiteB * ldim;
-    const float ltr = lir, ltg = lig, ltb = lib;   // see the left panel
-
-    // Drone row: the link frequency, what the air unit is spending, and how
-    // hot that makes it - one "VTX" line rather than three separate rows,
-    // since all three are read together and none of them alone is the point.
-    {
-        float base = MY(560.0f) + 0.25f * T_ROW;
-        float x    = RXo(kEdge) - iw;
-        icon(VecIcon::Drone, x, base, lir, lig, lib);
-        x -= igap;
-        // In every receiver's words (ui/right_panel_text.hpp): the channel and
-        // how wide the video link is on it ("5839@20MHz" - the width moves at
-        // run time), the power, the temperature.
-        const kestrel_ui::VtxLine vtx = kestrel_ui::vtx_line(in.link_freq_mhz, in.link_bw_idx, in.vtx_pwr,
-                                                             in.vtx_temp_valid, in.vtx_temp_c);
-        float vtxr = ltr, vtxg = ltg, vtxb = ltb;
-        if (in.vtx_temp_valid) temp_rgb(in.vtx_temp_c, ltr, ltg, ltb, vtxr, vtxg, vtxb);
-        // Right-aligned, so the temperature - the segment that needs its own
-        // colour - is drawn last and does not have to be cut out of a string
-        // already coloured for the rest of the line.
-        if (!vtx.temp.empty()) {
-            const float by = BL(base, T_ROW);
-            canvas_->text(vtx.temp.c_str(), x, by, T_ROW, true, vtxr, vtxg, vtxb);
-            canvas_->text(vtx.head.c_str(), x - canvas_->text_width(vtx.temp.c_str(), T_ROW), by, T_ROW, true, ltr, ltg, ltb);
-        } else if (!vtx.head.empty()) {
-            canvas_->text(vtx.head.c_str(), x, BL(base, T_ROW), T_ROW, true, ltr, ltg, ltb);
-        }
-    }
-
-    // Goggle row: what this box is actually receiving and decoding. Mode,
-    // bitrate and latency sit together because each is read against the other
-    // two - 18 Mbps is generous at 1080p60 and thin at 1080p120, and neither
-    // figure says anything about how long the picture takes to arrive.
-    {
-        // Rate, latency (each slice's, top first, in every frame mode), then
-        // mode - the mode at the right end, which never moves - in every
-        // receiver's words (ui/right_panel_text.hpp).
-        snprintf(buf, sizeof(buf), "%s", kestrel_ui::rate_line(in.mbps, in.link_mbps, in.have_lat ? in.lat_med_ms : -1.0f,
-                                                               in.lat_slice_ms, in.lat_nslices, in.v_h, in.fps).c_str());
-
-        float base = MY(584.0f) + 0.25f * T_ROW;
-        float x    = RXo(kEdge) - iw;
-        icon(VecIcon::Goggles, x, base, lir, lig, lib);
-        x -= igap;
-        canvas_->text(buf, x, BL(base, T_ROW), T_ROW, true, ltr, ltg, ltb);
-    }
+    draw_rows(false, spots[1]);
 }
 
 // While a side is being picked: each blade's name over it, the picked one in

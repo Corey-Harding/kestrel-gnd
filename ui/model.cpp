@@ -337,6 +337,14 @@ void Model::set_preferences(const UiPreferences& p) {
         p.battery<0 || p.battery>1 || p.battery_cells<0 || p.battery_cells>6 ||
         p.voltage_offset_mv<-1000 || p.voltage_offset_mv>1500 || (p.voltage_offset_mv%50)!=0)
         throw std::invalid_argument("Invalid UI preferences");
+    for (int side = 0; side < 2; ++side)
+        for (int i = 0; i < canopy::kSlots; ++i) {
+            const auto f = p.canopy_layout.at(side, canopy::Slot(i));
+            const auto* info = canopy::field_info(f);
+            if (f != canopy::Field::None && (!info || info->kind != canopy::slot_kind(canopy::Slot(i))))
+                throw std::invalid_argument("Invalid canopy layout");
+        }
+    canopy_layout = p.canopy_layout;
     theme = p.theme; fps = p.fps; key_repeat = p.repeat; show_hud = p.hud != 0; if (p.hud) hud_overlay = p.hud; hud_warnings = p.hud_warnings; per_cell = p.per_cell;
     clock=p.clock;
     bf_osd=p.bf_osd;debug=p.debug;dynamic=p.dynamic;

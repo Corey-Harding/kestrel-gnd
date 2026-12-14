@@ -29,6 +29,7 @@
 #include "ui/frame_rate.hpp"
 #include "ui/record_on_arm.hpp"
 #include "ui/canopy.hpp"
+#include "ui/remote_config.hpp"
 #include "msp/msp_osd.hpp"
 #include "hud/bg_video.hpp"
 #include "hud/gallery.hpp"
@@ -384,6 +385,9 @@ class OSD : public display::VideoListener {
         // warning, and ALERTS: the craft's and the goggle's own low battery
         // (its Battery Type, Cells, Voltage Offset), and the beeper's sounds.
         kestrel_ui::UiPreferences prefs_;
+        // The fpvOS configurator's changes to them (ui/remote_config.hpp):
+        // looked for each frame (frame_timers), the canopy's spots only.
+        std::unique_ptr<kestrel_ui::remote_config::Watcher> configurator_;
         // HUD Style's values, in the order the menu cycles through them: OFF
         // first, since it is where a pilot who wants only their own FC's OSD
         // lands fastest, then the two overlays from plainest to fullest.

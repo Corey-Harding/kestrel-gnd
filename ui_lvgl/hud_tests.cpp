@@ -22,17 +22,43 @@ int main(int argc, char** argv) {
     try {
         if (argc != 3 && argc != 4) throw std::runtime_error("Usage: hud-tests ASSETS HUD_EXECUTABLE [vector]");
         const bool vector = argc == 4 && std::string(argv[3]) == "vector";
-        HudData data; data.status = "NO RF LINK"; data.panels[1].upper_label = "RC RSSI"; data.panels[1].upper_level = 0.45f;
-        data.panels[1].detail1_tail = " • 88C"; data.panels[1].detail1_alert = 2;
-        data.panels[1].lower_alert = 1;
+        HudData data; data.status = "NO RF LINK"; 
+        data.panels[1].content = canopy::content(canopy::default_layout(), canopy::Readings{})[1];
+        data.panels[1].content.tracks[0].label = "RC RSSI"; data.panels[1].content.tracks[0].level = 0.45f;
+        {
+            canopy::RowPart temp; temp.text = " • 88C"; temp.alert = 2;
+            data.panels[1].content.rows[0].parts.push_back(temp);
+        }
+        data.panels[1].content.tracks[1].link_alert = 1;
         const auto wire = encode(data);
         check(encode(decode_data(wire)) == wire, "HUD schema round trip");
-        // (The last byte is ARENA's style, the alerts before it.)
-        auto bad_alert = wire; bad_alert[bad_alert.size() - 2] = 3;
+        // (The spots' content is last; ARENA's style before it, the alerts before that.)
+        const size_t arena_at = wire.size() - spots_bytes(data) - 1;
+        auto bad_alert = wire; bad_alert[arena_at - 1] = 3;
         rejects([&] { decode_data(bad_alert); }, "Unknown alert rejected");
         auto short_wire = wire; short_wire.resize(short_wire.size() - 2); rejects([&] { decode_data(short_wire); }, "Truncated fields rejected");
-        auto old_wire = wire; old_wire.pop_back();
+        auto old_wire = wire; old_wire.resize(arena_at);
         check(decode_data(old_wire).arena_style == 0, "A HUD recorded before ARENA decodes, without it");
+        {
+            // A recording from before the spots: its fixed fields, drawn as they were.
+            auto legacy = wire; legacy.resize(arena_at + 1);
+            const auto back = decode_data(legacy);
+            check(back.panels[0].content.figures[0].shown && back.panels[0].content.figures[0].value == "--" &&
+                  !back.panels[0].content.figures[0].known, "A HUD recorded before the spots decodes, its headline unknown");
+            auto bad_spot = wire; bad_spot[arena_at + 1] = 9;
+            rejects([&] { decode_data(bad_spot); }, "Unknown spots format rejected");
+        }
+        {
+            // Every spot's content survives the wire.
+            HudData d;
+            canopy::Readings r; r.fc_fresh = true; r.have_cell_v = true; r.cell_v = 3.71f; r.have_amps = true; r.amps = 12.5f;
+            r.dist_m = 1234; r.have_mode = true; r.mode = "ACRO"; r.vtx_head = "VTX 5800MHz • "; r.vtx_temp = "61C";
+            r.rate_line = "4.0Mbps • 20ms • 1080p60"; r.range_norm = 0.5f; r.link_warn = 1;
+            const auto spots = canopy::content(canopy::default_layout(), r);
+            d.panels[0].content = spots[0]; d.panels[1].content = spots[1];
+            const auto back = decode_data(encode(d));
+            check(back.panels[0].content == spots[0] && back.panels[1].content == spots[1], "The spots' content round trip");
+        }
         {
             HudData a = data; a.arena_style = 2;
             a.arena_panels[0].bars.push_back({0, 0.04f, {{0.5f, {0, 0.9f, 1}}, {0.25f, {1, 1, 0}}}});
@@ -58,8 +84,8 @@ int main(int argc, char** argv) {
         }
         auto extra_wire = wire; extra_wire.push_back(0); rejects([&] { decode_data(extra_wire); }, "Trailing fields rejected");
         auto bad_flag = wire; bad_flag[0] = 2; rejects([&] { decode_data(bad_flag); }, "Non-boolean flags rejected");
-        data.panels[0].primary.assign(129, 'x'); rejects([&] { encode(data); }, "Long strings rejected");
-        data.panels[0].primary = "--"; data.panels[0].dim = std::numeric_limits<float>::quiet_NaN();
+        data.panels[0].content.figures[0].value.assign(129, 'x'); rejects([&] { encode(data); }, "Long strings rejected");
+        data.panels[0].content.figures[0].value = "--"; data.panels[0].dim = std::numeric_limits<float>::quiet_NaN();
         rejects([&] { encode(data); }, "NaN presentation values rejected");
         HudData metrics;
         metrics.metrics.push_back({HudMetricId::Rc, true, true, .45f, "RC RSSI", "45", "%", {"0", "25", "50", "75", "100"}});

@@ -62,6 +62,7 @@
 #include <fstream>
 #include <cstdio>
 #include <mutex>
+#include "ui/remote_config.hpp"
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -648,6 +649,12 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             }
             if (!o.settings_file.empty()) kestrel_ui::store_preferences(settings, p);
         };
+        // The fpvOS configurator's changes (ui/remote_config.hpp): the canopy's spots.
+        std::unique_ptr<kestrel_ui::remote_config::Watcher> configurator;
+        if (!o.settings_file.empty()) {
+            configurator = std::make_unique<kestrel_ui::remote_config::Watcher>(settings);
+            configurator->publish(model.preferences());
+        }
         kestrel_ui::Input input(o.input, o.control, false);
         auto panel = platform::make_native_panel();
         model.input_sources = input.sources() + panel->sources();
@@ -707,6 +714,12 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         while (!interrupted && !model.quit && !source_exited && !receiver.screen->failed() &&
                !receiver.decoder->failed()) {
             const auto now = kestrel_ui::monotonic_us();
+            if (configurator && configurator->poll(now)) {
+                auto p = model.preferences();
+                try { p.canopy_layout = kestrel_ui::load_preferences(settings).canopy_layout; model.set_preferences(p); }
+                catch (const std::exception& error) { fprintf(stderr, "configurator: %s\n", error.what()); }
+                configurator->publish(model.preferences());
+            }
             // A screen mode on trial is kept when the craft arms, as on the VRX
             // Pro; one tried while armed is not reverted in the air (that
             // restarts the session, radio and HDMI included) but once it has

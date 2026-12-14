@@ -116,6 +116,15 @@ UiPreferences load_preferences(Settings& s, const UiPreferences& defaults) {
         const int v = s.get(rx_voltage_offset_mv);
         if (v >= -1000 && v <= 1500 && v % 50 == 0) p.voltage_offset_mv = v;
     }
+    for (int side = 0; side < 2; ++side)
+        for (int i = 0; i < canopy::kSlots; ++i) {
+            const auto slot = canopy::Slot(i);
+            const auto key = canopy_slot(side, slot);
+            if (s.text(key).empty()) continue;
+            bool ok = false;
+            const auto field = canopy::field_from_id(s.get(key), canopy::slot_kind(slot), &ok);
+            if (ok) p.canopy_layout.at(side, slot) = field;   // else the receiver's own
+        }
     Model validate; validate.set_preferences(p);
     return p;
 }
@@ -156,6 +165,12 @@ void store_preferences(Settings& s, const UiPreferences& p, const UiPreferences&
     put(rx_battery, p.battery, p.battery != d.battery);
     put(rx_battery_cells, p.battery_cells, p.battery_cells != d.battery_cells);
     put(rx_voltage_offset_mv, p.voltage_offset_mv, p.voltage_offset_mv != d.voltage_offset_mv);
+    for (int side = 0; side < 2; ++side)
+        for (int i = 0; i < canopy::kSlots; ++i) {
+            const auto slot = canopy::Slot(i);
+            const auto field = p.canopy_layout.at(side, slot);
+            put(canopy_slot(side, slot), std::string(canopy::field_id(field)), field != d.canopy_layout.at(side, slot));
+        }
 }
 
 bool migrate_preferences_file(const std::string& path, Settings& s, const std::string& settings_path) {

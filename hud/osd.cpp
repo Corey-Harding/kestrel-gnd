@@ -89,6 +89,8 @@ OSD::OSD(const hud::Parts& parts, Settings& settings, std::shared_ptr<display::D
         fprintf(stderr, "hud: preferences: %s; the defaults\n", e.what());
         prefs_take(hud_defaults());
     }
+    configurator_ = std::make_unique<kestrel_ui::remote_config::Watcher>(settings_);
+    configurator_->publish(prefs_);
     // The freestyle tricks: their mode, the best flight and each trick's record.
     kestrel_ui::trick_score::load(settings_);
     {

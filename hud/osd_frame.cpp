@@ -2,6 +2,7 @@
 // (the Frame) for the screens to draw from: the GL and the matrices, the
 // snapshot under osd_mutex, the video's state, the panels' matrices, the
 // link as measured.
+#include "ui/preferences.hpp"
 #include "hud/osd_detail.hpp"
 #include "system/gnd/link_range.hpp"
 #include "ui/right_panel_text.hpp"
@@ -162,6 +163,19 @@ bool OSD::frame_begin(Frame& f) {
 // does not run under it, so with these there a trial outlived its 10 or 15 s
 // for as long as the gallery stayed open.
 void OSD::frame_timers() {
+    // A layout from the fpvOS configurator: the canopy's spots, taken at once.
+    if (configurator_ && configurator_->poll(get_time_us())) {
+        try {
+            const canopy::Layout layout = kestrel_ui::load_preferences(settings_, hud_defaults()).canopy_layout;
+            pthread_mutex_lock(&osd_mutex);
+            prefs_.canopy_layout = layout;
+            pthread_mutex_unlock(&osd_mutex);
+        } catch (const std::exception& e) {
+            fprintf(stderr, "configurator: %s\n", e.what());
+        }
+        configurator_->publish(prefs_);
+        signal_render(prof::kWakeOther);
+    }
     const int arm = msp_osd.get_telem().arm;   // its own lock, before ours
     pthread_mutex_lock(&osd_mutex);
     // Armed: the menu gets out of the way, wherever it is - a blade picked,

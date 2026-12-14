@@ -54,6 +54,9 @@ std::vector<uint8_t> encode(const Layout& layout);
 Layout decode_layout(const std::vector<uint8_t>& bytes);
 std::vector<uint8_t> encode(const HudData& data);
 HudData decode_data(const std::vector<uint8_t>& bytes);
+// How many bytes of encode(data) are the spots' content, at its end (after
+// ARENA's): what a recording made before the spots does not have.
+size_t spots_bytes(const HudData& data);
 std::vector<uint8_t> encode(const Frame& frame);
 Frame decode_frame(const std::vector<uint8_t>& bytes);
 // false means EAGAIN; EOF and malformed packets throw. Received fds are owned
