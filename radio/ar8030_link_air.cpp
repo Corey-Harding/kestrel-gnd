@@ -651,6 +651,7 @@ void Ar8030Link::scan_air_status(const uint8_t *buf, int n) {
             model_.update_unit([&](air::UnitState &a) {
                 a.vtx_cpu_c = float(period.temperature_c);
                 a.vtx_temp_valid = period.temperature_valid;
+                a.vtx_camera_hot = period.camera_hot;
             });
 
             static uint64_t vtx_log_ms = 0;

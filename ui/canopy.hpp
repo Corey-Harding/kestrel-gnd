@@ -274,6 +274,17 @@ inline const float* alert_rgb(int alert, const float* normal) {
     return alert >= 2 ? kAlertRed : alert == 1 ? kAlertAmber : normal;
 }
 inline int temperature_alert(float c) { return c >= kTempHotC ? 2 : c >= kTempWarnC ? 1 : 0; }
+// The air unit's heat protection (fpvOS kestrel-air: its camera off from 95 C
+// while not armed, back below 87 C): from kVtxHeatWarnC a warning that it is
+// near, and once it is off, why the picture went. The two words turn about
+// every 1.2 s, as the battery warning's do. nullptr: nothing to say.
+constexpr float kVtxHeatWarnC = 90.0f;
+inline const char* vtx_heat_warning(bool have_temp, float c, bool camera_off, uint64_t now_us) {
+    const bool second = (now_us / 1200000ULL) % 2ULL == 1ULL;
+    if (camera_off) return second ? "CAM OFF" : "VTX HOT";
+    if (have_temp && c >= kVtxHeatWarnC) return second ? "CAM OFF SOON" : "VTX HOT";
+    return nullptr;
+}
 // The receiver's own supply. Per-cell so it reads the same on any pack: the
 // ADC gives a raw pack voltage and the cell count is inferred from it (3S/4S/6S
 // are what a barrel jack sees in practice). Thresholds are the usual lithium
