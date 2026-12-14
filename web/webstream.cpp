@@ -24,6 +24,7 @@
 #include "region/zones.hpp"
 #include "system/gnd/radio.hpp"
 #include "ui/hud_theme.hpp"
+#include "web/cors.hpp"
 
 #include <dirent.h>
 #include <spawn.h>
@@ -528,11 +529,12 @@ using dvr_lib::thumb_dir;
 using dvr_lib::thumb_path;
 std::string dvr_dir() { return dvr_lib::dir(); }
 
-// A one-shot reply, whole.
-std::string http_reply(const char* status, const char* type, const std::string& body) {
+// A one-shot reply, whole. extra: more headers, each ending "\r\n".
+std::string http_reply(const char* status, const char* type, const std::string& body,
+                       const std::string& extra = "") {
     return std::string("HTTP/1.1 ") + status + "\r\nContent-Type: " + type +
            "\r\nContent-Length: " + std::to_string(body.size()) +
-           "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" + body;
+           "\r\nCache-Control: no-store\r\n" + extra + "Connection: close\r\n\r\n" + body;
 }
 
 std::string hex_colour(const float c[3]) {
@@ -635,7 +637,9 @@ struct WebStream::Impl {
     // with their lengths - is done on a thread of its own: on this one every
     // viewer's picture stood still while the card was busy. Its replies come
     // back to the server thread (done, then a wake), for their clients.
-    struct Job { uint64_t client; bool del; std::string name; };
+    // cors: web_cors's headers for the reply (the client's Origin is not
+    // the worker's to read).
+    struct Job { uint64_t client; bool del; std::string name; std::string cors; };
     struct Done { uint64_t client; std::string reply; };
     std::mutex jm;                 // guards jobs, done, jstop
     std::condition_variable jcv;
@@ -644,7 +648,7 @@ struct WebStream::Impl {
     bool jstop = false;
     std::thread worker;
     void work();
-    void submit(Client* c, bool del, const std::string& name);
+    void submit(Client* c, bool del, const std::string& name, const std::string& cors);
 
     void loop();
     void accept_one();
@@ -652,7 +656,8 @@ struct WebStream::Impl {
     void on_request(Client* c, const std::string& method, const std::string& path,
                     const std::string& query, const std::string& req);
     void serve_file(Client* c, const std::string& method, const std::string& path,
-                    const char* type, const std::string& req, const char* extra);
+                    const char* type, const std::string& req, const char* extra,
+                    const std::string& cors = "");
     std::string recordings_json();
     void flush(Client* c);
     void mux_item(Client* c, const Item& it,
@@ -958,13 +963,21 @@ void WebStream::Impl::on_readable(Client* c) {
 
 void WebStream::Impl::on_request(Client* c, const std::string& method, const std::string& path,
                                  const std::string& query, const std::string& req) {
-    auto reply = [c](const char* status, const char* type, const std::string& body) {
-        const std::string r = http_reply(status, type, body);
+    // The recordings' replies, errors too, carry web_cors's headers: the
+    // fpvOS Companion reads them from its own origin (web/cors.hpp).
+    const bool dvr_path = path == "/api/recordings" || path.compare(0, 5, "/dvr/") == 0;
+    const std::string cors = dvr_path ? web_cors::reply_headers(req) : std::string();
+    auto reply = [c, &cors](const char* status, const char* type, const std::string& body) {
+        const std::string r = http_reply(status, type, body, cors);
         c->out.insert(c->out.end(), r.begin(), r.end());
         c->close_after = true;
     };
 
-    if (path == "/" || path == "/index.html") {
+    if (dvr_path && method == "OPTIONS") {
+        const std::string r = web_cors::preflight(req);
+        c->out.insert(c->out.end(), r.begin(), r.end());
+        c->close_after = true;
+    } else if (path == "/" || path == "/index.html") {
         // The codec string MSE is given: H.264 Main as the VEPU encodes it,
         // level 4.2 (1080p60), covering both the web view's encoder and a
         // screen recording's.
@@ -1084,36 +1097,48 @@ void WebStream::Impl::on_request(Client* c, const std::string& method, const std
         j += "\",\"phone\":\"" + std::string(pz >= 0 ? zones::zone(pz).name : "") + "\"}";
         reply("200 OK", "application/json", j);
     } else if (path == "/api/recordings") {
-        submit(c, false, "");                  // the worker's: it reads every recording's length
+        submit(c, false, "", cors);            // the worker's: it reads every recording's length
     } else if (path.compare(0, 5, "/dvr/") == 0) {
         const std::string name = path.substr(5);
         const std::string dir = dvr_lib::dir();
         // Recordings only, the names the gallery lists - all the page asks
-        // /dvr/ for (PLAY, SAVE, DELETE; thumbnails are /thumb/). The folder
-        // also holds the SD logs and the radio's frame logs.
-        if (!safe_name(name) || !(ends_with(name, ".mp4") || ends_with(name, ".h265"))) {
+        // /dvr/ for (PLAY, SAVE, DELETE; thumbnails are /thumb/) - and each
+        // one's HUD sidecar, <recording>.telemetry.jsonl (GET and HEAD: the
+        // fpvOS Companion burns the HUD in from it). The folder also holds
+        // the SD logs and the radio's frame logs.
+        static const char kSidecar[] = ".telemetry.jsonl";
+        const bool sidecar = ends_with(name, kSidecar);
+        const std::string video = sidecar ? name.substr(0, name.size() - (sizeof(kSidecar) - 1)) : name;
+        if (!safe_name(name) || !(ends_with(video, ".mp4") || ends_with(video, ".h265")) ||
+            (sidecar && method != "GET" && method != "HEAD")) {
             reply("404 Not Found", "text/plain", "not found\n");
             return;
         }
         // A recording still being written has no moov yet: not playable, and
-        // not something to hand out half-done.
-        if (name == DvrRecorder::instance().current_file()) {
+        // not something to hand out half-done - its sidecar neither.
+        if (video == DvrRecorder::instance().current_file()) {
             reply("409 Conflict", "text/plain", "still recording\n");
             return;
         }
         if (method == "DELETE") {
+            // The goggle's own page only (web/cors.hpp).
+            if (!web_cors::same_origin(req)) {
+                reply("403 Forbidden", "text/plain", "not from this page\n");
+                return;
+            }
             // In the DVR folder, as the goggle's gallery deletes - on the
             // worker: the card is synced after it. The one being written was
             // refused just above, and is again on the worker.
-            submit(c, true, name);
+            submit(c, true, name, cors);
             return;
         }
         std::string extra;
         if (query.find("dl=1") != std::string::npos)
             extra = "Content-Disposition: attachment; filename=\"" + name + "\"\r\n";
         serve_file(c, method, dir + "/" + name,
-                   ends_with(name, ".mp4") ? "video/mp4" : "application/octet-stream", req,
-                   extra.c_str());
+                   sidecar ? "application/x-ndjson"
+                           : ends_with(name, ".mp4") ? "video/mp4" : "application/octet-stream",
+                   req, extra.c_str(), cors);
     } else if (path.compare(0, 7, "/thumb/") == 0) {
         const std::string name = path.substr(7);
         struct stat rs, ts;
@@ -1143,10 +1168,11 @@ void WebStream::Impl::on_request(Client* c, const std::string& method, const std
 // A file, with byte ranges: Safari will not play a video without them. The
 // body is read in chunks as the socket drains (see loop()), never whole.
 void WebStream::Impl::serve_file(Client* c, const std::string& method, const std::string& path,
-                                 const char* type, const std::string& req, const char* extra) {
-    auto fail = [c](const char* status) {
+                                 const char* type, const std::string& req, const char* extra,
+                                 const std::string& cors) {
+    auto fail = [c, &cors](const char* status) {
         std::string r = std::string("HTTP/1.1 ") + status +
-                        "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        "\r\n" + cors + "Content-Length: 0\r\nConnection: close\r\n\r\n";
         c->out.insert(c->out.end(), r.begin(), r.end());
         c->close_after = true;
     };
@@ -1178,7 +1204,8 @@ void WebStream::Impl::serve_file(Client* c, const std::string& method, const std
         if (first > last || first >= size) {
             close(fd);
             std::string r = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" +
-                            std::to_string(size) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            std::to_string(size) + "\r\n" + cors +
+                            "Content-Length: 0\r\nConnection: close\r\n\r\n";
             c->out.insert(c->out.end(), r.begin(), r.end());
             c->close_after = true;
             return;
@@ -1192,7 +1219,7 @@ void WebStream::Impl::serve_file(Client* c, const std::string& method, const std
     if (partial)
         h += "Content-Range: bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" +
              std::to_string(size) + "\r\n";
-    h += std::string(extra) + "Connection: close\r\n\r\n";
+    h += std::string(extra) + cors + "Connection: close\r\n\r\n";
     c->out.insert(c->out.end(), h.begin(), h.end());
     c->close_after = true;
     if (method == "HEAD" || len == 0) { close(fd); return; }
@@ -1201,11 +1228,11 @@ void WebStream::Impl::serve_file(Client* c, const std::string& method, const std
     c->file_left = len;
 }
 
-void WebStream::Impl::submit(Client* c, bool del, const std::string& name) {
+void WebStream::Impl::submit(Client* c, bool del, const std::string& name, const std::string& cors) {
     c->waiting = true;
     {
         std::lock_guard<std::mutex> lk(jm);
-        jobs.push_back({c->id, del, name});
+        jobs.push_back({c->id, del, name, cors});
     }
     jcv.notify_one();
 }
@@ -1225,7 +1252,7 @@ void WebStream::Impl::work() {
         }
         std::string r;
         if (!j.del) {
-            r = http_reply("200 OK", "application/json", recordings_json());
+            r = http_reply("200 OK", "application/json", recordings_json(), j.cors);
         } else {
             // dvr_lib's delete, the goggle gallery's: the recording and its
             // thumbnail, then the recordings' partition synced - not the
@@ -1233,13 +1260,13 @@ void WebStream::Impl::work() {
             const int e = dvr_lib::delete_recording(j.name, DvrRecorder::instance().current_file());
             if (e == 0) {
                 printf("webstream: deleted recording %s\n", j.name.c_str());
-                r = http_reply("200 OK", "application/json", "{\"deleted\":\"" + j.name + "\"}");
+                r = http_reply("200 OK", "application/json", "{\"deleted\":\"" + j.name + "\"}", j.cors);
             } else if (e == EBUSY) {
-                r = http_reply("409 Conflict", "text/plain", "still recording\n");
+                r = http_reply("409 Conflict", "text/plain", "still recording\n", j.cors);
             } else if (e == EINVAL || e == ENOENT) {
-                r = http_reply("404 Not Found", "text/plain", "not found\n");
+                r = http_reply("404 Not Found", "text/plain", "not found\n", j.cors);
             } else {
-                r = http_reply("500 Internal Server Error", "text/plain", std::string(strerror(e)) + "\n");
+                r = http_reply("500 Internal Server Error", "text/plain", std::string(strerror(e)) + "\n", j.cors);
             }
         }
         {
@@ -1285,9 +1312,14 @@ std::string WebStream::Impl::recordings_json() {
         if (mp4 && !rec && dur > 0 &&
             (stat(thumb_path(r.name).c_str(), &ts) != 0 || ts.st_mtime < r.mtime))
             dvr_lib::request_thumbnail(r.name);
-        char num[96];
-        snprintf(num, sizeof(num), ",\"size\":%llu,\"mtime\":%lld,\"duration\":%.1f",
-                 (unsigned long long)r.size, (long long)r.mtime, dur);
+        // Its HUD sidecar's size (0: none, or still being written with it),
+        // fetched as /dvr/<name>.telemetry.jsonl.
+        struct stat ss;
+        const uint64_t tel = (!rec && stat(dvr_lib::telemetry_path(dir + "/" + r.name).c_str(), &ss) == 0 &&
+                              S_ISREG(ss.st_mode)) ? (uint64_t)ss.st_size : 0;
+        char num[128];
+        snprintf(num, sizeof(num), ",\"size\":%llu,\"mtime\":%lld,\"duration\":%.1f,\"telemetry\":%llu",
+                 (unsigned long long)r.size, (long long)r.mtime, dur, (unsigned long long)tel);
         j += std::string(i ? "," : "") + "{\"name\":\"" + r.name + "\"" + num +
              ",\"recording\":" + (rec ? "true" : "false") +
              ",\"playable\":" + ((mp4 && !rec && dur > 0) ? "true" : "false") + "}";

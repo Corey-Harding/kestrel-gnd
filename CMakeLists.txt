@@ -327,6 +327,8 @@ if(KESTREL_TESTS)
     kestrel_test(refresh_sync_menu_test)  # screen/refresh_sync_menu.hpp: header only
     kestrel_test(gallery_stats_test ui)
     kestrel_test(link_view_test hud)
+    # The DVR recordings over HTTP: the HUD sidecar, CORS for the fpvOS Companion.
+    kestrel_test(web_dvr_test web)
     kestrel_test(power_test)   # system/air/power.hpp: header only
     kestrel_test(uplink_power_test)   # system/gnd/uplink_power.hpp: header only
     kestrel_test(ar8030_policy_test base)   # the saved RF policy both launchers load
