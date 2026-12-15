@@ -1737,19 +1737,25 @@ bool OSD::render_gallery(int W, int H) {
         const float panel_bg[3] = { ground[0] * 0.45f, ground[1] * 0.45f, ground[2] * 0.45f };
         fill(0, 0, (float)W, (float)H, black, 0.6f * a);                 // the strip steps back
         // two buttons and nothing else; the lit one is the answer, and it starts on Cancel
-        const float bw = 0.15f * W, bh = 66 * uw, gx = 0.02f * W, pad = 0.03f * W;
-        const float pw = 2 * bw + gx + 2 * pad, ph = bh + 2 * pad * 0.8f;
+        // Each button as wide as its word and a margin, at least 9% of the
+        // screen; the panel just around them (the AR9311's view.cpp, the same).
+        const float bh = 66 * uw, gx = 0.012f * W, pad = 0.02f * W;
+        auto width_of = [&](const char* word) {
+            return std::min(0.3f * W, std::max(0.09f * W, text_width(word, 30 * uw) + 48 * uw));
+        };
+        const float kw = width_of("CANCEL"), dw = width_of("DELETE");
+        const float pw = kw + dw + gx + 2 * pad, ph = bh + 2 * pad * 0.8f;
         const float px = (W - pw) * 0.5f, py = (H - ph) * 0.5f, by = py + (ph - bh) * 0.5f;
         fill(px, py, pw, ph, panel_bg, 0.98f * a);
         ring(Gallery::Rect{ W * 0.5f, H * 0.5f, pw, ph }, 2 * uw, quiet, a);
-        const float kx = W * 0.5f - gx * 0.5f - bw, dx = W * 0.5f + gx * 0.5f;
+        const float kx = px + pad, dx = px + pad + kw + gx;
         const bool del = s.delete_chosen;
-        fill(kx, by, bw, bh, del ? panel_bg : accent, a);
-        ring(Gallery::Rect{ kx + bw * 0.5f, by + bh * 0.5f, bw, bh }, 2 * uw, del ? quiet : accent, a);
-        text("CANCEL", kx + bw * 0.5f, by + bh * 0.5f + 11 * uw, 30 * uw, 1, del ? ink : ground, a);
-        fill(dx, by, bw, bh, del ? danger : panel_bg, a);
-        ring(Gallery::Rect{ dx + bw * 0.5f, by + bh * 0.5f, bw, bh }, 2 * uw, del ? danger : quiet, a);
-        text("DELETE", dx + bw * 0.5f, by + bh * 0.5f + 11 * uw, 30 * uw, 1, del ? ground : ink, a);
+        fill(kx, by, kw, bh, del ? panel_bg : accent, a);
+        ring(Gallery::Rect{ kx + kw * 0.5f, by + bh * 0.5f, kw, bh }, 2 * uw, del ? quiet : accent, a);
+        text("CANCEL", kx + kw * 0.5f, by + bh * 0.5f + 11 * uw, 30 * uw, 1, del ? ink : ground, a);
+        fill(dx, by, dw, bh, del ? danger : panel_bg, a);
+        ring(Gallery::Rect{ dx + dw * 0.5f, by + bh * 0.5f, dw, bh }, 2 * uw, del ? danger : quiet, a);
+        text("DELETE", dx + dw * 0.5f, by + bh * 0.5f + 11 * uw, 30 * uw, 1, del ? ground : ink, a);
     }
 
     // ---- playback ----

@@ -363,9 +363,13 @@ int main() {
             check(pack_alert(false, true, 2) == 0 && pack_alert(true, false, 2) == 0 && pack_alert(true, true, 5) == 2,
                   "the pack warning: Craft Battery SCREEN and a fresh reading only");
             check(pack_blink_dim(2, 200000) && !pack_blink_dim(2, 0) && !pack_blink_dim(1, 200000), "critical blinks");
-            check(std::string(pack_warning(1, false, 0)) == "LOW BATT" && !pack_warning(2, true, 0) &&
-                  std::string(pack_warning(2, true, 1200000)) == "LAND NOW" && !pack_warning(0, false, 0),
-                  "LOW BATT / LAND NOW, turn about with the state");
+            check(std::string(pack_warning(1, false, 0)) == "LOW BATT" && std::string(pack_warning(2, true, 0)) == "LAND NOW" &&
+                  !pack_warning(2, true, 1200000) && std::string(pack_warning(2, true, 5000000, 4000000)) == "LAND NOW" &&
+                  !pack_warning(0, false, 0),
+                  "LOW BATT / LAND NOW, turn about with the state, the warning first from its start");
+            check(pack_warning_since(0, 1, false, 7) == 7 && pack_warning_since(7, 1, false, 9) == 7 &&
+                  pack_warning_since(7, 1, true, 9) == 0 && pack_warning_since(7, 0, false, 9) == 0,
+                  "the warning's start: kept, and none through ARMED's hold");
             check(supply_alert(0, 0, false) == -1 && supply_alert(16800, 0, false) == 0 && supply_alert(13600, 4, false) == 1 &&
                   supply_alert(13600, 4, true) == 0 && supply_alert(9600, 0, false) == 2, "the receiver's supply");
             check(supply_calibrated_mv(0, 500) == 0 && supply_calibrated_mv(12000, -250) == 11750 &&
@@ -385,7 +389,7 @@ int main() {
             auto left = c.hud_data(now).panels[0];
             check(left.primary_alert == 2 && left.upper_alert == 2 && left.upper_level >= kWarnedCellLevel,
                   "the canopy's headline and CELL in the crit colour");
-            check((left.state == "LAND NOW") == (pack_warning(2, true, now) != nullptr), "LAND NOW takes turns with DISARMED");
+            check(left.state == "LAND NOW", "LAND NOW first, then turns with DISARMED");
             m.hud_warnings = false;
             left = c.hud_data(now).panels[0];
             check(left.primary_alert == 0 && left.state == "DISARMED", "Craft Battery's SCREEN off: no warning");
@@ -472,6 +476,25 @@ int main() {
             check(gallery::stamp_label("fpvOS_20261003_164012.mp4") == "2026-10-03  16:40:12" &&
                   gallery::stamp_label("clip.mp4").empty() && gallery::duration_label(67) == "1:07" &&
                   gallery::duration_label(3723) == "1:02:03" && gallery::size_label(43u << 20) == "43 MB", "the tiles' words");
+        }
+        // AIR UNIT > SERIAL's rates, as the VRX Pro measures them: twice a
+        // second, only with the tab open, over the time since the last.
+        {
+            SerialTelemetry s; SerialRate r;
+            s.frames = 10; s.bytes = 100;
+            r.update(s, 1000000, false);
+            check(r.at_us == 0, "no measuring with the SERIAL tab shut");
+            r.update(s, 1000000, true);
+            check(r.at_us == 1000000 && s.frame_rate == 0, "the first measurement only starts the count");
+            s.frames = 20; s.bytes = 200;
+            r.update(s, 1400000, true);
+            check(s.frame_rate == 0 && r.frames == 10, "not again within half a second");
+            r.update(s, 1500000, true);
+            check(std::fabs(s.frame_rate - 20) < 0.01f && std::fabs(s.byte_rate - 200) < 0.01f, "10 frames in 0.5 s: 20/s");
+            s.frames = 24; s.bytes = 240;
+            r.update(s, 3000000, false);
+            r.update(s, 3500000, true);
+            check(std::fabs(s.frame_rate - 2) < 0.01f, "a shut tab's gap counted in the next: 4 frames in 2 s");
         }
         std::puts("PASS: rows applied on OK or as they are stepped, and a receiver's own controls");
         return 0;

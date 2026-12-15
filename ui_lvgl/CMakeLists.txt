@@ -44,6 +44,11 @@ add_executable(kestrel-ui-animation-bench animation_bench.cpp)
 target_link_libraries(kestrel-ui-animation-bench PRIVATE kg_lvgl_view)
 add_executable(kestrel-ui-shot ui_shot.cpp)
 target_link_libraries(kestrel-ui-shot PRIVATE kg_lvgl_view)
+# The UI simulator's AR9311 half (tools/ui_sim.sh): the scenes, with the
+# app's menu controls on fake radio parts.
+add_executable(kestrel-ui-sim "${PROJECT_SOURCE_DIR}/tools/test/ui_sim_lvgl.cpp"
+                              "${PROJECT_SOURCE_DIR}/app/ascent_controls.cpp")
+target_link_libraries(kestrel-ui-sim PRIVATE kg_lvgl_view)
 if(KESTREL_TESTS)
     add_executable(lvgl_motion_test motion_tests.cpp)
     target_link_libraries(lvgl_motion_test PRIVATE kg_lvgl_view)

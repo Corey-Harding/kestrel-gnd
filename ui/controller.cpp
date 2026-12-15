@@ -1,10 +1,12 @@
 #include "ui/controller.hpp"
 #include "ui/canopy.hpp"
+#include "ui/hud_battery.hpp"
 #include <cmath>
 #include <stdexcept>
 
 namespace kestrel_ui {
 void Controller::tick(uint64_t now) {
+    ticked_us_ = now;
     auto& m = model_;
     // Pending edits belong to the connected unit. Drop them when its control
     // disappears or loses capability, including while the menu is closed.
@@ -19,7 +21,10 @@ void Controller::tick(uint64_t now) {
     const gnd::LinkRange range_now = m.link_range(now);
     {
         const int was = warning_.level();
-        warning_.update(now, m.backend.vrx.link_valid(now), range_now.blocks < 0 ? -1 : range_now.warning(),
+        // Linked as the VRX Pro's warning has it (osd_frame.cpp): until
+        // arena::kBadgeHoldUs after the last good status, so a lost link's
+        // frozen picture warns red before the link-lost screen takes over.
+        warning_.update(now, link_held(now), range_now.blocks < 0 ? -1 : range_now.warning(),
                         media.video_monitored, media.video_stamp_us, m.backend.playback_busy);
         if (warning_.level() != was)
             printf("[UI] screen edge %s (range blocks %d, last picture %lld ms ago)\n",
@@ -29,12 +34,26 @@ void Controller::tick(uint64_t now) {
     if (media.recording && (!was_recording_ || media.recording_id != recording_id_)) recording_since_ = now;
     was_recording_ = media.recording; recording_id_ = media.recording_id;
     const int arm = arm_state(now);
-    const bool armed = arm == 1;
+    // The canopy's arm state (its ARMED hold, the wipe, the pack warning's
+    // turns) is the last one heard, so a stale one changes nothing there.
+    const bool armed = shown_arm_state() == 1;
     if (armed && !was_armed_) armed_since_ = now;
     was_armed_ = armed;
-    if (arm != wipe_arm_) {
+    {
+        // The pack warning's turns, from when it began; ARMED's hold first.
+        const auto& f = model_.backend.flight;
+        const bool fresh = f.stamp_us && now >= f.stamp_us && now - f.stamp_us < 2000000;
+        const int alert = pack_alert(model_.hud_warnings && model_.hud_style != "vector", fresh, f.batt_alert);
+        const bool hold = armed && now >= armed_since_ && now - armed_since_ < 1800000;
+        warn_since_ = pack_warning_since(warn_since_, alert, hold, now);
+    }
+    // Only arming or disarming runs the arm wipe: a state going stale keeps
+    // what was heard (shown_arm_state), and the link coming back with the
+    // same state is no change either.
+    const int shown_arm = armed ? 1 : 0;
+    if (shown_arm != wipe_arm_) {
         wipe_since_ = wipe_arm_ == -2 ? 0 : now;
-        wipe_arm_ = arm;
+        wipe_arm_ = shown_arm;
         state_old_ = state_shown_;
     }
     if (!wipe_since_ || now < wipe_since_ || now - wipe_since_ >= uint64_t(canopy::kArmWipeUs)) state_shown_ = left_state(now);
@@ -74,8 +93,23 @@ void Controller::tick(uint64_t now) {
         const auto& link = m.backend.link;
         link_quality_ = quality_average_.update(linked,
             linked ? arena::link_quality(arena::rung(m.backend.vrx.mcs), link.snr_db, link.fec_error) : 0.0f);
+        if (linked) {
+            auto& h = arena_held_;
+            h.any = true; h.mcs = m.backend.vrx.mcs; h.freq_mhz = m.backend.vrx.frequency_mhz;
+            h.snr = link.snr_db; h.fec_error = link.fec_error; h.gains_cur = link.gains_cur; h.gains_max = link.gains_max;
+            h.rx_mbps = link.link_mbps; h.bw_step = link.bandwidth_step; h.quality = link_quality_;
+            h.air_power_mw = link.air_power_mw; h.air_live_dbm = link.air_live_dbm; h.standby = link.standby;
+        }
     }
-    m.visual = canopy::link_visual(m.backend.vrx.link_valid(now), now, previous_, up_, down_);
+    {
+        // An aircraft there, as the VRX Pro judges it (canopy::AircraftPresence).
+        if (m.backend.vrx.link_valid(now)) { linked_us_ = now; video_mbps_ = m.backend.link.video_mbps; }
+        const auto& f = m.backend.flight;
+        const bool evidence = (linked_us_ && now - linked_us_ < canopy::kAircraftEvidenceUs) ||
+                              m.backend.media.video_fresh(now) ||
+                              (f.stamp_us && now >= f.stamp_us && now - f.stamp_us < canopy::kAircraftEvidenceUs);
+        m.visual = canopy::link_visual(aircraft_.update(evidence, now), now, previous_, up_, down_);
+    }
     const auto& f = m.backend.flight;
     sag_.update(now, m.backend.vrx.link_valid(now),
                 f.stamp_us && now >= f.stamp_us && now - f.stamp_us < 2000000 && f.have_cell_v, f.cell_v);
@@ -89,9 +123,18 @@ void Controller::tick(uint64_t now) {
         m.selected = std::clamp(m.selected, 0, std::max(0, int(menu.size()) - 1));
     }
 }
+bool Controller::video_active(uint64_t now) const {
+    const uint64_t last = model_.backend.media.video_stamp_us;
+    return model_.reveal.state() == VideoReveal::State::Live && last && (now <= last || now - last < 1500000);
+}
 int Controller::arm_state(uint64_t now) const {
     const auto& f = model_.backend.flight;
     if (!f.stamp_us || now < f.stamp_us || now - f.stamp_us >= 2000000) return -1;
+    return f.arm == 1 ? 1 : f.arm == 0 ? 0 : -1;
+}
+int Controller::shown_arm_state() const {
+    const auto& f = model_.backend.flight;
+    if (!f.stamp_us) return -1;
     return f.arm == 1 ? 1 : f.arm == 0 ? 0 : -1;
 }
 void Controller::open_menu() { model_.gallery_action_name.clear(); model_.gallery_delete_name.clear(); model_.menu_open = true; model_.stage = MenuStage::Pick; model_.scene = SceneMode::Live; model_.feedback.clear(); ++model_.menu_version; }
@@ -158,7 +201,7 @@ void Controller::apply_live() {
 void Controller::cancel_edit() {
     auto& m = model_;
     // A row applied as it was stepped stays where it was put.
-    const auto menu = m.rows(monotonic_us());
+    const auto menu = m.rows(key_now());
     for (const auto& row : menu)
         if (row.id == m.edit_id_ && !row.heading && live_row(row)) {
             m.receiver_preview_.erase(m.edit_id_);
@@ -260,7 +303,7 @@ void Controller::key(Key key, bool repeat) {
             } else if(key==Key::Enter && m.gallery_tile==Model::GalleryTile::Live) {
                 close_gallery();
             } else if(key==Key::Enter && m.gallery_tile==Model::GalleryTile::Stats) {
-                m.stats_open=true;++m.menu_version;   // as HUD > Stats does
+                m.stats_open=true;++m.menu_version;   // the stats page (ui_lvgl/view_stats.cpp), as the VRX Pro's tile
             } else if(key==Key::Enter && clip) {
                 try {
                     if(!apply_receiver)throw std::runtime_error("Playback is not connected");
@@ -285,7 +328,7 @@ void Controller::key(Key key, bool repeat) {
         if (key == Key::Up) m.library_selected = (m.library_selected + n - 1) % n;
         else if (key == Key::Down) m.library_selected = (m.library_selected + 1) % n;
         else if (key != Key::Enter) return;
-        m.library_since_us = monotonic_us();
+        m.library_since_us = key_now();
         return;
     }
     if (m.channel_open) {
@@ -316,7 +359,7 @@ void Controller::key(Key key, bool repeat) {
             if(m.channel_mhz<=0) {
                 // Not offered (no country, or nothing allowed there): said on
                 // the page, in the danger colour, for 3 s.
-                if(!scan.auto_channels) {m.channel_refused_us=monotonic_us(); m.feedback.clear(); return;}
+                if(!scan.auto_channels) {m.channel_refused_us=key_now(); m.feedback.clear(); return;}
                 if(scan.mode>=0) return;   // AUTO, or AUTO HOP (RADIO > Channel Hop), already
             } else if(m.channel_mhz==scan.current_mhz && scan.mode<0) return;   // already fixed there
             try {
@@ -346,7 +389,7 @@ void Controller::key(Key key, bool repeat) {
     }
     if (m.stage == MenuStage::Edit) {
         if (!m.edit_intact()) { cancel_edit(); return; }
-        const auto menu = m.rows(monotonic_us());
+        const auto menu = m.rows(key_now());
         if (key == Key::Back || key == Key::Left) {
             if (live_row(menu[m.selected])) m.receiver_preview_.erase(m.edit_id_);
             m.edit_id_.clear(); m.stage = MenuStage::Browse; return;
@@ -399,12 +442,12 @@ void Controller::key(Key key, bool repeat) {
         else if (key == Key::Right) m.side = 1;
 
         else if (key == Key::Enter) {
-            m.tab = m.remembered_section(); m.selected = m.first_row(monotonic_us()); m.stage = MenuStage::Browse;
+            m.tab = m.remembered_section(); m.selected = m.first_row(key_now()); m.stage = MenuStage::Browse;
         }
         return;
     }
     m.feedback.clear();
-    const auto menu = m.rows(monotonic_us());
+    const auto menu = m.rows(key_now());
     if (menu.empty()) return;
     m.selected = std::clamp(m.selected, 0, int(menu.size()) - 1);
     if (key == Key::Up || key == Key::Down) {
@@ -419,12 +462,11 @@ void Controller::key(Key key, bool repeat) {
         const auto found = std::find(tabs.begin(), tabs.end(), m.tab);
         int index = found == tabs.end() ? 0 : int(found - tabs.begin());
         index = std::clamp(index + (key == Key::Right ? 1 : -1), 0, int(tabs.size()) - 1);
-        m.remembered_tab_[m.side] = m.tab = tabs[index]; m.selected = m.first_row(monotonic_us());
+        m.remembered_tab_[m.side] = m.tab = tabs[index]; m.selected = m.first_row(key_now());
     } else if (key == Key::Enter && menu[m.selected].action) {
         if(menu[m.selected].id=="gallery") {set_scene(SceneMode::GalleryBrowse);return;}
-        if(menu[m.selected].id=="stats") {m.stats_open=true; return;}
         if(menu[m.selected].id=="trick_library") {
-            m.library_open=true; m.library_since_us=monotonic_us();
+            m.library_open=true; m.library_since_us=key_now();
             if(m.library_selected<0) m.library_selected=0;
             return;
         }

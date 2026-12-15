@@ -24,6 +24,15 @@ inline int channel_link_mhz(const gnd::ScanSample& scan,int tx_freq) {
 // channel's 30 s peak by scan index (0: never measured), `link_mhz` where the
 // link is, `hop` AUTO HOP asked for, `bw_mhz` the width channels are judged at
 // (the link's), by the rules of the country set (SYSTEM > Time Zone).
+// RADIO > Channel's state on every receiver: OK opens the channel page only
+// with an air unit linked and a scan from the radio in the last 6 s.
+inline void channel_row_state(ReceiverControl& control,bool connected,bool linked,bool fresh,bool has_channels) {
+    control.enabled=connected && linked && fresh && has_channels;
+    control.hint="ENTER: OPEN";
+    control.reason=fresh?"OK opens the live channel scan.":"Waiting for a channel scan from the radio.";
+    if(!connected || !linked) control.reason="Connect an air unit.";
+    else if(!has_channels) control.reason="This radio does not expose channel selection.";
+}
 inline void fill_channels(ChannelState& result,const gnd::ScanSample& scan,const int* peak_dbm,bool fresh,
                           int link_mhz,int hop,int bw_mhz) {
     const int n=std::clamp(scan.chan_num,0,64);
@@ -63,7 +72,6 @@ public:
         const auto radio=radio_.state();
         auto& control=state.controls["channel"]; control={}; control.known=true; control.action=true;
         const bool fresh=scan_.last_update_ms && now/1000>=scan_.last_update_ms && now/1000-scan_.last_update_ms<6000;
-        control.enabled=state.service.connected && state.vrx.link_valid(now) && fresh && (radio.rf_caps&gnd::RF_CAP_CHAN);
         // Where the link is and how it got there, as the VRX Pro's row says it.
         const int n=std::clamp(scan_.chan_num,0,64);
         int auto_n=0;
@@ -71,10 +79,7 @@ public:
         const int mode=channel_mode(scan_.auto_mode!=0,auto_n,radio.chan_hop);
         const int link=channel_link_mhz(scan_,radio.link.tx_freq);
         control.text=channel_row_text(link,mode);
-        control.hint="ENTER: OPEN";
-        control.reason=fresh?"OK opens the live channel scan.":"Waiting for a channel scan from the radio.";
-        if(!state.service.connected || !state.vrx.link_valid(now)) control.reason="Connect an air unit.";
-        else if(!(radio.rf_caps&gnd::RF_CAP_CHAN)) control.reason="This radio does not expose channel selection.";
+        channel_row_state(control,state.service.connected,state.vrx.link_valid(now),fresh,radio.rf_caps&gnd::RF_CAP_CHAN);
         // Scan bars update at 14 Hz, numeric labels at a bounded rate in View.
         auto& result=state.channels;
         const int bw=std::max(1,int(std::lround(std::atof(gnd::bw_step_label(radio.link.bw_step)))));

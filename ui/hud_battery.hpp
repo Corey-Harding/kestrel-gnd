@@ -33,8 +33,14 @@ int pack_alert(bool warnings, bool fresh, int batt_alert);
 bool pack_blink_dim(int alert, uint64_t now);
 // The word the state slot shows: LOW BATT or LAND NOW, taking turns every
 // 1.2 s with the state when there is one (`state`: ARMED, the flight
-// timer...). nullptr: the state's turn, or no warning.
-const char* pack_warning(int alert, bool state, uint64_t now);
+// timer...), the warning's turn first from `since` (when it began, so every
+// receiver turns in step). nullptr: the state's turn, or no warning.
+const char* pack_warning(int alert, bool state, uint64_t now, uint64_t since = 0);
+// When the warning began, kept by its caller: 0 while there is none, or
+// while ARMED's hold has the slot (`hold`: the state change is read first).
+inline uint64_t pack_warning_since(uint64_t since, int alert, bool hold, uint64_t now) {
+    return alert <= 0 || hold ? 0 : since ? since : now;
+}
 // A warning's CELL track never reads empty: at least this much shows.
 constexpr float kWarnedCellLevel = 0.12f;
 

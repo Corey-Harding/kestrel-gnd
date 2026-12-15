@@ -5,6 +5,7 @@
 // HUD's preferences to and from what it draws are here too.
 #include "hud/osd_detail.hpp"
 #include "ui/receiver_rows.hpp"
+#include "ui/menu_rows.hpp"
 #include "ui/channel_controls.hpp"
 #include "display/sync_verified.hpp"
 #include "display/mode_key.h"
@@ -31,7 +32,10 @@ kestrel_ui::RadioCaps OSD::radio_caps() const {
     caps.linked = osd_vars.radio_link.state == 2;
     caps.channel = rf_caps & 16;     // RF_CHAN, RF_HOP
     caps.power = rf_caps & 1;        // RF_TX_POWER
-    caps.max_mcs = caps.link_profile = caps.open8030 = link_->radio_fw == 1;
+    // Max MCS and Link Profile listed on the stock firmware too, greyed with
+    // its reason (Requires Open8030), as on every receiver.
+    caps.max_mcs = caps.link_profile = true;
+    caps.open8030 = link_->radio_fw == 1;
     caps.max_bw = true;
     caps.firmware_switch = true;
     return caps;
@@ -373,7 +377,10 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
         kestrel_ui::fill_channels(b.channels, cs, scan_peak_dbm, fresh,
                                   kestrel_ui::channel_link_mhz(cs, osd_vars.radio_link.tx_freq),
                                   link_view().chan_hop, chan_bw_mhz());
-        action("channel", "ENTER: OPEN", "").text = kestrel_ui::channel_row_text(b.channels.current_mhz, b.channels.mode);
+        ReceiverControl& channel = action("channel", "ENTER: OPEN", "");
+        channel.text = kestrel_ui::channel_row_text(b.channels.current_mhz, b.channels.mode);
+        // Opened only with the link up and a fresh scan, as on every receiver.
+        kestrel_ui::channel_row_state(channel, true, linked, fresh, rf_caps & 16);
         kestrel_ui::channel_hop_control(b, linked, "Connect an air unit.");
     }
     {
@@ -389,19 +396,13 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
     setting("bg_video", bg_video_enabled ? 1 : 0, {{0, "OFF"}, {1, "ON"}}, false);
     {
         Choices sizes;
-        for (int v = 60; v <= 100; v += 5) sizes.push_back({v, v >= 100 ? std::string("FULL") : text("%d%%", v)});
+        for (int v = 60; v <= 100; v += 5) sizes.push_back({v, text("%d%%", v)});
         setting("picture_size", std::min(100, std::max(60, dev ? dev->picture_scale() / 5 * 5 : 100)), sizes, true);
     }
-    setting("no_signal", no_signal_.load(),
-            {{base::kNoSignalIdle, "IDLE SCREEN"}, {base::kNoSignalLast, "LAST PICTURE"}}, true)
-        .choice_help = {"While no picture comes: back to the idle screen after 1.5 s, and into the picture again "
-                        "with the first one.",
-                        "While no picture comes: the last picture stays on the screen."};
+    kestrel_ui::no_signal_control(b, no_signal_.load());
     {
         const std::vector<ScreenModeOpt>& modes = screen_modes();
-        const std::string showing = dev && dev->has_output()
-            ? text("%dx%d @ %d Hz", dev->mode().w, dev->mode().h, (int)dev->mode().hz) : std::string("--");
-        std::string help = "Showing " + showing + ". Auto picks the mode in step with the camera.";
+        std::string help = kestrel_ui::kScreenModeHelp;
         // The camera's rate on no listed mode, but on an unlisted one: say so -
         // the smooth way on screens that take no Refresh Sync (with LEAD on it).
         const int fps = g_camera_fps.load(std::memory_order_relaxed);
@@ -411,8 +412,7 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
                 if (!o.unlisted && o.hz == fps && o.h == dev->mode().h) listed = true;
             for (const ScreenModeOpt& o : modes)
                 if (!listed && o.unlisted && !o.fast && o.hz == fps && o.h == dev->mode().h) {
-                    help = text("Showing %s. The camera runs %d fps: %dx%d @ %d Hz* may show it smoothly.",
-                                showing.c_str(), fps, o.w, o.h, o.hz);
+                    help += text(" The camera runs %d fps: %dx%d @ %d Hz* may show it smoothly.", fps, o.w, o.h, o.hz);
                     break;
                 }
         }
@@ -474,7 +474,8 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
 
     // SYSTEM: the build, and the WiFi AP (its name, password and channel the help).
     reading("build", KESTREL_GND_BUILD_TIME);
-    reading("version", std::string("v") + KESTREL_GND_VERSION);
+    // The version and the source it was built from, as on the AR9311s.
+    reading("version", std::string(KESTREL_GND_VERSION) + " (" + KESTREL_GND_GIT_HASH + ")");
     reading("decoder", decoder_name);
     if (platform::caps().wifi_ap) {
         ReceiverControl& w = setting("wifi", wifi_ap_on() ? 1 : 0, {{0, "OFF"}, {1, "ON"}}, false);
@@ -483,10 +484,11 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
     } else reading("wifi", "N/A");
     {
         ReceiverControl& cal = action("calibrate_screen", "ENTER: START", "");
+        cal.text = profile().calibrated() ? "DONE" : "NOT DONE";   // as the AR9311s' (app/ascent_controls.cpp)
         if (!cal_summary_.empty())
             cal.warning = cal_summary_;
         else if (screen_id_.empty())
-            cal.warning = "This screen sends no EDID ID, so nothing found could be kept for it.";
+            cal.warning = kestrel_ui::kNoScreenIdWarning;
     }
 
     // SERIAL: counted here from the telemetry stream the air unit relays,

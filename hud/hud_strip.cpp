@@ -2,6 +2,7 @@
 // (the clock) - which also settles whether there is an aircraft - and
 // the edge glowing as the video link weakens.
 #include "platform/supply.hpp"
+#include "base/edge_rail.hpp"
 #include "platform/temperature.hpp"
 #include "hud/osd_detail.hpp"
 #include "ui/canopy.hpp"
@@ -68,11 +69,13 @@ void OSD::draw_top_strip(Frame& f) {
         static platform::SupplyReader supply(bsp::board());
         uint64_t temp_now_ms = get_time_ms();
         // Each reader keeps to its own pace (once a second): not every frame.
-        vrx_temp_md_ = temperature.millidegrees(temp_now_ms);
-        if (vrx_temp_md_ != platform::TemperatureReader::none) vrx_temp_cached_ = vrx_temp_md_ / 1000.0f;
-        const int supply_mv = supply.millivolts(temp_now_ms);
-        const float vrx_volts = supply_mv > 0 ? supply_mv / 1000.0f : 0.0f;
-        vrx_volts_cached_ = vrx_volts;
+        // (Not with test_set_local()'s figures: a PC has neither.)
+        if (!test_local_) {
+            vrx_temp_md_ = temperature.millidegrees(temp_now_ms);
+            if (vrx_temp_md_ != platform::TemperatureReader::none) vrx_temp_cached_ = vrx_temp_md_ / 1000.0f;
+            const int supply_mv = supply.millivolts(temp_now_ms);
+            vrx_volts_cached_ = supply_mv > 0 ? supply_mv / 1000.0f : 0.0f;
+        }
         // The strip is the IDLE state, not a permanent status bar. Distance
         // and both temperatures moved into the panels, where they sit beside
         // the thing they describe; what is left here says only that there is
@@ -176,16 +179,17 @@ void OSD::draw_link_edge(Frame& f) {
         link_edge_ts_ = t;
         int lvl = prefs_.link_edge_warning ? canopy.link_warn : 0;
         if (lvl > 0) link_edge_shown_ = lvl;
+        const float breath = link_edge_breath_.at(lvl, t);
         link_edge_a_ = canopy::edge_fade(link_edge_a_, lvl > 0 ? 1.0f : 0.0f, dt);
 
         if (link_edge_a_ > 0.001f) {
             float a = link_edge_a_;
             const float* c = canopy::alert_rgb(link_edge_shown_ >= 2 ? 2 : 1, nullptr);
             const float r = c[0], g = c[1], b = c[2];
-            if (link_edge_shown_ >= 2) a *= canopy::edge_pulse(t);
+            if (link_edge_shown_ >= 2) a *= breath;
             canvas_->set_transform(mvp_c);
-            // 15% of the picture's height deep, at 75% strength.
-            canvas_->rail_glow(frustum_w, frustum_h, 0.30f * frustum_h, 0.75f * a, r, g, b);
+            // 15% of the picture's height deep, at 75% strength (base/edge_rail.hpp).
+            canvas_->rail_glow(frustum_w, frustum_h, edge_rail::kDepth * 2.0f * frustum_h, edge_rail::kStrength * a, r, g, b);
         }
         link_watch_ = canopy.link_up;
         // Fading in or out, or the red pulse: keep frames coming.

@@ -1,4 +1,5 @@
 #include "ui/receiver_rows.hpp"
+#include "base/no_signal.hpp"
 
 #include <cstdio>
 
@@ -26,6 +27,18 @@ void trick_controls(BackendState& b, int mode, int best) {
     ReceiverControl& lib = fresh(b, "trick_library");
     lib.action = true;
     lib.hint = lib.text = "ENTER: OPEN";
+}
+
+void no_signal_control(BackendState& b, int value) {
+    auto& c = b.controls["no_signal"];
+    c = {};
+    c.known = c.enabled = c.live = true;
+    c.value = value;
+    c.choices = {{base::kNoSignalIdle, "IDLE SCREEN"}, {base::kNoSignalLast, "LAST PICTURE"}};
+    c.choice_help = {"While no picture comes: back to the idle screen after 1.5 s, and into the picture again "
+                     "with the first one.",
+                     "While no picture comes: the last picture stays on the screen."};
+    for (const auto& x : c.choices) if (x.value == value) c.text = x.label;
 }
 
 void dvr_source_control(BackendState& b, bool screen_source, bool screen) {

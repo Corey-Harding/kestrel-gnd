@@ -2,6 +2,7 @@
 #include <atomic>
 // Shared native AR9311 composition root: existing radio, software HUD, platform media.
 #include "base/ltrace.hpp"
+#include "base/no_signal.hpp"
 #include "base/video_pool.hpp"
 #include "display/mode_trial.hpp"
 #include "display/ascent_calibration.hpp"
@@ -33,6 +34,8 @@
 #include "ui/receiver_controls.hpp"
 #include "ui/channel_controls.hpp"
 #include "ui/region_controls.hpp"
+#include "base/sd_log.hpp"
+#include "app/ascent_controls.hpp"
 #include "dvr/dvr_sink.hpp"
 #include "dvr/stream_recorder.hpp"
 #include "ui/record_on_arm.hpp"
@@ -453,16 +456,16 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             fprintf(stderr,"preferences: %s; starting with defaults\n",error.what());
         }
         kestrel_ui::Controller controller(model);
-        kestrel_ui::RegionControls region_menu(radio_model.radio());
-        kestrel_ui::ChannelControls channel_menu(radio_model.radio());
         ascent::Stats stats;
         stats.screen_mode(screen_w, screen_h, float(mode.current.hz));
         dvr::StreamPlayer::State playback;
         uint64_t playback_checked=0;
         std::vector<kestrel_ui::ReceiverControls::VideoMode> video_modes;
         for(int i=0;i<sky::kFpvModeCount;i++) video_modes.push_back({sky::kFpvModes[i].name,sky::kFpvModes[i].need});
-        kestrel_ui::ReceiverControls controls(radio_model.camera(),radio_model.encoder(),radio_model.air_radio(),radio_model.air_unit(),radio_model.radio(),
-                                              std::move(video_modes));
+        // The menu's rows of this receiver's own (app/ascent_controls.hpp,
+        // the UI simulator's too).
+        ascent::Controls controls(radio_model.camera(),radio_model.encoder(),radio_model.air_radio(),radio_model.air_unit(),radio_model.radio(),
+                                  std::move(video_modes));
         std::vector<kestrel_ui::ReceiverChoice> screen_choices;
         auto assets_for=[&](display::AscentMode m){
             return std::filesystem::is_directory(assets_root/(m.height==720?"1280x720":"1920x1080"));
@@ -491,8 +494,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             f.shown=saved_sync();
             return f;
         };
-        std::vector<kestrel_ui::ReceiverChoice> picture_size_choices;
-        for(int p=100;p>=60;p-=5)picture_size_choices.push_back({p,std::to_string(p)+"%"});
         // DVR > Format Card: what the firmware would erase, checked again when
         // the DVR tab opens; a first OK arms it, a second within 5 s starts it.
         kestrel_ui::FormatCardFlow<dvr::format_card::Card> format_card;
@@ -500,6 +501,9 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         platform::SupplyReader supply(bsp::board());
         platform::TemperatureReader temperature(bsp::board());
         uint64_t local_next=0,pool_trim_next=0;
+        // DISPLAY > No Signal, one setting with the VRX Pro's (base/no_signal.hpp):
+        // SNOW (nothing to draw here) keeps the last picture, as it does there.
+        int no_signal = settings.get(base::setting::no_signal);
         controller.apply_receiver=[&](const std::string& id,int value) {
             // Nothing opens a file on the card while it is being formatted
             // under a receiver that keeps running.
@@ -573,6 +577,11 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 mode.select(display::AscentMode::from_id(value)); model.quit=mode.restart;
                 return std::string("Testing screen mode");
             }
+            if(id=="no_signal") {
+                if(value!=base::kNoSignalIdle && value!=base::kNoSignalLast)throw std::runtime_error("No Signal is IDLE SCREEN or LAST PICTURE");
+                no_signal=value;settings.set(base::setting::no_signal,value);settings.flush();
+                return std::string(value==base::kNoSignalIdle?"No Signal: idle screen":"No Signal: last picture");
+            }
             if(id=="picture_size") {
                 if(value<60 || value>100 || value%5)throw std::runtime_error("Picture Size is 60% to 100%");
                 if(controller.armed(kestrel_ui::monotonic_us()))throw std::runtime_error("Disarm before changing Picture Size");
@@ -619,21 +628,27 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 player.seek_relative(value,model.backend.playback_position_us);
                 playback_checked=0;return std::string("Playback seek requested");
             }
-            if (region_menu.owns(id)) return region_menu.apply(id,value);
             if (id=="trick_mode") return kestrel_ui::trick_score::apply(settings,value);
-            if (id=="channel" || id=="channel_hop") return channel_menu.apply(id,value,model.backend);
-            return controls.apply(id,value,kestrel_ui::monotonic_us());
+            return controls.apply(id,value,model,kestrel_ui::monotonic_us());
         };
-        if (!o.settings_file.empty())
-            controller.save_preferences = [&](const auto &p) {
-                kestrel_ui::store_preferences(settings, p);
-            };
+        // SYSTEM > Debug, as the VRX Pro's (hud/osd_ui.cpp): this receiver's
+        // log on the card, from now on while on, and the air unit's.
+        sd_log::init(o.recordings);
+        sd_log::set_enabled(model.debug);
+        radio_model.air_unit().set_logs(model.debug);
+        bool debug_on = model.debug;
+        controller.save_preferences = [&](const auto &p) {
+            if (p.debug != debug_on) {
+                debug_on = p.debug;
+                sd_log::set_enabled(p.debug);
+                radio_model.air_unit().set_logs(p.debug);
+            }
+            if (!o.settings_file.empty()) kestrel_ui::store_preferences(settings, p);
+        };
         kestrel_ui::Input input(o.input, o.control, false);
         auto panel = platform::make_native_panel();
         model.input_sources = input.sources() + panel->sources();
-        model.menu.beeper = panel->has_buzzer();   // ALERTS' sounds
-        model.menu.display.calibrate_screen = true;
-        model.menu.display.refresh_sync = true;
+        ascent::Controls::menu_caps(model, panel->has_buzzer());
         // A sound of kind (ui/beeps.hpp), where ALERTS has it on.
         auto beep = [&](int kind, platform::PanelTone tone = platform::PanelTone::Click) {
             if (kestrel_ui::beep_on(model.beeps, kind)) panel->beep(tone);
@@ -749,7 +764,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             model.backend.serial.frames=fc_counts.frames;
             model.backend.serial.bytes=fc_counts.bytes;
             if(fc_counts.frames!=fc_last_frames) model.backend.serial.stamp_us=now;
-            serial_rate.update(model.backend.serial,now);
+            serial_rate.update(model.backend.serial,now,model.menu_open&&model.tab==7);   // AIR UNIT > SERIAL open
             fc_last_frames=fc_counts.frames;
             // Betaflight's canvas is cleared on the idle screen and drawn
             // nothing while it is up (MspOsd::set_idle): the last flight's
@@ -805,6 +820,8 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             if(video.rejected_us && now>=video.rejected_us && now-video.rejected_us<2000000)
                 model.backend.media.video_stamp_us=0;
             model.backend.video = {video.stamp_us, video.width, video.height, video.fps, video.latency_ms, -1};
+            model.backend.video.nslices = std::min(video.nslices, int(model.backend.video.slice_ms.size()));
+            for (int k = 0; k < model.backend.video.nslices; k++) model.backend.video.slice_ms[size_t(k)] = video.slice_ms[k];
             if (const auto timing = radio_model.timing().state(); timing.air_delay_valid)
                 model.backend.video.air_ms = timing.air_delay_ms;
             const auto state = radio_model.radio().state();
@@ -875,27 +892,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             telemetry.distance_raw = kestrel_ui::Telemetry::unavailable;
             model.backend.service.connected = o.radio;
             model.backend.service.provider_connected = telemetry.fresh(now);
-            controls.update(model.backend, now);
-            auto& screen_control=model.backend.controls["screen_mode"];
-            screen_control={}; screen_control.known=true; screen_control.enabled=true;
-            screen_control.value=mode.current.id();
-            {
-                auto& cal_control=model.backend.controls["calibrate_screen"];
-                cal_control={}; cal_control.known=true; cal_control.action=true;
-                cal_control.enabled=!mode.pending && cal.phase==display::AscentCalibration::Phase::Off;
-                cal_control.text=screen_profile.calibrated()?"DONE":"NOT DONE";
-                cal_control.hint="ENTER: START";
-                if(screen.empty()) cal_control.reason="This screen sends no EDID ID: nothing found could be kept.";
-            }
-            {
-                const screen::SyncRow row=screen::sync_row(sync_facts());
-                auto& sync_control=model.backend.controls["refresh_sync"];
-                sync_control={}; sync_control.known=true; sync_control.enabled=cal.phase==display::AscentCalibration::Phase::Off;
-                sync_control.value=row.value;
-                sync_control.text=screen::refresh_sync_label(row.value);
-                sync_control.choices=row.choices;
-                sync_control.choice_help=row.helps;
-            }
             if(cal.phase!=display::AscentCalibration::Phase::Off) {
                 model.prompt=cal_prompt(cal,now);
             } else if(mode.pending) {
@@ -904,42 +900,12 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                     {"Nothing to do if the picture is wrong: it goes back by itself."},
                     {{"ENTER","Keep"},{"BACK","Go back"}},std::to_string(left)+" s",""};
             } else model.prompt={};
-            if(mode.pending) {
-                screen_control.action=true;
-                screen_control.text="KEEP " + model.screen_mode;
-                screen_control.reason="Press OK to keep. Reverting in " + std::to_string((mode.deadline-now+999999)/1000000) + " seconds.";
-            } else {
-                screen_control.text=model.screen_mode;
-                screen_control.choices=screen_choices;
-                if(screen_control.choices.size()<2) screen_control.reason="Additional modes require compatible firmware, monitor and compiled assets.";
-            }
-            {
-                auto& size_control=model.backend.controls["picture_size"];
-                size_control={}; size_control.known=true; size_control.enabled=true;
-                size_control.value=o.platform.picture_scale;
-                size_control.text=std::to_string(o.platform.picture_scale)+"%";
-                size_control.choices=picture_size_choices;
-                if(o.platform.picture_scale<100 && VdecV4l2::picture_state()==2)
-                    size_control.reason="This video plays full size: at "+std::to_string(o.platform.picture_scale)+
-                        "% it cannot sit exactly under the HUD on this screen, or the decoder has no scaler.";
-            }
-
             const auto exporting=exporter->state();
             model.backend.export_busy=exporting.busy;model.backend.export_percent=exporting.percent;
             model.backend.export_file=exporting.file;model.backend.export_message=exporting.message;
-            auto& export_control=model.backend.controls["recording_export"];
-            export_control={};export_control.known=true;export_control.action=true;
-            export_control.enabled=!exporting.busy && export_available;
             if(exporting.revision!=export_revision){export_revision=exporting.revision;model.feedback=exporting.message;}
-            region_menu.update(model.backend);
             {
-                // HUD > Stats: its row (the page: app/ascent_stats, view_stats.cpp).
-                auto& sc=model.backend.controls["stats"];
-                sc={};sc.known=sc.enabled=sc.action=true;sc.text="ENTER: OPEN";
-            }
-            {
-                // HUD > Trick Library: its row, the tricks, and each one's record.
-                kestrel_ui::trick_score::controls(model.backend);
+                // HUD > Trick Library: the tricks, and each one's record.
                 model.backend.trick_library=trick_library;
                 kestrel_ui::trick_score::library_stats(model.backend);
                 // HUD > Trick Score: what to draw, and what to save.
@@ -960,7 +926,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 ts.summary_for_ms=motion::Tricks::kSummaryMs;
                 kestrel_ui::trick_score::save(settings);
             }
-            channel_menu.update(model.backend,now,model.channel_open);
             if(!playback_checked || now-playback_checked>=250000) {
                 const bool was_busy=playback.busy;
                 const auto deletion_revision=playback.deletion_revision;
@@ -985,8 +950,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             model.backend.playback_position_us=playback.seeking?playback.seek_target_us:playback.position_us;
             model.backend.playback_duration_us=playback.duration_us;
             model.backend.playback_error=playback.error;
-            auto& gallery=model.backend.controls["gallery"];gallery={};gallery.known=true;gallery.enabled=true;gallery.action=true;
-            gallery.text=std::to_string(playback.recordings.size())+" RECORDINGS";
             const auto recording=recorder.state();
             // The recordings' folder is listed when someone looks at it (the
             // menu or the gallery opens) or a recording starts or is saved,
@@ -1063,13 +1026,29 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                          beep(kestrel_ui::kBeepRecording,platform::PanelTone::Failure);}
                 }
             }
-            auto& rec=model.backend.controls["record"]; rec={};rec.known=true;rec.action=true;
-            rec.enabled=recorder.is_recording() || (!playback.busy && recording.storage_ready && model.backend.media.video_fresh(now));
-            rec.text=recorder.is_recording()?"STOP":recording.finishing?"SAVING":"START";
-            rec.reason=recording.error.empty()?"Records the received video without re-encoding.":recording.error;
-            kestrel_ui::dvr_source_control(model.backend,false,false);
-            kestrel_ui::dvr_storage_controls(model.backend,o.recordings,int64_t(recording.free_bytes),
-                recording.storage_ready?"":"Storage unavailable or less than 64 MiB free.");
+            {
+                // Every row of the receiver's own, from what it is doing now.
+                ascent::ControlFacts f;
+                f.screen_mode_id=mode.current.id();
+                f.screen_choices=screen_choices;
+                f.mode_pending=mode.pending; f.mode_deadline_us=mode.deadline;
+                f.calibrating=cal.phase!=display::AscentCalibration::Phase::Off;
+                f.calibrated=screen_profile.calibrated();
+                f.screen_has_id=!screen.empty();
+                f.sync=sync_facts();
+                f.picture_scale=o.platform.picture_scale;
+                f.no_signal=no_signal==base::kNoSignalIdle?base::kNoSignalIdle:base::kNoSignalLast;
+                f.picture_full_size=VdecV4l2::picture_state()==2;
+                f.export_busy=exporting.busy; f.export_available=export_available;
+                f.recordings=playback.recordings.size();
+                f.recording=recorder.is_recording(); f.finishing=recording.finishing;
+                f.storage_ready=recording.storage_ready; f.playback_busy=playback.busy;
+                f.video_fresh=model.backend.media.video_fresh(now);
+                f.free_bytes=int64_t(recording.free_bytes);
+                f.recordings_dir=o.recordings; f.recording_error=recording.error;
+                f.trick_mode=kestrel_ui::trick_score::mode(); f.trick_best=motion::Tricks::get().best();
+                controls.update(model,f,now);
+            }
             {
                 // Armed only while its row stays selected: leaving it, the tab
                 // or the menu takes the first press back. A format that ended
@@ -1230,9 +1209,9 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                                                                                          : gnd::BIND_IDLE);
             }
             const auto ui_now = kestrel_ui::monotonic_us();
-            // No Signal on these receivers is the idle screen: the picture gone
-            // a while brings it back.
-            if (model.reveal.tick(ui_now, true)) printf("[UI] no picture for a while - back to the idle screen\n");
+            // No Signal > IDLE SCREEN: the picture gone a while brings it back;
+            // LAST PICTURE leaves it on the screen.
+            if (model.reveal.tick(ui_now, no_signal == base::kNoSignalIdle)) printf("[UI] no picture for a while - back to the idle screen\n");
             controller.tick(ui_now);
             if(recorder.is_recording()) {
                 try {recorder.set_telemetry(app::record_hud(controller,model,ui_now));}

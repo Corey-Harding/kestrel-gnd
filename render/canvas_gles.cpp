@@ -3,6 +3,7 @@
 #include <drm_fourcc.h>
 
 #include "render/gl_context.hpp"
+#include "base/edge_rail.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -517,14 +518,13 @@ void CanvasGles::poly(const std::vector<math::Vec2>& points, float alpha, float 
 void CanvasGles::rail_glow(float fw, float fh, float depth, float alpha,
                          float r, float g, float b) {
     if (depth <= 0.0f || alpha <= 0.0f) return;
-    // Down the rail, from the edge inboard: x depth, x alpha.
-    static const float kInset[] = { 0.0f, 0.04f, 0.12f, 0.45f, 1.0f };
-    static const float kAlpha[] = { 1.0f, 1.00f, 0.55f, 0.18f, 0.0f };
-    // Along it, as a fraction of fw: the rail spans 88% of the width and
-    // ramps up over its outer 14% at each end.
-    static const float kX[]  = { -0.88f, -0.6336f, 0.6336f, 0.88f };
+    // Its shape, every receiver's (base/edge_rail.hpp): down the rail, from the
+    // edge inboard, x depth and x alpha; along it, as a fraction of fw.
+    const float* kInset = edge_rail::kInset;
+    const float* kAlpha = edge_rail::kAlpha;
+    static const float kX[]  = { -edge_rail::kEnd, -edge_rail::kFull, edge_rail::kFull, edge_rail::kEnd };
     static const float kXa[] = {  0.0f,   1.0f,    1.0f,    0.0f  };
-    const int nv = (int)(sizeof(kInset) / sizeof(kInset[0]));
+    const int nv = edge_rail::kSteps;
     const int nh = (int)(sizeof(kX) / sizeof(kX[0]));
 
     std::vector<float> v;

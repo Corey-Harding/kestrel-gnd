@@ -46,7 +46,6 @@ inline constexpr Setting<bool> fps_counter{"fps_counter", false};
 // 4 recording, 8 pairing tones, 16 receiver battery); 29, all but the clicks.
 inline constexpr Setting<int> beeps{"beeps", 29};
 inline constexpr Setting<int> ui_fps{"ui_fps", 60};
-inline constexpr Setting<bool> ui_details{"ui_details", true};
 inline constexpr Setting<bool> key_repeat{"key_repeat", true};
 // The receiver's own pack, for its low-supply warning: 0 LiPo, 1 Li-ion;
 // its cells (0 guessed from the voltage, else 1-6); what to add to its

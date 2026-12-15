@@ -9,6 +9,14 @@ uint32_t u32(std::istream& input) {
     if (!input.read(reinterpret_cast<char*>(p), 4)) throw std::runtime_error("Truncated HUD font atlas");
     return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
 }
+// std::lround for 0 <= x < 2^23, inline: on the AR9311's A53 lroundf is a
+// libm call, two per glyph pixel, and a menu tab's dozen strings took 7-16 ms
+// of a tab change. Rounds half away from zero, as lround: the same pixels.
+// (A comparison, not x - r, so no fused multiply-subtract can change it.)
+inline int round_half_up(float x) {
+    const int r = int(x);
+    return r + (x >= float(r) + 0.5f);
+}
 }
 FontAtlas::FontAtlas(const std::string& path) {
     std::ifstream input(path, std::ios::binary);
@@ -74,33 +82,38 @@ std::vector<size_t> FontAtlas::indices(const std::string& text) const {
     }
     return result;
 }
-float FontAtlas::advance(const std::string& text) const {
+float FontAtlas::advance(const std::string& text, float spacing) const {
     const auto glyphs = indices(text);
     int64_t width = 0;
     for (size_t i = 0; i < glyphs.size(); ++i) {
         width += glyphs_[glyphs[i]].advance;
         if (i + 1 < glyphs.size()) width += kerning_[glyphs[i] * glyphs_.size() + glyphs[i + 1]];
     }
-    return float(std::max<int64_t>(0, width)) / 64;
+    return float(std::max<int64_t>(0, width)) / 64 * spacing;
 }
-canopy::AlphaSurface FontAtlas::rasterize(const std::string& text) const {
+canopy::AlphaSurface FontAtlas::rasterize(const std::string& text, float spacing) const {
     const auto glyphs = indices(text);
-    const int width = (int(std::ceil(advance(text) + 6)) + 15) & ~15;
+    const int width = (int(std::ceil(advance(text, spacing) + 6)) + 15) & ~15;
     if (width < 1 || width > 4096) throw std::invalid_argument("HUD text bitmap exceeds 4096 pixels");
     canopy::AlphaSurface out{0, 0, width, cell_height_, std::vector<uint8_t>(size_t(width) * cell_height_)};
     int64_t cursor = 0;
     for (size_t i = 0; i < glyphs.size(); ++i) {
         const auto& g = glyphs_[glyphs[i]];
-        const float position = float(cursor) / 64;
+        const float position = float(cursor) / 64 * spacing;
         const int x0 = int(std::floor(position));
         const float fraction = position - x0;
-        for (int y = 0; y < out.height; ++y) for (int x = 0; x < g.width; ++x) {
-            const int alpha = ink_[g.offset + size_t(y) * g.width + x];
-            for (int d = 0; d < 2; ++d) {
-                const int dest = x0 + x + d;
-                if (dest < 0 || dest >= width) continue;
-                auto& p = out.pixels[size_t(y) * width + dest];
-                p = uint8_t(std::min(255, int(p) + int(std::lround(alpha * (d ? fraction : 1 - fraction)))));
+        // Each ink pixel lands on two, split by the fraction: one pass per
+        // share, its range clipped first, so the loops vectorise. Every share
+        // is >= 0 and each add saturates at 255, so the order is immaterial.
+        for (int d = 0; d < 2; ++d) {
+            const float weight = d ? fraction : 1 - fraction;
+            const int first = std::max(0, -(x0 + d)), last = std::min(g.width, width - (x0 + d));
+            for (int y = 0; y < out.height; ++y) {
+                const uint8_t* ink = ink_.data() + g.offset + size_t(y) * g.width;
+                uint8_t* row = out.pixels.data() + size_t(y) * width;
+                const int shift = x0 + d;
+                for (int x = first; x < last; ++x)
+                    row[shift + x] = uint8_t(std::min(255, int(row[shift + x]) + round_half_up(float(ink[x]) * weight)));
             }
         }
         cursor += g.advance;

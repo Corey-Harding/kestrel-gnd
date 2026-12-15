@@ -136,6 +136,9 @@ class MspOsd {
         void update_physics(float dt_sec);
 
         BfTelem telem;          // whatever the last screen's glyphs yielded
+        bool    test_telem_on_ = false;   // test_set_telem()
+        bool    test_telem_silent_ = false;   // test_silence_telem()
+        BfTelem test_telem_;
 
         // Values from the structured MSP replies the air unit already polls
         // for. They are kept apart from the scraped ones because they arrive
@@ -196,6 +199,16 @@ class MspOsd {
         
         void handle_msp_frame(uint16_t function, const uint8_t* payload, size_t size);
         BfTelem get_telem();
+        // Tools only (tools/test/hud_shot): get_telem() gives t, stamped now,
+        // whatever the flight controller said; nullptr back to its own.
+        void test_set_telem(const BfTelem* t);
+        // The test telemetry stops arriving: its values stay, last heard now,
+        // and age from there as a link's do when it is lost.
+        void test_freeze_telem();
+        // No flight controller ever heard: get_telem() gives an empty reading
+        // (arm unknown, stamp 0) whatever this end's screen scrape still holds
+        // from earlier - a tool's scene with no air unit, as after a boot.
+        void test_silence_telem();
         // Betaflight's post-flight STATS page is on screen (the HUD keeps its own cards off it).
         bool stats_page() const { return stats_page_.load(std::memory_order_relaxed); }
         // What this end has received and understood, for AIR UNIT > SERIAL: MSP frames

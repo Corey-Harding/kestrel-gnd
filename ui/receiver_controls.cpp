@@ -29,6 +29,12 @@ void ReceiverControls::update(BackendState& state, uint64_t now) {
     details.gains_max = linked ? g.link.gains_max : 0;
     details.vtx_temperature_valid = linked && unit.vtx_temp_valid;
     details.vtx_temperature_c = unit.vtx_cpu_c;
+    if (linked) {
+        auto& h = details.held;
+        h.bw_step = details.bandwidth_step; h.air_power_mw = details.air_power_mw;
+        h.air_live_dbm = details.air_live_dbm; h.standby = details.standby;
+        h.temperature_valid = details.vtx_temperature_valid; h.temperature_c = details.vtx_temperature_c;
+    }
     const std::array<uint32_t,5> versions{camera_.version(),encoder_.version(),air_.version(),unit_.version(),ground_.version()};
     if (initialized_ && versions == versions_ && linked == connected_ && state.service.connected == service_connected_) return;
     service_connected_ = state.service.connected;

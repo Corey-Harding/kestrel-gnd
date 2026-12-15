@@ -121,7 +121,8 @@ int main(int argc, char** argv) {
         }
         {
             // Armed colours both canopies' rules (the right one too, as on the
-            // VRX Pro); disarmed or not known, neither.
+            // VRX Pro); disarmed or not known, neither. Gone stale, the last
+            // state stays (dimmed by p.fresh), as the VRX Pro draws it.
             Model armed; Controller ac(armed);
             armed.backend.flight.stamp_us = 1000000; armed.backend.flight.arm = 1;
             auto d = ac.hud_data(1500000, false);
@@ -130,7 +131,24 @@ int main(int argc, char** argv) {
             armed.backend.flight.arm = 0; d = ac.hud_data(1500000, false);
             check(!d.panels[0].armed && !d.panels[1].armed, "Disarmed: neither canopy armed");
             armed.backend.flight.arm = 1; d = ac.hud_data(4000000, false);
-            check(!d.panels[0].armed && !d.panels[1].armed, "Arm state gone stale: neither canopy armed");
+            check(d.panels[0].armed && d.panels[1].armed && d.panels[0].state == "ARMED" && !d.panels[0].fresh,
+                  "Arm state gone stale: the last one kept, both canopies armed, dimmed");
+            armed.backend.flight.arm = 0; d = ac.hud_data(4000000, false);
+            check(!d.panels[0].armed && d.panels[0].state == "DISARMED" && !d.panels[0].fresh,
+                  "Disarmed gone stale: DISARMED kept, dimmed");
+            Model none; Controller nc(none); d = nc.hud_data(4000000, false);
+            check(!d.panels[0].armed && d.panels[0].state.empty(), "Nothing heard yet: no arm state");
+        }
+        {
+            // A state going stale, and the link back with the same one, runs
+            // no arm wipe.
+            Model m; Controller c(m); auto& fl = m.backend.flight;
+            fl.stamp_us = 1000000; fl.arm = 0; c.tick(1000000);
+            c.tick(4000000); auto d = c.hud_data(4000000, false);
+            check(d.panels[0].state == "DISARMED" && d.panels[0].state_old.empty() && d.panels[0].arm_front <= -canopy::kBleed,
+                  "Disarmed gone stale: no wipe, the rules at rest");
+            fl.stamp_us = 6000000; c.tick(6000000); d = c.hud_data(6100000, false);
+            check(d.panels[0].state_old.empty() && d.panels[0].arm_front <= -canopy::kBleed, "Back disarmed: no wipe");
         }
         {
             // The arm wipe (ui/canopy.hpp): the accent runs in along both rules
@@ -175,10 +193,15 @@ int main(int argc, char** argv) {
         controller.tick(1420200);
         check(!model.visual.animating && model.visual.block == 1, "Acquisition settles");
         model.backend.vrx.connected = false;
+        // The aircraft is let go as on the VRX Pro (canopy::AircraftPresence):
+        // its evidence lasts 3 s from the last link (1.42 s), then 1.5 s of hold.
         controller.tick(1500000);
-        controller.tick(1740000);
+        controller.tick(4500000);   // evidence gone: the hold starts
+        check(model.visual.idle_dim == 1 && model.visual.mark == 0, "A lost link held: the panels as they were");
+        controller.tick(6000000);   // the hold over: IDLE_2 from here
+        controller.tick(6240000);
         check(std::abs(model.visual.idle_dim - 0.5f) < 0.001, "Original idle dim timing");
-        controller.tick(2300000);
+        controller.tick(6800000);
         check(model.visual.mark == 1 && !model.visual.animating, "Original idle transition settles");
         controller.key(Key::Enter);
         check(model.menu_open && model.stage == MenuStage::Pick, "OK wakes the canopy picker");
@@ -446,7 +469,9 @@ int main(int argc, char** argv) {
         check(rejected, "Reject truncated kerning data");
         if (argc == 3 && std::string(argv[1]) == "--font") {
             FontAtlas real_font(argv[2]);
-            check(real_font.advance("AV") < real_font.advance("A") + real_font.advance("V"), "Real Chakra Petch kerning");
+            // Spaced as the VRX Pro's cairo sets it: whole-pixel advances, no kerning.
+            check(real_font.advance("AV") == real_font.advance("A") + real_font.advance("V") &&
+                  real_font.advance("DISPLAY") == 161, "Real Chakra Petch spaced as the VRX Pro");
             check(real_font.rasterize("VRX 58C \xe2\x80\xa2 11.5V").pixels.size() < 128 * 1024, "Real HUD text stays bounded");
         }
         {
@@ -565,6 +590,7 @@ int main(int argc, char** argv) {
             b.vrx.connected=true; b.vrx.mcs=5; b.vrx.stamp_us=now; b.vrx.frequency_mhz=5839;
             b.link={1234,4,101,4.4f,9.7f,true,true,88};
             b.video={now,1920,1080,59,42};
+            b.media.video_stamp_us=now;   // a picture up (the rates need one, as on the VRX Pro)
             m.assume_live_video(now);
             b.media.recording=true; b.media.recording_id="first";
             b.flight.stamp_us=now; b.flight.arm=1; b.flight.have_timer=true; b.flight.timer_s=25;
@@ -591,9 +617,14 @@ int main(int argc, char** argv) {
             const auto settled=c.hud_data(later);
             check(settled.panels[1].detail1_alert==2 && settled.panels[1].lower_alert==1,"Temperature and link alerts independent");
             check(h.panels[1].detail2.find("4.4/9.7Mbps")!=std::string::npos && h.panels[1].detail2.find("42ms • 1080p60")!=std::string::npos,"Measured stream statistics and snapped camera mode");
-            m.show_hud=false; m.show_details=false;
+            b.video.nslices=2; b.video.slice_ms={45,39,0,0};
+            check(c.hud_data(now).panels[1].detail2.find("45|39ms • 1080p60")!=std::string::npos,"Each slice's latency, top first, as the VRX Pro");
+            b.video.nslices=1;
+            check(c.hud_data(now).panels[1].detail2.find("42ms • 1080p60")!=std::string::npos,"One slice: the picture's latency");
+            b.video.nslices=0;
+            m.show_hud=false;
             c.tick(now+65000000);
-            check(!c.hud_data(now+65000000).enabled && c.recording_text(now+65000000)=="REC 1:05","Recording timer survives hidden HUD/details and stale RF");
+            check(!c.hud_data(now+65000000).enabled && c.recording_text(now+65000000)=="REC 1:05","Recording timer survives hidden HUD and stale RF");
             b.media.recording=false; c.tick(now+66000000);
             check(c.recording_text(now+66000000).empty(),"Recording stop clears indicator");
             b.media.recording=true; b.media.recording_id="second"; c.tick(now+67000000);
@@ -601,6 +632,8 @@ int main(int argc, char** argv) {
             m.show_hud=true;
             h=c.hud_data(now+67000000);
             check(h.panels[1].secondary.empty() && h.panels[1].detail1.find("mW")==std::string::npos && h.panels[1].detail2.find("ms")==std::string::npos,"Expired readings are not displayed as current");
+            check(h.panels[1].detail2.find("1080p")!=std::string::npos && h.panels[1].detail2.find("1080p60")==std::string::npos,
+                  "Pictures stopped: the size as last decoded, no rate (as the VRX Pro)");
         }
         {
             // DISPLAY > UI Scaling: the canopy wings grow and shrink as a whole,

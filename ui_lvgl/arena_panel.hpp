@@ -11,8 +11,9 @@
 
 namespace kestrel_ui {
 // Where the ARENA panels sit, as the VRX Pro lays them out (hud/hud_arena.cpp):
-// world units at the canopy's depth, each side seen through its wing's yaw and
-// the canopy's slant (canopy::project_world), at UI scale s.
+// world units at the canopy's depth, each side seen through its wing's yaw
+// only - not the canopy's slant, which is the canopy's own (hud_canopy.cpp
+// slant_mvp) - at UI scale s.
 struct ArenaGeometry {
     int width = 0, height = 0;
     float s = 1, fw = 0, fh = 0;
@@ -30,7 +31,7 @@ struct ArenaGeometry {
     float content_x(bool left) const { return left ? -fw + 0.34f : fw - 0.34f; }
     float content_y() const { return -fh + 0.04f + 0.15f + 0.04f * s; }
     float bar_x(bool left) const { return left ? content_x(true) : content_x(false) - arena::kBarWidth * s; }
-    canopy::Point project(bool left, float x, float y) const { return canopy::project_world(width, height, left, x, y, s); }
+    canopy::Point project(bool left, float x, float y) const { return canopy::project_world(width, height, left, x, y, s, false); }
     // A world point in the canopy mockup's units, for PerspectiveText::panel.
     std::array<float, 2> mockup(bool left, float x, float y) const {
         const auto f = canopy::screen_frame(width, height, s);

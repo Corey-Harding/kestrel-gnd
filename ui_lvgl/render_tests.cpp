@@ -353,7 +353,7 @@ int main(int argc, char** argv) {
                 now+=20000;controller.tick(now);view.update(now);lv_refr_now(display.lv_display());check_incremental();
             }
             controller.set_scene(kestrel_ui::SceneMode::Live);model.backend.playback_hud.reset();
-            model.menu_open=false; model.show_hud=true; model.show_details=false;
+            model.menu_open=false; model.show_hud=true;
             model.link_edge_warning=false; model.clock=0; model.dynamic=0;
             model.backend.media.recording=false; model.backend.vrx.mcs=8;
             auto draw=[&] {
@@ -373,7 +373,7 @@ int main(int argc, char** argv) {
             const int before=red_count(0,600,700,820), low_before=red_count(640,1020,1280,1080);
             model.backend.media.recording=true; model.backend.media.recording_id="pixel-test";
             draw();
-            if(red_count(0,600,700,820)<before+20)throw std::runtime_error("REC missing from the canopy's ARM line with details hidden");
+            if(red_count(0,600,700,820)<before+20)throw std::runtime_error("REC missing from the canopy's ARM line");
             if(red_count(640,1020,1280,1080)>low_before+10)throw std::runtime_error("REC still drawn at the bottom centre");
             check_incremental();
             model.show_hud=false; draw();

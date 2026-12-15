@@ -1,4 +1,5 @@
 #include "view.hpp"
+#include "base/edge_rail.hpp"
 #include "argb_blend.h"
 #include "src/draw/lv_draw_private.h"
 #include "ui/hud_theme.hpp"
@@ -87,6 +88,7 @@ template <class F> void split(const lv_area_t& r, const lv_area_t* areas, int n,
 constexpr const char* picker_labels[2][2] = {{"<  GROUND UNIT", "HUD   DISPLAY   DVR   SYSTEM"},
                                              {"AIR UNIT  >", "VIDEO   RADIO   SERIAL   INFO"}};
 void rect(lv_layer_t* layer, int x, int y, int w, int h, const float* rgb, float alpha, int border = 0) {
+    if (!layer) return;   // warming the text cache (View::warm_menu_text): text only
     lv_draw_rect_dsc_t d;
     lv_draw_rect_dsc_init(&d);
     d.bg_color = color(rgb); d.bg_opa = border ? lv_opa_t(0) : opacity(alpha);
@@ -96,7 +98,7 @@ void rect(lv_layer_t* layer, int x, int y, int w, int h, const float* rgb, float
 }
 }
 View::View(const Controller& controller, int w, int h, const std::string& assets, HudSource* hud)
-    : controller_(controller), model_(controller.model()), hud_(hud), width_(w), height_(h), text_(assets + "/canopy-font.kuf", w, h, 512 * 1024), idle_(assets, w, h), bf_atlas_(assets+"/betaflight.kui") {
+    : controller_(controller), model_(controller.model()), hud_(hud), width_(w), height_(h), text_(assets + "/canopy-font.kuf", w, h, 1024 * 1024, 160), idle_(assets, w, h), bf_atlas_(assets+"/betaflight.kui") {
     if (!hud_) { owned_hud_ = std::make_unique<InlineHud>(w, h, assets); hud_ = owned_hud_.get(); }
     screen_ = lv_screen_active();
     lv_obj_remove_style_all(screen_);
@@ -106,14 +108,17 @@ View::View(const Controller& controller, int w, int h, const std::string& assets
     lv_obj_remove_style_all(idle_object_); lv_obj_set_size(idle_object_, w, h);
     lv_obj_remove_flag(idle_object_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(idle_object_, draw_event, LV_EVENT_DRAW_MAIN, this);
-    // Bake native-size alpha strips once. Pulsing changes only their opacity;
-    // it neither regenerates glyphs nor asks the HUD worker to redraw wings.
-    const int depth = h * 15 / 100;
+    // Bake native-size alpha strips once, in the rails' shape (base/edge_rail.hpp,
+    // as the VRX Pro draws them). Pulsing changes only their opacity; it
+    // neither regenerates glyphs nor asks the HUD worker to redraw wings.
+    const int depth = int(std::lround(h * edge_rail::kDepth));
+    std::vector<float> across(w);
+    for (int x = 0; x < w; ++x) across[x] = edge_rail::along((x + 0.5f) / w);
     for (int side = 0; side < 2; ++side) {
         auto& pixels = edge_pixels_[side]; pixels.resize(size_t(w) * depth);
         for (int y = 0; y < depth; ++y) {
-            const float t = float(side ? depth - 1 - y : y) / std::max(1, depth - 1);
-            std::fill_n(pixels.data() + size_t(y) * w, w, uint8_t(255 * (1-t) * (1-t)));
+            const float down = edge_rail::down((side ? depth - 1 - y + 0.5f : y + 0.5f) / depth);
+            for (int x = 0; x < w; ++x) pixels[size_t(y) * w + x] = uint8_t(std::lround(255 * down * across[x]));
         }
         auto& image = edge_images_[side]; image.header.magic = LV_IMAGE_HEADER_MAGIC;
         image.header.cf = LV_COLOR_FORMAT_A8; image.header.w = w; image.header.h = depth;
@@ -213,7 +218,8 @@ lv_area_t View::picker_band() const {
     const int margin = std::max(4, height_ / 108);
     // Room for the names to move with their blade: up when it is picked, down
     // when the other one is (canopy::kLiftPicked, kLiftOther).
-    const float lift = canopy::kLiftHalfHeights * height_ * 0.5f;
+    const float lift = canopy::kLiftHalfHeights * height_ * 0.5f *
+                       canopy::project_gain(width_, height_, true, canopy::kWedgeX[1], canopy::kWedgeTop[3], ui_scale_);
     const int up = int(std::ceil(lift * canopy::kLiftPicked)), down = int(std::ceil(-lift * canopy::kLiftOther));
     return {0, std::clamp(int(y1) - margin - up, 0, height_ - 1), width_ - 1, std::clamp(int(y2) + margin + down, 0, height_ - 1)};
 }
@@ -238,6 +244,12 @@ void View::apply_scale() {
     const int fps_w = std::min(w / 2, int(w / 4 * std::max(1.0f, ui_scale_)));
     place(fps_object_, w - fps_w, 0, fps_w, int(54 * u));
     picker_text_ = {{{1, 1, 0, 0}, {1, 1, 0, 0}}};
+    // The menu's text sizes stay loaded (draw_menu: headings and the title
+    // 15, help 18, values 20, tabs 21, rows 23), in menu_layout's unit.
+    const float mu = height_ / 1080.0f * model_.ui_scale / 10.0f;
+    text_.keep_sizes({15 * mu, 18 * mu, 20 * mu, 21 * mu, 23 * mu});
+    // The picker's names are laid out at the scale: rendered again (update).
+    text_.unkeep_all(); picker_warmed_ = false; warmed_for_.clear();
     gallery_signature_.clear();
     lv_obj_invalidate(screen_);
 }
@@ -292,38 +304,73 @@ void View::prepare_menu_snapshot() {
     // changes use a fresh capture, with exact pixel damage determined below.
     if(menu_snapshot_ && menu_cached_model_ && menu_cached_layout_ && progress==1 && menu.stage==MenuStage::Browse &&
        menu_cached_model_->stage==MenuStage::Browse && menu.side==menu_cached_model_->side &&
-       menu.tab==menu_cached_model_->tab && menu.theme==menu_cached_model_->theme &&
+       menu.theme==menu_cached_model_->theme &&
        menu.ui_scale==menu_cached_model_->ui_scale && menu.side_tabs()==menu_cached_model_->side_tabs()) {
         const auto reveal=menu_reveal(1);
         const int w=reveal.x2-reveal.x1+1,h=reveal.y2-reveal.y1+1;
         const auto& before=*menu_cached_layout_;
         const auto after=menu_layout(menu,w,h);
-        if(before.start==after.start && before.rows.size()==after.rows.size() &&
-           std::min(int(before.rows.size()),before.start+before.visible)==std::min(int(after.rows.size()),after.start+after.visible)) {
+        const bool tab_change=menu.tab!=menu_cached_model_->tab;
+        if(tab_change || (before.start==after.start && before.rows.size()==after.rows.size() &&
+           std::min(int(before.rows.size()),before.start+before.visible)==std::min(int(after.rows.size()),after.start+after.visible))) {
             std::vector<lv_area_t> bands;
+            if(tab_change) {
+                // Another tab of the same blade: its title, tab strip and rows
+                // from the top down, and the help at the foot. Between the
+                // longer list's end and the help there is only the ground, the
+                // same for every tab, so neither the whole blade is rendered
+                // nor compared (on the AR9311 ~7 ms of a tab change's ~16).
+                auto list_end=[](const MenuLayout& l){ return l.top(std::min(int(l.rows.size()),l.start+l.visible)); };
+                const int rows_y=std::min(reveal.y2,reveal.y1+int(std::ceil(std::max(list_end(before),list_end(after))))+2);
+                const int help_y=std::max(reveal.y1,reveal.y1+int(std::floor(std::min(before.help_y,after.help_y)-24*after.u))-2);
+                if(help_y<=rows_y+1) bands.push_back({reveal.x1,reveal.y1,reveal.x2,reveal.y2});
+                else { bands.push_back({reveal.x1,reveal.y1,reveal.x2,rows_y}); bands.push_back({reveal.x1,help_y,reveal.x2,reveal.y2}); }
+            } else
             for(int i=after.start;i<std::min(int(after.rows.size()),after.start+after.visible);++i) {
                 const auto& a=before.rows[i];const auto& b=after.rows[i];
                 const bool changed=(i==menu.selected)!=(i==menu_cached_model_->selected) ||
                     std::tie(a.id,a.name,a.value,a.heading,a.disabled,a.editable,a.action)!=std::tie(b.id,b.name,b.value,b.heading,b.disabled,b.editable,b.action) ||
                     menu.pending(b.id)!=menu_cached_model_->pending(a.id);
                 if(changed) {
-                    const int top=reveal.y1+after.top(i);
-                    bands.push_back({reveal.x1,std::max(0,top-2),reveal.x2,std::min(height_-1,top+after.heights[i]+2)});
+                    const float top=reveal.y1+after.top(i);
+                    bands.push_back({reveal.x1,std::max(0,int(std::floor(top))-2),reveal.x2,std::min(height_-1,int(std::ceil(top+after.heights[i]))+2)});
                 }
             }
-            if(before.help_lines!=after.help_lines) bands.push_back({reveal.x1,
+            if(!tab_change && (before.help_lines!=after.help_lines || before.help_kinds!=after.help_kinds)) bands.push_back({reveal.x1,
                 std::max(0,reveal.y1+int(std::floor(std::min(before.help_y,after.help_y)-24*after.u))),reveal.x2,reveal.y2});
             bool ok=true;
             capture_layout_=&after;
             lv_image_cache_drop(menu_snapshot_);
+            // A tab change's bands are most of the blade: repaint on screen
+            // only the pixels that differ, as a full capture's damage does.
+            std::vector<lv_area_t> damage;
             for(const auto& a:bands) {
                 lv_obj_set_pos(menu_capture_,a.x1,a.y1);lv_obj_set_size(menu_capture_,w,a.y2-a.y1+1);
                 auto* part=lv_snapshot_take(menu_capture_,LV_COLOR_FORMAT_ARGB8888);
                 if(!part) {ok=false;break;}
-                for(int row=0;row<int(part->header.h);++row)
-                    std::memcpy(menu_snapshot_->data+(a.y1+row)*menu_snapshot_->header.stride,
-                                part->data+row*part->header.stride,w*4);
-                lv_draw_buf_destroy(part);lv_obj_invalidate_area(menu_,&a);
+                for(int row=0;row<int(part->header.h);++row) {
+                    auto* cached=menu_snapshot_->data+(a.y1+row)*menu_snapshot_->header.stride;
+                    const auto* fresh=part->data+row*part->header.stride;
+                    if(tab_change) {
+                        const auto* o=reinterpret_cast<const uint32_t*>(cached);const auto* n=reinterpret_cast<const uint32_t*>(fresh);
+                        const int left=equal_prefix(o,n,w);
+                        if(left<w) {
+                            int right=w-1;
+                            while(right>left && o[right]==n[right])--right;
+                            lv_area_t d{a.x1+left,a.y1+row,a.x1+right,a.y1+row};
+                            if(!damage.empty() && d.y1<=damage.back().y2+8) {
+                                auto& last=damage.back();last.x1=std::min(last.x1,d.x1);last.x2=std::max(last.x2,d.x2);last.y2=d.y2;
+                            } else damage.push_back(d);
+                        }
+                    }
+                    std::memcpy(cached,fresh,w*4);
+                }
+                lv_draw_buf_destroy(part);
+                if(!tab_change)lv_obj_invalidate_area(menu_,&a);
+            }
+            if(tab_change) {
+                if(!ok || damage.size()>24)lv_obj_invalidate(menu_);
+                else for(const auto& d:damage)lv_obj_invalidate_area(menu_,&d);
             }
             capture_layout_=nullptr;
             if(ok) {
@@ -466,8 +513,12 @@ void View::sync_hud_objects() {
         lv_obj_set_pos(object, r.x, r.y); lv_obj_set_size(object, r.width, r.height);
         lv_obj_add_event_cb(object, draw_event, LV_EVENT_DRAW_MAIN, this);
         // HUD is below picker/menu, including when a worker reconnects.
-        lv_obj_move_to_index(object, int(i + (bf_object_?2:1))); hud_objects_.push_back(object);
+        lv_obj_move_to_index(object, int(i + 1)); hud_objects_.push_back(object);
     }
+    // The flight controller's text over the HUD, as the VRX Pro draws it
+    // after the canopy (hud/osd_frame.cpp): under the blade's shading it
+    // read a third dimmer.
+    if (bf_object_) lv_obj_move_to_index(bf_object_, int(hud_layout_.regions.size() + 1));
 }
 void View::draw_hud(lv_layer_t* layer, size_t index) {
     const auto* image = hud_->image(index); if (!image || !model_.hud_visible()) return;
@@ -480,7 +531,9 @@ void View::draw_hud(lv_layer_t* layer, size_t index) {
 }
 void View::draw_picker(lv_layer_t* layer) {
     const auto& th = hud_theme_at(model_.theme);
-    // In with the canopy's wake, out as a blade unfolds (and back as it folds).
+    // In with the canopy's wake, out as a blade unfolds (and back as it folds):
+    // faded, seen through, as the VRX Pro's set_fade - not darkened, which
+    // flashed the names black as they went.
     const float alpha = (1 - menu_progress_) * wake_;
     // Mockup rows: the same at any scale (sizes and rows both grow with it).
     const auto frame = canopy::screen_frame(width_, height_);
@@ -492,13 +545,48 @@ void View::draw_picker(lv_layer_t* layer) {
         // are set in the blade's own space.
         text_.panel(layer, picker_labels[side][0], side == 0, 14,
                     407 + canopy::kTextState * 0.25f / frame.U,
-                    canopy::kTextState, side != 0, selected ? th.accent : th.quiet, alpha, lift_px_[side]);
+                    canopy::kTextState, side != 0, selected ? th.accent : th.quiet, 1.0f, lift_px_[side], alpha);
         text_.panel(layer, picker_labels[side][1], side == 0, 14,
                     427 + canopy::kTextUnit * 0.25f / frame.U,
-                    canopy::kTextUnit, side != 0, selected ? th.text : th.quiet, alpha * (selected ? 0.85f : 0.6f), lift_px_[side]);
+                    canopy::kTextUnit, side != 0, selected ? th.text : th.quiet, 1.0f, lift_px_[side], alpha * (selected ? 0.85f : 0.6f));
     }
     text_.collect_bounds(nullptr);
     text_.set_scale(1);
+}
+// Text rendered ahead into the cache, where a stall moves nothing. On the
+// AR9311's A53 each string is about a millisecond (a picker name, warped,
+// over ten), and the menu drew them in the frame they were needed: the
+// picker's four names at its opening, a tab's dozen or so at a tab change.
+// - The picker's names: once (and at a scale change), kept cached.
+// - With a blade open and still: the tabs either side of the open one, as
+//   draw_menu draws them on arriving (first row selected), three strings a
+//   frame, so a tab change finds its text ready and draws only the blade.
+void View::warm_menu_text(bool open_and_still) {
+    if (!picker_warmed_) {
+        text_.begin_warm(4, true); draw_picker(nullptr); picker_warmed_ = text_.end_warm();
+        return;
+    }
+    if (!open_and_still || !menu_snapshot_ || menu_progress_ != 1) return;
+    const auto tabs = model_.side_tabs();
+    const auto at = std::find(tabs.begin(), tabs.end(), model_.tab);
+    if (at == tabs.end()) return;
+    std::ostringstream key;
+    key << model_.side << ':' << model_.tab << ':' << model_.theme << ':' << model_.ui_scale;
+    if (key.str() != warmed_for_) {
+        warmed_for_ = key.str(); warm_tabs_.clear();
+        if (at != tabs.begin()) warm_tabs_.push_back(*(at - 1));
+        if (at + 1 != tabs.end()) warm_tabs_.push_back(*(at + 1));
+    }
+    if (warm_tabs_.empty()) return;
+    Model next = model_;
+    next.tab = warm_tabs_.front(); next.selected = next.first_row(now_); next.stage = MenuStage::Browse;
+    const auto bounds = menu_reveal(1);
+    const auto layout = menu_layout(next, bounds.x2 - bounds.x1 + 1, bounds.y2 - bounds.y1 + 1);
+    auto preview = std::move(menu_preview_);
+    menu_preview_ = std::move(next); capture_layout_ = &layout; capturing_menu_ = true;
+    text_.begin_warm(3, false); draw_menu(nullptr);
+    if (text_.end_warm()) warm_tabs_.erase(warm_tabs_.begin());
+    capturing_menu_ = false; capture_layout_ = nullptr; menu_preview_ = std::move(preview);
 }
 void View::draw_channel(lv_layer_t* layer) {
     // RADIO > Channel's page, as the VRX Pro's shows it (hud/osd_channel.cpp):
@@ -863,9 +951,6 @@ void View::draw_gallery(lv_layer_t* layer) {
         // x, y in the dialog's design units (its top left at 0,0).
         text_.canvas(layer,s,d.x+x*d.k,d.y+y*d.k,fit(s,size*d.k,(1090-x)*d.k),false,rgb,1);
     };
-    auto box=[&](const Dialog& d,float x,float y,float w,float h,const float* rgb,int edge) {
-        rect(layer,int(d.x+x*d.k),int(d.y+y*d.k),int(w*d.k),int(h*d.k),rgb,1,std::max(1,int(edge*d.k)));
-    };
     if(model_.backend.export_busy) {
         const auto d=dialog(430);
         say(d,"EXPORT WITH HUD",50,65,32,theme.text);
@@ -880,36 +965,51 @@ void View::draw_gallery(lv_layer_t* layer) {
         say(d,"BACK  Cancel export",50,385,24,theme.text);
         return;
     }
-    if(!model_.gallery_action_name.empty() && model_.gallery_delete_name.empty()) {
-        const auto d=dialog(480);
-        say(d,"RECORDING ACTIONS",50,65,32,theme.text);
-        const auto& name=model_.gallery_action_name;
-        say(d,name.size()>70?name.substr(0,32)+"..."+name.substr(name.size()-32):name,50,120,24,theme.text);
-        for(int i=0;i<2;++i) {
-            const bool chosen=i==int(model_.gallery_action);
-            const bool available=i || model_.recording_export_available();
-            const float y=155+i*95;
-            box(d,50,y,1040,80,chosen?theme.accent:theme.quiet,chosen?3:1);
-            say(d,i?"DELETE":"EXPORT WITH HUD",80,y+52,28,available?theme.text:theme.quiet);
-            if(!available)say(d,"UNAVAILABLE",790,y+50,20,theme.quiet);
-        }
-        if(!model_.feedback.empty())say(d,model_.feedback,50,395,20,theme.quiet);
-        say(d,"ARROWS  Select     OK  Choose     BACK / REC  Close",50,450,20,theme.text);
-    }
-    if(!model_.gallery_delete_name.empty()) {
-        const auto d=dialog(430);
-        say(d,"Delete this recording?",50,65,32,theme.text);
-        const auto& name=model_.gallery_delete_name;
-        say(d,name.size()>70?name.substr(0,32)+"..."+name.substr(name.size()-32):name,50,125,24,theme.text);
-        say(d,"Video, thumbnail and recorded HUD data will be removed.",50,180,20,theme.quiet);
-        for(int i=0;i<2;++i) {
-            const bool chosen=bool(i)==model_.gallery_delete_chosen;
-            const float x=50+i*560;
-            box(d,x,235,480,85,chosen?theme.accent:theme.quiet,chosen?3:1);
-            say(d,i?"DELETE":"CANCEL",x+155,290,28,chosen?theme.accent:theme.text);
-        }
-        say(d,"LEFT / RIGHT  Choose     OK  Confirm     BACK  Cancel",50,385,20,theme.text);
-    }
+    // A recording's questions, as the VRX Pro's delete question
+    // (hud/osd_gallery.cpp): the strip steps back under black, a small dark
+    // panel ringed in the quiet colour, two buttons and nothing else. The lit
+    // one is filled, the accent's colour or red for DELETE, its word in the
+    // ground colour. Here the first asks EXPORT WITH HUD or DELETE (the VRX
+    // Pro has no export), then DELETE asks CANCEL or DELETE, CANCEL lit first.
+    // Their words follow UI Scaling (uw), and each button is as wide as its word.
+    auto question=[&](const std::string& left_word,const std::string& right_word,bool right_lit,bool left_quiet) {
+        static const float black[3]={0,0,0},danger[3]={0.93f,0.33f,0.28f};
+        const float panel[3]={theme.ground[0]*0.45f,theme.ground[1]*0.45f,theme.ground[2]*0.45f};
+        auto fill=[&](float x,float y,float w,float h,const float* c,float a) {
+            const int x0=int(std::lround(x)),y0=int(std::lround(y));
+            rect(layer,x0,y0,std::max(1,int(std::lround(x+w))-x0),std::max(1,int(std::lround(y+h))-y0),c,a);
+        };
+        auto ring=[&](float x,float y,float w,float h,const float* c) {   // outside the box, as the VRX Pro's
+            const float t=2*uw;
+            fill(x-t,y-t,w+2*t,t,c,1); fill(x-t,y+h,w+2*t,t,c,1); fill(x-t,y,t,h,c,1); fill(x+w,y,t,h,c,1);
+        };
+        const float W=float(width_),H=float(height_);
+        fill(0,0,W,H,black,0.6f);
+        // Each button as wide as its word and a margin, at least 9% of the
+        // screen; the panel just around them (hud/osd_gallery.cpp, the same).
+        const float bh=66*uw,gx=0.012f*W,pad=0.02f*W;
+        auto width_of=[&](const std::string& word){ return std::min(0.3f*W,std::max(0.09f*W,text_.canvas_advance(word,30*uw)+48*uw)); };
+        const float lw=width_of(left_word),rw=width_of(right_word);
+        const float pw=lw+rw+gx+2*pad,ph=bh+2*pad*0.8f;
+        const float px=(W-pw)*0.5f,py=(H-ph)*0.5f,by=py+(ph-bh)*0.5f;
+        fill(px,py,pw,ph,panel,0.98f); ring(px,py,pw,ph,theme.quiet);
+        auto button=[&](float x,float bw,const std::string& word,bool lit,const float* lit_fill,bool quiet) {
+            fill(x,by,bw,bh,lit?lit_fill:panel,1); ring(x,by,bw,bh,lit?lit_fill:theme.quiet);
+            const float size=fit(word,30*uw,bw-16*uw);
+            text_.canvas(layer,word,x+(bw-text_.canvas_advance(word,size))*0.5f,by+bh*0.5f+11*uw,size,false,
+                         lit?theme.ground:quiet?theme.quiet:theme.text,1);
+        };
+        // EXPORT WITH HUD unavailable (no HUD data): lit, it is filled grey, not the accent.
+        button(px+pad,lw,left_word,!right_lit,left_quiet?theme.quiet:theme.accent,left_quiet);
+        button(px+pad+lw+gx,rw,right_word,right_lit,danger,false);
+    };
+    if(!model_.gallery_action_name.empty() && model_.gallery_delete_name.empty())
+        question("EXPORT WITH HUD","DELETE",int(model_.gallery_action)==1,!model_.recording_export_available());
+    if(!model_.gallery_delete_name.empty())
+        question("CANCEL","DELETE",model_.gallery_delete_chosen,false);
+    // An export's answer (why it cannot run) over the dialog's backdrop.
+    if((!model_.gallery_action_name.empty() || !model_.gallery_delete_name.empty()) && !model_.feedback.empty())
+        label(model_.feedback,48*u,height_-35*uw,20,theme.quiet);
 }
 lv_area_t View::menu_reveal(float progress) const {
     const float p = std::clamp(progress, 0.0f, 1.0f), e = p * p * (3 - 2 * p);
@@ -923,51 +1023,68 @@ lv_area_t View::menu_reveal(float progress) const {
 }
 View::MenuLayout View::menu_layout(const Model& menu_model,int w,int h) const {
     const float u=height_/1080.0f*menu_model.ui_scale/10.0f;
-    const int pad=int(22*u),row_h=int(50*u),list_top=pad+int(78*u);
+    const float pad=22*u,row_h=50*u,list_top=pad+78*u;
     const auto rows=menu_model.rows(now_);
-    const int extra=menu_model.stage==MenuStage::Edit?int(80*u):0;
+    const float extra=menu_model.stage==MenuStage::Edit?80*u:0;
     std::vector<std::string> help_lines;
-    std::istringstream paragraphs(menu_model.selected_help(now_));
-    std::string paragraph;
-    while (std::getline(paragraphs, paragraph) && help_lines.size() < 10) {
-        std::istringstream words(paragraph); std::string word, line;
-        while (words >> word) {
-            const auto candidate = line.empty() ? word : line + " " + word;
-            if (!line.empty() && text_.canvas_advance(candidate,18*u) > w - 2 * pad) {
-                help_lines.push_back(line); line.clear();
-                if (help_lines.size() >= 10) break;
+    // Wrapped to the open panel's width before it was rounded to pixels
+    // (0.34 of the screen, menu_reveal), as the VRX Pro wraps its float
+    // width: at 1080p 652.8 px, not 653, so the same word breaks a line.
+    const float open_w = width_ * 0.34f;
+    const float wrap_w = (std::fabs(open_w - float(w)) < 1.0f ? open_w : float(w)) - 2 * pad;
+    // As the VRX Pro's (hud/hud_menu.cpp): what the arrows changed and OK
+    // has not sent ("Pending: from -> to") in the accent, the row's own words,
+    // then its warning in amber under them.
+    std::vector<int> help_kinds;
+    auto wrap = [&](const std::string& text, int kind) {
+        std::istringstream paragraphs(text);
+        std::string paragraph;
+        while (std::getline(paragraphs, paragraph) && help_lines.size() < 10) {
+            std::istringstream words(paragraph); std::string word, line;
+            while (words >> word) {
+                const auto candidate = line.empty() ? word : line + " " + word;
+                if (!line.empty() && text_.canvas_advance(candidate,18*u) > wrap_w) {
+                    help_lines.push_back(line); help_kinds.push_back(kind); line.clear();
+                    if (help_lines.size() >= 10) break;
+                }
+                line = line.empty() ? word : line + " " + word;
             }
-            line = line.empty() ? word : line + " " + word;
+            if (!line.empty() && help_lines.size() < 10) { help_lines.push_back(line); help_kinds.push_back(kind); }
         }
-        if (!line.empty() && help_lines.size() < 10) help_lines.push_back(line);
-    }
+    };
+    const std::string help = menu_model.selected_help(now_);
+    const size_t cut = help.rfind(". OK applies it.\n");
+    if (cut != std::string::npos) { wrap(help.substr(0, cut + 16), 1); wrap(help.substr(cut + 17), 0); }
+    else wrap(help, 0);
+    if (menu_model.selected >= 0 && menu_model.selected < int(rows.size()) && !rows[menu_model.selected].warning.empty())
+        wrap(rows[menu_model.selected].warning, 2);
     const float help_y = h - pad - 18 * 1.4f * u * help_lines.size();
     const float list_bottom = help_y - 20 * u;
     const int n = int(rows.size()), selected = menu_model.selected;
-    std::vector<int> heights(rows.size(), row_h);
+    std::vector<float> heights(rows.size(), row_h);
     std::vector<std::vector<std::string>> wrapped(rows.size());
     const float list_size = kListText * u, line_h = list_size * 1.4f;
     bool taller = false;
     for (int i = 0; i < n; ++i) {
         if (rows[i].heading || rows[i].id != "caps") continue;
         wrapped[i] = wrap_list(rows[i].value, w - 2 * pad, [&](const std::string& t) { return text_.canvas_advance(t, list_size); });
-        heights[i] = std::max(row_h, int(std::ceil(line_h * wrapped[i].size() + row_h - line_h)));
+        heights[i] = std::max(row_h, line_h * wrapped[i].size() + row_h - line_h);
         taller = taller || heights[i] > row_h;
     }
-    const int room = int(list_bottom - list_top - extra);
-    int visible = std::clamp(room / row_h, 3, 16);
+    const float room = list_bottom - list_top - extra;
+    int visible = std::clamp(int(room / row_h), 3, 16);
     int start = std::clamp(selected - (visible - 1) / 2, 0, std::max(0, n - visible));
     if (taller) {
         // Rows of their own heights: the selected one in, then as many as fit
         // after it, then before it.
-        auto span = [&](int a, int b) { int t = 0; for (int r = a; r < b; ++r) t += heights[r]; return t; };
+        auto span = [&](int a, int b) { float t = 0; for (int r = a; r < b; ++r) t += heights[r]; return t; };
         while (start < selected && span(start, selected + 1) > room) ++start;
-        int used = 0; visible = 0;
+        float used = 0; visible = 0;
         while (start + visible < n && visible < 16 && (used + heights[start + visible] <= room || start + visible <= selected))
             used += heights[start + visible++];
         while (start > 0 && start + visible >= n && visible < 16 && used + heights[start - 1] <= room) { --start; ++visible; used += heights[start]; }
     }
-    return {u,help_y,pad,row_h,list_top,extra,start,visible,rows,help_lines,heights,wrapped};
+    return {u,help_y,pad,row_h,list_top,extra,start,visible,rows,help_lines,heights,wrapped,help_kinds};
 }
 void View::draw_menu(lv_layer_t* layer) {
     const auto& menu_model = menu_preview_ ? *menu_preview_ : model_;
@@ -986,9 +1103,14 @@ void View::draw_menu(lv_layer_t* layer) {
         frame_layout_=FrameLayout{&menu_model,w,h,menu_layout(menu_model,w,h)};
     const auto& layout=capture_layout_?*capture_layout_:frame_layout_->layout;
     const float u=layout.u;
-    const int pad=layout.pad,row_h=layout.row_h;
+    const float pad=layout.pad,row_h=layout.row_h;
+    // A rectangle's edges at the nearest pixel to where the VRX Pro puts them.
+    auto box = [&](float bx, float by, float bw, float bh, const float* c, float a, int border = 0) {
+        const int x0 = int(std::lround(bx)), y0 = int(std::lround(by));
+        rect(layer, x0, y0, std::max(1, int(std::lround(bx + bw)) - x0), std::max(1, int(std::lround(by + bh)) - y0), c, a, border);
+    };
     const float ground_alpha = 0.94f * std::min(1.0f, menu_progress_ * 1.6f);
-    if (store_solid_ground(layer)) {
+    if (layer && store_solid_ground(layer)) {
         lv_area_t pieces[5];
         for (int i = 0, n = carve(reveal, solid_.data(), solids_, pieces); i < n; ++i)
             rect(layer, pieces[i].x1, pieces[i].y1, pieces[i].x2 - pieces[i].x1 + 1, pieces[i].y2 - pieces[i].y1 + 1, th.ground, ground_alpha);
@@ -997,7 +1119,7 @@ void View::draw_menu(lv_layer_t* layer) {
     if (menu_progress_ <= 0.5f) return;
     const float content_alpha = (menu_progress_ - 0.5f) * 2;
     text_.canvas(layer, active_menu_side_ ? "AIR UNIT" : "GROUND UNIT", pad, pad + 14 * u, 15 * u, false, th.accent, content_alpha, x, y);
-    int tab_x = pad;
+    float tab_x = pad;
     const auto tabs = menu_model.side_tabs();
     // The section names share the blade's width: at the larger scales they
     // are set smaller (with their gaps) rather than run off its edge.
@@ -1006,40 +1128,43 @@ void View::draw_menu(lv_layer_t* layer) {
     if (tabs_width > w - 2 * pad && tabs_width > 0) { const float k = 0.97f * (w - 2 * pad) / tabs_width; tab_size *= k; tab_gap *= k; }
     for (int tab : tabs) {
         const std::string title = Model::tab_name(tab);
-        const int tw = int(text_.canvas_advance(title,tab_size));
+        const float tw = text_.canvas_advance(title,tab_size);
+        // The others at 0.8, as the VRX Pro's (hud/hud_menu.cpp).
         text_.canvas(layer, title, tab_x, pad + 52 * u, tab_size, false,
-                      tab == menu_model.tab ? th.text : th.quiet, content_alpha, x, y);
-        if (tab == menu_model.tab) rect(layer, x + tab_x, y + pad + int(61 * u), tw, std::max(1, int(3 * u)), th.accent, content_alpha);
-        tab_x += tw + int(tab_gap);
+                      tab == menu_model.tab ? th.text : th.quiet, content_alpha * (tab == menu_model.tab ? 1.0f : 0.8f), x, y);
+        if (tab == menu_model.tab) box(x + tab_x, y + pad + 61 * u, tw, std::max(1.0f, 3 * u), th.accent, content_alpha);
+        tab_x += tw + tab_gap;
     }
-    const int list_top=layout.list_top;
-    rect(layer, x + pad, y + list_top - int(6 * u), w - 2 * pad, 1, th.quiet, 0.3f);
+    const float list_top=layout.list_top;
+    box(x + pad, y + list_top - 6 * u, w - 2 * pad, 1, th.quiet, 0.3f);
     const auto& rows=layout.rows;
     const bool editing = menu_model.stage == MenuStage::Edit;
-    const int extra=layout.extra;
+    const float extra=layout.extra;
     const auto& help_lines=layout.help_lines;
     const float help_y=layout.help_y,list_bottom=help_y-20*u;
     const int start=layout.start,visible=layout.visible;
     const float lit[] = {std::min(1.0f, th.ground[0] * 1.6f), std::min(1.0f, th.ground[1] * 1.6f), std::min(1.0f, th.ground[2] * 1.6f)};
     // LVGL draws the blade once per damaged area: leave out rows whose band
     // (with a row of margin for glyphs) lies outside the area drawn now.
-    const auto& clip = layer->_clip_area;
-    auto outside = [&](int top, int bottom) { return y + bottom + row_h < clip.y1 || y + top - row_h > clip.y2; };
-    int ry = list_top;
+    // With no layer (warming the text cache), every row.
+    const lv_area_t all{0, 0, width_ - 1, height_ - 1};
+    const auto& clip = layer ? layer->_clip_area : all;
+    auto outside = [&](float top, float bottom) { return y + bottom + row_h < clip.y1 || y + top - row_h > clip.y2; };
+    float ry = list_top;
     for (int i = start; i < std::min(int(rows.size()), start + visible); ++i) {
-        const int band = layout.heights[i] + (i == menu_model.selected && editing ? extra : 0);
+        const float band = layout.heights[i] + (i == menu_model.selected && editing ? extra : 0);
         if (outside(ry, ry + band)) { ry += rows[i].heading ? row_h : band; continue; }
         if (rows[i].heading) {
             text_.canvas(layer, rows[i].name, pad, ry + row_h * 0.72f, 15 * u, false, th.quiet, 0.9f * content_alpha, x, y);
-            rect(layer, x + pad, y + ry + int(row_h * 0.86f), w - 2 * pad, 1, th.quiet, 0.3f * content_alpha);
+            box(x + pad, y + ry + row_h * 0.86f, w - 2 * pad, 1, th.quiet, 0.3f * content_alpha);
             ry += row_h; continue;
         }
         const bool selected = i == menu_model.selected;
         const bool expanded = selected && editing;
-        const int rh = layout.heights[i] + (expanded ? extra : 0);
+        const float rh = layout.heights[i] + (expanded ? extra : 0);
         if (selected) {
-            rect(layer, x + pad / 2, y + ry + 2, w - pad, rh - 4, lit, 0.95f * content_alpha);
-            rect(layer, x + pad / 2, y + ry + 2, w - pad, rh - 4, th.accent, content_alpha, std::max(1, int(3 * u)));
+            box(x + pad / 2, y + ry + 2, w - pad, rh - 4, lit, 0.95f * content_alpha);
+            box(x + pad / 2, y + ry + 2, w - pad, rh - 4, th.accent, content_alpha, std::max(1, int(std::lround(3 * u))));
         }
         if (!layout.wrapped[i].empty()) {
             // A list (AIR UNIT > CAPABILITIES): its lines under its heading,
@@ -1067,16 +1192,21 @@ void View::draw_menu(lv_layer_t* layer) {
         const float value_width = text_.canvas_advance(rows[i].value,20*u);
         const float size = value_width > available && available > 0 ? std::max(12 * u, 20 * u * available / value_width) : 20 * u;
         text_.canvas(layer, rows[i].value + (menu_model.pending(rows[i].id) ? " *" : ""), w - pad, baseline, size, true,
-                     rows[i].disabled ? th.quiet : selected ? th.accent : rows[i].editable ? th.text : th.quiet, content_alpha * (selected ? 1 : 0.85f), x, y);
+                     // Quiet only for a reading: an action's value is live text, as on the VRX Pro (hud/hud_menu.cpp).
+                     rows[i].disabled ? th.quiet : selected ? th.accent : (rows[i].editable || rows[i].action) ? th.text : th.quiet, content_alpha * (selected ? 1 : 0.85f), x, y);
         ry += rh;
     }
-    if (!help_lines.empty()) rect(layer, x + pad, y + int(help_y - 10 * u), w - 2 * pad, 1, th.quiet, 0.35f * content_alpha);
+    if (!help_lines.empty()) box(x + pad, y + help_y - 10 * u, w - 2 * pad, 1, th.quiet, 0.35f * content_alpha);
     const float help_color[] = {th.text[0] * 0.7f, th.text[1] * 0.7f, th.text[2] * 0.7f};
+    const float help_amber[] = {0.95f, 0.79f, 0.30f};
     for (size_t i = 0; i < help_lines.size(); ++i) {
         const float line = help_y + 18 * 1.4f * u * i + 18 * 0.9f * u;
-        if (!outside(int(line), int(line))) text_.canvas(layer, help_lines[i], pad, line, 18 * u, false, help_color, content_alpha, x, y);
+        const int kind = i < layout.help_kinds.size() ? layout.help_kinds[i] : 0;
+        const float* hue = kind == 1 ? th.accent : kind == 2 ? help_amber : help_color;
+        if (!outside(line, line)) text_.canvas(layer, help_lines[i], pad, line, 18 * u, false, hue, content_alpha, x, y);
     }
     auto arrow = [&](float cy, bool up) {
+        if (!layer) return;
         lv_draw_triangle_dsc_t tri; lv_draw_triangle_dsc_init(&tri);
         const int cx = x + w / 2, sy = y + int(cy), size = std::max(1, int(6 * u));
         tri.p[0] = {cx - size, sy + (up ? size / 2 : -size / 2)};
@@ -1236,8 +1366,13 @@ void View::update(uint64_t now) {
     wake_ = canopy::ease_to(wake_, model_.menu_open ? 1.0f : 0.0f, canopy::kWakeTau, step);
     for (int side = 0; side < 2; ++side) {
         lift_[side] = canopy::ease_to(lift_[side], canopy::pick_lift_target(picking, model_.side == side), canopy::kLiftTau, step);
-        // A lift of 1 is kLiftHalfHeights of the half height, up the screen.
-        lift_px_[side] = -int(std::lround(lift_[side] * canopy::kLiftHalfHeights * height_ * 0.5f));
+        // A lift of 1 is kLiftHalfHeights of the half height, up the screen,
+        // at the screen plane. The VRX Pro lifts the wing in the world, so
+        // its panel, nearer than that plane, moves more: the wing here moves
+        // as one layer, by what the VRX Pro's moves at the middle of the
+        // blade's text (the wedge's middle stop, on its mid-line).
+        const float gain = canopy::project_gain(width_, height_, side == 0, canopy::kWedgeX[1], canopy::kWedgeTop[3], ui_scale_);
+        lift_px_[side] = -int(std::lround(lift_[side] * gain * canopy::kLiftHalfHeights * height_ * 0.5f));
     }
     const bool pick_moving = wake_ != old_wake || lift_px_ != old_lift_px ||
                              wake_ != (model_.menu_open ? 1.0f : 0.0f) ||
@@ -1268,8 +1403,9 @@ void View::update(uint64_t now) {
     edge_fade_ = canopy::edge_fade(edge_fade_, edge_target, dt);
     const int prior_level = edge_level_;
     if (warning) edge_level_ = warning;
-    const float pulse = edge_level_ == 2 ? canopy::edge_pulse(replay?model_.backend.playback_position_us:now) : 1;
-    const int edge_opacity = int(255 * .75f * edge_fade_ * pulse);
+    const float breath = edge_breath_.at(warning, replay?model_.backend.playback_position_us:now);
+    const float pulse = edge_level_ == 2 ? breath : 1;
+    const int edge_opacity = int(255 * edge_rail::kStrength * edge_fade_ * pulse);
     if (edge_opacity != edge_opacity_ || prior_level != edge_level_) {
         edge_opacity_ = edge_opacity;
         for (auto* object : edge_objects_) lv_obj_invalidate(object);
@@ -1279,7 +1415,15 @@ void View::update(uint64_t now) {
     // is refreshed in the picker or when the fully opened content changes.
     // Keep the outgoing blade intact during closure, even though the model has
     // already returned to Pick (or the user changes the next side quickly).
-    if (!model_.channel_open && model_.menu_open && (menu_progress_ == 0 || (unfolded && menu_progress_ == 1))) prepare_menu_snapshot();
+    // In the picker, not while it moves: the blade's snapshot is tens of
+    // milliseconds of text on the AR9311, and in the frame the picker opened
+    // (or a side was picked) it stalled the lift. Once the picker is still it
+    // costs a frame nobody sees move. An Enter before that unfolds the blade
+    // drawn live, and the snapshot comes once it is open; the last menu's
+    // preview goes as the menu opens, so the unfold never shows it.
+    if (model_.menu_open && !old_menu_) menu_preview_.reset();
+    if (!model_.channel_open && model_.menu_open &&
+        ((menu_progress_ == 0 && !pick_moving) || (unfolded && menu_progress_ == 1))) prepare_menu_snapshot();
     const float target = unfolded ? 1 : 0;
     const auto old_reveal = menu_reveal(menu_progress_);
     const float next = model_.hud_visible() ? menu_progress_ + std::clamp(target - menu_progress_, -dt / 0.24f, dt / 0.24f) : 0;
@@ -1334,7 +1478,7 @@ void View::update(uint64_t now) {
     const bool hud_visible = model_.hud_visible();
     for (size_t i = 0; i < hud_objects_.size(); ++i)
         hidden(hud_objects_[i], !hud_visible || hud_layout_.regions[i].role == hud_ipc::Role::Status);
-    const bool appearance = !initialized_ || old_theme_ != model_.theme || old_fresh_ != fresh || old_valid_ != valid || old_details_ != model_.show_details || old_hud_visible_ != hud_visible;
+    const bool appearance = !initialized_ || old_theme_ != model_.theme || old_fresh_ != fresh || old_valid_ != valid || old_hud_visible_ != hud_visible;
     const bool data = !initialized_ || model_.backend.flight_version != flight_version_ || flight_fresh != old_flight_fresh_ ||
         t.connected != presented_.connected || t.mcs != presented_.mcs ||
         t.frequency_mhz != presented_.frequency_mhz || t.frequency_raw != presented_.frequency_raw || t.distance_raw != presented_.distance_raw ||
@@ -1394,7 +1538,7 @@ void View::update(uint64_t now) {
     const bool status_visible = model_.show_status(now);
     // Static artwork stays centered behind either menu; only visibility/theme or
     // acquisition text changes invalidate it.
-    const bool idle_appearance = !initialized_ || old_fresh_ != fresh || old_valid_ != valid || old_details_ != model_.show_details || old_hud_visible_ != hud_visible;
+    const bool idle_appearance = !initialized_ || old_fresh_ != fresh || old_valid_ != valid || old_hud_visible_ != hud_visible;
     // The idle screen's own changes: the zoom into the picture repaints it
     // every frame; the reveal's state changes it.
     const auto reveal = model_.reveal.state();
@@ -1403,10 +1547,11 @@ void View::update(uint64_t now) {
     if (idle_reloaded || idle_appearance || status_visible != old_status_ || (valid && old_menu_ != model_.menu_open) ||
         zooming || reveal != old_reveal_) lv_obj_invalidate(idle_object_);
     old_status_ = status_visible; old_reveal_ = reveal;
+    warm_menu_text(unfolded && !moving && !menu && !model_.channel_open && !model_.library_open && !model_.stats_open);
     presented_ = t; initialized_ = true;
     old_fresh_ = fresh; old_valid_ = valid; old_theme_ = model_.theme;
     old_menu_ = model_.menu_open; old_tab_ = model_.tab; old_selected_ = model_.selected;
-    menu_version_ = model_.menu_version; old_details_ = model_.show_details;
+    menu_version_ = model_.menu_version;
     old_hud_visible_ = hud_visible;
     rejected_inputs_ = model_.rejected_inputs;
     flight_version_ = model_.backend.flight_version; old_flight_fresh_ = flight_fresh;

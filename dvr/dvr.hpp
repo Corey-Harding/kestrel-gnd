@@ -342,6 +342,9 @@ class DvrRecorder : public RecordingTarget {
 
         bool toggle();                       // returns the new recording state
         bool is_recording() const;
+        // Tools only (tools/test/hud_shot): is_recording() says on, with no
+        // recording behind it, until set back.
+        void test_force_recording(bool on) { test_recording_ = on; }
         std::string current_file() const;    // basename of the open file, or ""
         // The last recording that ended by itself, the card no longer taking
         // it: why ("CARD FULL", "CARD ERROR") and when (get_time_us), or ""
@@ -427,6 +430,7 @@ class DvrRecorder : public RecordingTarget {
         std::shared_ptr<DVR> dvr_;
         pthread_t            tid_ = 0;
         std::atomic<bool>    running_{false};
+        std::atomic<bool>    test_recording_{false};
         std::string          file_;
         // A stopped recording still being written out (finish_recording);
         // finished_cv_ says when it is done.

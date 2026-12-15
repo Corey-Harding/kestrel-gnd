@@ -18,6 +18,10 @@ public:
     // On the DRM device drm_fd. False (and logged) if any step fails; the
     // getters then hold what was made before it.
     bool init(int drm_fd, bool msaa);   // msaa: try 4x first (HUD > hud_msaa)
+    // With no DRM device at all (a PC or a container without a GPU): Mesa's
+    // surfaceless platform (EGL_MESA_platform_surfaceless), drawn by
+    // llvmpipe, its frames into pbuffers. No GBM device then. Tools only.
+    bool init_surfaceless();
 
     struct gbm_device *gbm() const { return gbm_dev_; }
     EGLDisplay display() const { return egl_display_; }

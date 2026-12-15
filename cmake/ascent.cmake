@@ -52,7 +52,7 @@ target_link_libraries(kg_dvr PUBLIC kg_base)
 add_executable(kestrel-export app/ascent_export.cpp)
 target_include_directories(kestrel-export PRIVATE "${DRM_UAPI_INCLUDE_DIR}")
 target_link_libraries(kestrel-export PRIVATE kg_hal kg_lvgl_view kg_dvr)
-add_executable(kestrel-gnd app/ascent_main.cpp app/ascent_stats.cpp radio/bb_sdk_shim.cpp)
+add_executable(kestrel-gnd app/ascent_main.cpp app/ascent_stats.cpp app/ascent_controls.cpp radio/bb_sdk_shim.cpp)
 target_link_libraries(kestrel-gnd PRIVATE kg_platform kg_radio kg_lvgl_view kg_dvr kg_msp kg_version)
 # The native ar_libre API is intentionally linked, including optional fast-path
 # symbols when packaged as a static archive; no SDK runtime interposition needed.

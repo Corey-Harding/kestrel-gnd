@@ -276,9 +276,10 @@ void OSD::draw_side_panel(int side, float x, float y, float w, float h, float u,
                 px_text(txt, vx, cy + d * step + fs * 0.36f, fs, 2, d == 0 ? T.accent : T.quiet, d == 0 ? 1.0f : 0.8f);
             }
         } else {
-            // An action selected says what OK does; a value stepped and not
-            // sent wears "*".
-            std::string val = on && it.action && !it.hint.empty() ? it.hint : it.value;
+            // The row's value, selected or not, as on every receiver (an
+            // action's help says what OK does); a value stepped and not sent
+            // wears "*".
+            std::string val = it.value;
             if (!val.empty() && v.pending[idx]) val += " *";
             const char* vt = val.c_str();
             if (vt[0]) {

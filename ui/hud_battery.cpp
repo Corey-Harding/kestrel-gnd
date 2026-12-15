@@ -26,8 +26,9 @@ int pack_alert(bool warnings, bool fresh, int batt_alert) {
 
 bool pack_blink_dim(int alert, uint64_t now) { return alert == 2 && (now / 200000ULL) % 2ULL == 1ULL; }
 
-const char* pack_warning(int alert, bool state, uint64_t now) {
-    if (alert <= 0 || (state && (now / 1200000ULL) % 2ULL == 0ULL)) return nullptr;
+const char* pack_warning(int alert, bool state, uint64_t now, uint64_t since) {
+    const uint64_t t = now >= since ? now - since : 0;
+    if (alert <= 0 || (state && (t / 1200000ULL) % 2ULL == 1ULL)) return nullptr;
     return alert == 2 ? "LAND NOW" : "LOW BATT";
 }
 

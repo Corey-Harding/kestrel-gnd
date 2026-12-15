@@ -759,8 +759,27 @@ void MspOsd::scrape_locked() {
     }
 }
 
+void MspOsd::test_set_telem(const BfTelem* t) {
+    std::lock_guard<std::mutex> lock(mtx);
+    test_telem_on_ = t != nullptr;
+    test_telem_silent_ = false;
+    if (t) { test_telem_ = *t; test_telem_.stamp_us = 0; }   // 0: heard every frame
+}
+
+void MspOsd::test_silence_telem() {
+    std::lock_guard<std::mutex> lock(mtx);
+    test_telem_on_ = test_telem_silent_ = true;
+    test_telem_ = BfTelem{};
+}
+
+void MspOsd::test_freeze_telem() {
+    std::lock_guard<std::mutex> lock(mtx);
+    if (test_telem_on_ && !test_telem_silent_ && !test_telem_.stamp_us) test_telem_.stamp_us = get_time_us();
+}
+
 BfTelem MspOsd::get_telem() {
     std::lock_guard<std::mutex> lock(mtx);
+    if (test_telem_on_) { BfTelem t = test_telem_; if (!t.stamp_us && !test_telem_silent_) t.stamp_us = get_time_us(); return t; }
     BfTelem t = telem;      // whatever the last screen's glyphs yielded
     uint64_t now = get_time_us();
 

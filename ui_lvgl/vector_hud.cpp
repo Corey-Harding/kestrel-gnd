@@ -63,7 +63,6 @@ void VectorHud::render(const HudData& data, HudBuffer& buffer, uint32_t slot) {
 std::vector<uint8_t> VectorHud::signature(size_t region) const {
     HudData relevant; relevant.enabled = data_.enabled; relevant.theme = data_.theme;
     relevant.text_scale=data_.text_scale;
-    relevant.details = (region == 0 || region == 5) ? data_.details : true;
     if (region == 0) relevant.simulated = data_.simulated;
     if (region == 1) relevant.status = data_.status;
     if (region == 3 || region == 4) relevant.panels[region - 3].picked = data_.panels[region - 3].picked;
@@ -181,7 +180,7 @@ void VectorHud::draw(lv_layer_t* layer, size_t region) {
         text(layer, data_.simulated ? "SIMULATED TELEMETRY" : "VRX / TELEMETRY", w * .037f, h * .097f, 13, .80f, false, true);
         row(layer, HudMetricId::FcVariant, w * .037f, h * .137f, w * .182f);
         row(layer, HudMetricId::FcFirmware, w * .037f, h * .167f, w * .182f);
-        if (data_.details) row(layer, HudMetricId::UiCadence, w * .037f, h * .197f, w * .182f);
+        row(layer, HudMetricId::UiCadence, w * .037f, h * .197f, w * .182f);
         break;
     }
     case 1: {
@@ -237,11 +236,11 @@ void VectorHud::draw(lv_layer_t* layer, size_t region) {
         text(layer, "RECEIVER", w * .040f, h * .822f, 15, .83f, false, true);
         row(layer, HudMetricId::ReceiverVoltage, w * .040f, y, w * .205f);
         row(layer, HudMetricId::CpuTemperature, w * .040f, y + 29 * u, w * .205f);
-        if (data_.details) row(layer, HudMetricId::RfTemperatureRaw, w * .040f, y + 58 * u, w * .205f);
+        row(layer, HudMetricId::RfTemperatureRaw, w * .040f, y + 58 * u, w * .205f);
         text(layer, "RADIO", w * .753f, h * .822f, 15, .83f, false, true);
         row(layer, HudMetricId::Mcs, w * .753f, y, w * .207f);
         row(layer, HudMetricId::FrequencyRaw, w * .753f, y + 29 * u, w * .207f);
-        if (data_.details) row(layer, HudMetricId::QualityRaw, w * .753f, y + 58 * u, w * .207f);
+        row(layer, HudMetricId::QualityRaw, w * .753f, y + 58 * u, w * .207f);
         const auto& state = metric(HudMetricId::FlightState);
         const auto& feed = metric(HudMetricId::MspFeed);
         const float bx = w * .405f, by = h * .877f;
@@ -252,7 +251,7 @@ void VectorHud::draw(lv_layer_t* layer, size_t region) {
         centered(layer, feed.valid ? "MSP ACTIVE" : "MSP --", w * .5f, by + 24 * u, 12, .58f);
         const auto& mode = metric(HudMetricId::FlightMode);
         const auto& timer = metric(HudMetricId::FlightTimer);
-        if (data_.details && (mode.valid || timer.valid))
+        if (mode.valid || timer.valid)
             centered(layer, (mode.valid ? "MODE " + mode.value : "") + (timer.valid ? "  FLIGHT " + timer.value + " " + timer.unit : ""),
                      w * .5f, h * .963f, 12, .60f);
         break;

@@ -828,6 +828,7 @@ void DrmDevice::set_sync_margin_us(int us) { g_display_lock_margin_us = us; }
 // The connector's modes as it lists them, without probing it (a probe
 // re-reads the EDID); interlaced ones left out.
 std::vector<display::Mode> DrmDevice::modes() const {
+    if (!test_modes.empty()) return test_modes;
     std::vector<display::Mode> v;
     if (!output_list || drm_fd < 0) return v;
     drmModeConnector* c = drmModeGetConnectorCurrent(drm_fd, output_list->connector.id);

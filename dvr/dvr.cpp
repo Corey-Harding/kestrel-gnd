@@ -898,7 +898,7 @@ bool DvrRecorder::screen_mode() const {
 }
 
 bool DvrRecorder::is_recording() const {
-    return running_;
+    return running_ || test_recording_;
 }
 
 std::string DvrRecorder::current_file() const {

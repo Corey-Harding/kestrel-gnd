@@ -13,8 +13,10 @@ public:
     int pixels() const { return pixels_; }
     int cell_height() const { return cell_height_; }
     int baseline() const { return baseline_; }
-    float advance(const std::string& text) const;
-    canopy::AlphaSurface rasterize(const std::string& text) const;
+    // spacing: the pen's steps times this - a size drawn with the nearest
+    // whole-pixel atlas, its glyphs where that size's would be.
+    float advance(const std::string& text, float spacing = 1) const;
+    canopy::AlphaSurface rasterize(const std::string& text, float spacing = 1) const;
 private:
     // Every glyph's ink in one buffer: one allocation per atlas, which glibc
     // maps on its own and hands back whole when the atlas goes, instead of

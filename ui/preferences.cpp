@@ -40,7 +40,6 @@ UiPreferences read_preferences_file(const std::string& path) {
         else if (key == "debug" && (value==0 || value==1)) result.debug=value!=0;
         else if (key == "link_edge_warning" && (value==0 || value==1)) result.link_edge_warning=value!=0;
         else if (key == "fps_counter" && (value==0 || value==1)) result.fps_counter=value!=0;
-        else if (key == "details" && (value == 0 || value == 1)) result.details = value != 0;
         else if (key == "hud" && (value >= 0 && value <= 2)) { result.hud = value != 0 ? 1 : 0; result.hud_warnings = value == 2; }
         else if (key == "per_cell" && (value == 0 || value == 1)) result.per_cell = value != 0;
         else if (key == "repeat" && (value == 0 || value == 1)) result.repeat = value != 0;
@@ -110,7 +109,6 @@ UiPreferences load_preferences(Settings& s, const UiPreferences& defaults) {
     static_assert(beeps.def == kBeepDefault, "ALERTS' sounds by default, in the settings as in the model");
     if (has(s, beeps)) { const int v = s.get(beeps); if (v >= 0 && v <= kBeepAll) p.beeps = v; }
     if (has(s, ui_fps)) { const int v = s.get(ui_fps); if (v >= 1 && v <= 60) p.fps = v; }
-    if (has(s, ui_details)) p.details = s.get(ui_details);
     if (has(s, key_repeat)) p.repeat = s.get(key_repeat);
     if (has(s, rx_battery)) { const int v = s.get(rx_battery); if (v == 0 || v == 1) p.battery = v; }
     if (has(s, rx_battery_cells)) { const int v = s.get(rx_battery_cells); if (v >= 0 && v <= 6) p.battery_cells = v; }
@@ -154,7 +152,6 @@ void store_preferences(Settings& s, const UiPreferences& p, const UiPreferences&
     put(fps_counter, p.fps_counter, p.fps_counter != d.fps_counter);
     put(beeps, p.beeps, p.beeps != d.beeps);
     put(ui_fps, p.fps, p.fps != d.fps);
-    put(ui_details, p.details, p.details != d.details);
     put(key_repeat, p.repeat, p.repeat != d.repeat);
     put(rx_battery, p.battery, p.battery != d.battery);
     put(rx_battery_cells, p.battery_cells, p.battery_cells != d.battery_cells);

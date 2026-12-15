@@ -7,8 +7,8 @@ namespace kestrel_ui {
 // (system/gnd/link_range.hpp: amber at 5-7 of twelve range blocks, red at 4 or
 // fewer), and no frame for 400 ms on a link that was delivering them is red. A
 // frame must have arrived on this connection before a stall counts. Worse at
-// once; better only after `hold_us` of it - two seconds on the AR9311s, none
-// on the VRX Pro (its screen edge fades out by itself).
+// once; better only after `hold_us` of it - none on every receiver now (the
+// screen edge fades out by itself, canopy::edge_fade).
 class LinkWarning {
 public:
     // settle_us: a new link warns of nothing until that long after its first

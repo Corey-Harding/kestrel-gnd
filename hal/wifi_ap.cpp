@@ -22,7 +22,11 @@ static std::atomic<bool> s_want{false};  // what the menu last asked for
 // A build without KESTREL_WIFI has none, whatever the system has.
 bool wifi_ap_available() { return KESTREL_WIFI && access(kScript, X_OK) == 0; }
 
+static std::atomic<int> s_test_force{-1};
+void wifi_ap_test_force(int on) { s_test_force = on; }
+
 bool wifi_ap_on() {
+    if (s_test_force >= 0) return s_test_force != 0;
     if (s_busy.load() > 0) return s_want;
     // fpvos-wifi writes the state file while the access point is up; /run is
     // cleared at boot, so it is off after every boot.

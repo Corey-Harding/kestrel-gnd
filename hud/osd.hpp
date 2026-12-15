@@ -28,6 +28,7 @@
 #include "ui/battery_alarm.hpp"
 #include "ui/frame_rate.hpp"
 #include "ui/record_on_arm.hpp"
+#include "ui/canopy.hpp"
 #include "msp/msp_osd.hpp"
 #include "hud/bg_video.hpp"
 #include "hud/gallery.hpp"
@@ -480,6 +481,7 @@ class OSD : public display::VideoListener {
         // Same reason as vrx_temp_cached_: sampled on the status row's timer
         // so the canopy panel does not re-read the ADC every frame.
         float vrx_volts_cached_ = 0.0f;
+        bool test_local_ = false;   // test_set_local()
         kestrel_ui::BatteryAlarms battery_alarms_;   // battery_alarm(): the front buttons' thread only
         bool     hud_wifi_on_ = false;      // wifi_ap_on(), read once a second for the HUD
         uint64_t hud_wifi_us_ = 0;
@@ -488,6 +490,7 @@ class OSD : public display::VideoListener {
         // "nothing seen yet", which starts settled rather than animating.
         int      canopy_arm_prev_   = -2;
         uint64_t canopy_arm_change_ = 0;
+        uint64_t canopy_warn_since_ = 0;   // the pack warning's start (kestrel_ui::pack_warning_since)
         // The left blade's state word as last drawn at rest, and as it was when
         // the arm state last changed: the word the wipe takes over.
         char     canopy_tag_shown_[24] = {0};
@@ -522,7 +525,7 @@ class OSD : public display::VideoListener {
         // looks connected and then reassembles itself. Holding the drop gets
         // the flicker protection instead: a link that blinks never leaves
         // CONNECTED, so there is no rebuild to suppress.
-        static constexpr uint64_t kLinkDropHoldUs = 1500000;   // 1.5s of silence
+        static constexpr uint64_t kLinkDropHoldUs = canopy::kLinkDropHoldUs;   // 1.5s of silence
         uint64_t hud_raw_down_us_ = 0;
         bool     hud_connected_   = false;
         // When the current connection began, and how many frames have been
@@ -936,6 +939,7 @@ class OSD : public display::VideoListener {
         // flash the screen edge.
         float link_edge_a_     = 0.0f;   // edge glow intensity, faded 0..1
         int   link_edge_shown_ = 0;      // level whose colour the glow wears
+        canopy::EdgeBreath link_edge_breath_;   // red's breath, from the warning's start
         uint64_t link_edge_ts_ = 0;      // last glow update, for the fade
         // Repaint at ~30 Hz while the link is up or the glow is moving: frames
         // normally drive the repaint, and a stall - the thing being warned
@@ -1117,6 +1121,26 @@ class OSD : public display::VideoListener {
         void test_init();
         void test_frame();
         void set_frame_hook(std::function<void(int w, int h)> fn) { frame_hook_ = std::move(fn); }
+        // Its preferences taken whole, as the menu takes them, with no saving
+        // and nothing they set going (the card's logs).
+        void test_take_prefs(const kestrel_ui::UiPreferences& p) { prefs_take(p); }
+        // The renderer's measured picture rate (update_stats), for tools with no
+        // renderer.
+        void test_set_framerate(int fps) { osd_vars.current_framerate = fps; }
+        // The latency history forgotten: the next scene's figures alone.
+        void test_clear_latency() { osd_vars.latency_ring.clear(); }
+        // The flight controller's figures as given (nullptr: its own again).
+        void test_set_telem(const BfTelem* t) { msp_osd.test_set_telem(t); }
+        // The flight controller's screen and what was read off it gone, as
+        // when an aircraft goes away - nothing heard by it.
+        void test_reset_fc_screen() { msp_osd.reset_screen(); }
+        void test_freeze_telem() { msp_osd.test_freeze_telem(); }
+        void test_silence_telem() { msp_osd.test_silence_telem(); }
+        // This box's own temperature and supply, in place of its readers'.
+        void test_set_local(float temp_c, float volts) {
+            test_local_ = true;
+            vrx_temp_md_ = (int)(temp_c * 1000.0f); vrx_temp_cached_ = temp_c; vrx_volts_cached_ = volts;
+        }
 
     
 };

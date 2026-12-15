@@ -60,15 +60,17 @@ struct SerialTelemetry {
     std::string variant, firmware;
     bool fresh(uint64_t now) const { return stamp_us && now >= stamp_us && now - stamp_us < 2000000; }
 };
-// frames and bytes a second, from the counts once a second or more apart.
+// Frames and bytes a second, as the VRX Pro measures them (hud/osd_frame.cpp):
+// twice a second, and only while AIR UNIT > SERIAL is open (nothing else
+// reads them) - the count since the last measurement, over the time since
+// it, however long the tab was shut in between.
 struct SerialRate {
     uint64_t at_us = 0, frames = 0, bytes = 0;
-    void update(SerialTelemetry& s, uint64_t now_us) {
-        if (!at_us || now_us < at_us || s.frames < frames || s.bytes < bytes) { at_us = now_us; frames = s.frames; bytes = s.bytes; return; }
-        if (now_us - at_us < 1000000) return;
-        const float dt = float(now_us - at_us) / 1e6f;
-        s.frame_rate = float(s.frames - frames) / dt;
-        s.byte_rate = float(s.bytes - bytes) / dt;
+    void update(SerialTelemetry& s, uint64_t now_us, bool watching) {
+        if (!watching || (at_us && now_us - at_us < 500000)) return;
+        const float dt = at_us && now_us > at_us ? float(now_us - at_us) / 1e6f : 0.0f;
+        s.frame_rate = dt > 0 && s.frames >= frames ? float(s.frames - frames) / dt : 0.0f;
+        s.byte_rate = dt > 0 && s.bytes >= bytes ? float(s.bytes - bytes) / dt : 0.0f;
         at_us = now_us; frames = s.frames; bytes = s.bytes;
     }
 };
@@ -90,12 +92,23 @@ struct LinkDetails {
     bool radio_valid = false;
     float snr_db = 0, fec_error = 0;   // fec_error: the pre-FEC codeword error ratio
     int gains_cur = 0, gains_max = 0;  // receive gain, its step and its top
+    // The air unit's row (channel width, power, temperature) as last heard,
+    // kept through a loss as the VRX Pro keeps it; held_bw_step -1: never heard.
+    struct Held {
+        int bw_step = -1, air_power_mw = 0, air_live_dbm = 0;
+        bool standby = false, temperature_valid = false;
+        float temperature_c = 0;
+    } held;
 };
 struct VideoDetails {
     uint64_t stamp_us = 0;
     int width = 0, height = 0, fps = 0;
     float latency_ms = -1; // capture to completed scanout; -1 if air clock unknown
     float air_ms = -1;     // of it, capture to the first slice's arrival here (gnd::Timing); -1 not known
+    // Each slice's latency, top first (display::PlaneScreen::VideoStats): how
+    // many (0, or under 2: one figure, latency_ms), their medians in ms.
+    int nslices = 0;
+    std::array<float, 4> slice_ms{};
 };
 struct ReceiverState {
     Telemetry vrx;

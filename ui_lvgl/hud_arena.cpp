@@ -18,21 +18,21 @@ void HudView::arena_theme(int theme) {
     }
 }
 // A small world rectangle (a bar's segment, the REC mark), as its wing sees
-// it: a rectangle of its size where its centre lands. At a few pixels the
-// slant within one does not show; the bar's run still follows it, and LVGL's
-// triangles dropped halves of quads this small.
+// it: the slanted quad the VRX Pro draws, one solid coverage mask (as the
+// canopy's tracks: HudView::quad_mask), not LVGL's triangles, which dropped
+// halves of quads this small, nor an upright box, whose sides showed against
+// the VRX Pro's slant.
 void HudView::arena_quad(lv_layer_t* layer, bool left, float x0, float y0, float x1, float y1, const float* rgb, float alpha) {
     const ArenaGeometry g(width_, height_, scale_);
-    const auto p0 = g.project(left, x0, y1), p1 = g.project(left, x1, y1), p2 = g.project(left, x1, y0), p3 = g.project(left, x0, y0);
-    const float cx = (p0.x + p1.x + p2.x + p3.x) / 4, cy = (p0.y + p1.y + p2.y + p3.y) / 4;
-    const float w = (std::hypot(p1.x - p0.x, p1.y - p0.y) + std::hypot(p2.x - p3.x, p2.y - p3.y)) / 2;
-    const float h = (std::hypot(p3.x - p0.x, p3.y - p0.y) + std::hypot(p2.x - p1.x, p2.y - p1.y)) / 2;
-    lv_draw_rect_dsc_t rect; lv_draw_rect_dsc_init(&rect);
-    rect.bg_color = lv_color_make(uint8_t(rgb[0] * 255), uint8_t(rgb[1] * 255), uint8_t(rgb[2] * 255));
-    rect.bg_opa = lv_opa_t(std::clamp(alpha * 255, 0.0f, 255.0f));
-    const int l = int(std::lround(cx - w / 2)), t = int(std::lround(cy - h / 2));
-    lv_area_t area{l, t, l + std::max(1, int(std::lround(w))) - 1, t + std::max(1, int(std::lround(h))) - 1};
-    lv_draw_rect(layer, &rect, &area);
+    const QuadMask& mask = quad_mask({g.project(left, x0, y0), g.project(left, x1, y0), g.project(left, x1, y1), g.project(left, x0, y1)});
+    if (mask.pixels.empty()) return;
+    lv_draw_image_dsc_t image; lv_draw_image_dsc_init(&image);
+    image.src = &mask.image;
+    image.recolor = lv_color_make(uint8_t(rgb[0] * 255), uint8_t(rgb[1] * 255), uint8_t(rgb[2] * 255));
+    image.recolor_opa = LV_OPA_COVER;
+    image.opa = lv_opa_t(std::clamp(alpha * 255, 0.0f, 255.0f));
+    lv_area_t area{mask.x, mask.y, mask.x + mask.width - 1, mask.y + mask.height - 1};
+    lv_draw_image(layer, &image, &area);
 }
 void HudView::arena_panel(lv_layer_t* layer, bool left) {
     const auto& panel = data_.arena_panels[left ? 0 : 1];
@@ -61,6 +61,7 @@ void HudView::arena_panel(lv_layer_t* layer, bool left) {
             }
     }
     const float x = g.content_x(left);
+    text_.set_slant(false);   // as the panel: the wing's yaw, no canopy slant
     for (const auto& row : panel.rows) {
         const float y = y0 + row.y * s;
         const auto at = g.mockup(left, x, y);
@@ -71,5 +72,6 @@ void HudView::arena_panel(lv_layer_t* layer, bool left) {
             text_.panel(layer, row.lead.text, left, at[0] + text_.design_advance(row.text.text, row.size), at[1],
                         row.size, !left, row.lead.rgb.data(), 1);
     }
+    text_.set_slant(true);
 }
 } // namespace kestrel_ui

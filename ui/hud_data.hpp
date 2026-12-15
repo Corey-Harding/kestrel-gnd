@@ -18,6 +18,9 @@ struct HudPanelData {
     float arm_front = -60.0f;
     std::string state_old;
     std::string primary = "--", primary_unit, secondary, secondary_unit;
+    // The right panel's third reading, beyond the distance: the video
+    // link's SNR (tertiary "24", unit "dB"), as the VRX Pro draws it.
+    std::string tertiary, tertiary_unit;
     std::string state, upper_label, lower_label, detail1, detail2;
     // Optional colored final reading, kept separate from the neutral row text.
     std::string detail1_tail, detail2_tail;
@@ -46,7 +49,7 @@ struct HudMetric {
     std::vector<std::string> scale; // Display-ready labels, low to high.
 };
 struct HudData {
-    bool enabled = true, details = true, show_status = true;
+    bool enabled = true, show_status = true;
     int theme = 0;
     int text_scale = 10; // UI Scaling, tenths, 5..20: the HUD's type and geometry alike
     std::string status;

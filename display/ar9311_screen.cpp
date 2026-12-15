@@ -276,6 +276,8 @@ class Ar9311Screen final : public PlaneScreen {
     VideoStats video_stats_;
     uint64_t stats_start_ = 0, stats_frames_ = 0;
     std::vector<float> latency_samples_;
+    std::vector<std::array<float, kLatSlices>> slice_samples_;   // this second's, each slice's (ms)
+    int slice_n_ = 0;                                              // their slice count
     std::condition_variable wake_;
     std::shared_ptr<DecodedUnit> latest_;
     bool done_ = false, video_active_ = false;
@@ -1386,6 +1388,14 @@ class Ar9311Screen final : public PlaneScreen {
                         const uint64_t stamp = clock_us();
                         if (!stats_start_) stats_start_ = stamp;
                         ++stats_frames_;
+                        // Each slice's figure (record_shown), for the second's
+                        // medians; a change of layout starts them again.
+                        if (const ShownPicture &sp = shown_.back(); sp.nslices >= 2) {
+                            if (sp.nslices != slice_n_) { slice_samples_.clear(); slice_n_ = sp.nslices; }
+                            std::array<float, kLatSlices> v{};
+                            for (int k = 0; k < sp.nslices; k++) v[size_t(k)] = sp.slices.total(k);
+                            slice_samples_.push_back(v);
+                        }
                         if (frame->recv_ts && stamp >= frame->recv_ts && frame->tx_processing_delay_us != kAirUnknown)
                             latency_samples_.push_back(float(stamp - frame->recv_ts + uint64_t(frame->tx_encode_delay_us) + frame->tx_processing_delay_us) / 1000);
                         video_stats_.stamp_us = stamp;video_stats_.pts_us=frame->pts;++video_stats_.frames;
@@ -1399,11 +1409,22 @@ class Ar9311Screen final : public PlaneScreen {
                                 std::nth_element(latency_samples_.begin(), middle, latency_samples_.end());
                                 video_stats_.latency_ms = *middle;
                             }
-                            latency_samples_.clear(); stats_frames_ = 0; stats_start_ = stamp;
+                            video_stats_.nslices = 0;
+                            if (!slice_samples_.empty()) {
+                                std::vector<float> col(slice_samples_.size());
+                                for (int k = 0; k < slice_n_; k++) {
+                                    for (size_t i = 0; i < col.size(); i++) col[i] = slice_samples_[i][size_t(k)];
+                                    auto mid = col.begin() + col.size() / 2;
+                                    std::nth_element(col.begin(), mid, col.end());
+                                    video_stats_.slice_ms[k] = *mid;
+                                }
+                                video_stats_.nslices = slice_n_;
+                            }
+                            latency_samples_.clear(); slice_samples_.clear(); stats_frames_ = 0; stats_start_ = stamp;
                         }
                     } else if (video_changed) {
                         const auto rejected = video_stats_;
-                        video_stats_ = {}; stats_start_ = stats_frames_ = 0; latency_samples_.clear();
+                        video_stats_ = {}; stats_start_ = stats_frames_ = 0; latency_samples_.clear(); slice_samples_.clear();
                         video_stats_.rejected_us = rejected.rejected_us;
                         video_stats_.rejected_width = rejected.rejected_width;
                         video_stats_.rejected_height = rejected.rejected_height;

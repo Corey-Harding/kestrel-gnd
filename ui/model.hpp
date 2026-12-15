@@ -35,7 +35,7 @@ enum class MenuStage { Pick, Browse, Edit };
 enum class SceneMode { Live, Menu, GalleryBrowse, GalleryPlayback };
 struct UiPreferences {
     int theme = 0, fps = 60;
-    bool details = true, repeat = true;
+    bool repeat = true;
     int hud = 1;            // hud_overlay: 0 OFF, 1 CANOPY (VECTOR), 2 ARENA, 3 ARENA FULL (the VRX Pro's)
     bool per_cell = true;
     int clock = 2;          // IDLE ONLY 24H, as the VRX Pro has always started
@@ -60,7 +60,7 @@ struct UiPreferences {
     int clock_when() const { return clock <= 0 ? 0 : clock <= 2 ? 1 : 2; }
     bool clock_24h() const { return clock % 2 == 0; }
     bool operator==(const UiPreferences& o) const {
-        return theme == o.theme && fps == o.fps && details == o.details && repeat == o.repeat && hud == o.hud &&
+        return theme == o.theme && fps == o.fps && repeat == o.repeat && hud == o.hud &&
                per_cell == o.per_cell && clock == o.clock && bf_osd == o.bf_osd && debug == o.debug &&
                dynamic == o.dynamic && ui_scale == o.ui_scale && link_edge_warning == o.link_edge_warning &&
                fps_counter == o.fps_counter && battery == o.battery && battery_cells == o.battery_cells &&
@@ -167,7 +167,7 @@ public:
     bool supply_warning = true, rec_indicator = true, rec_on_arm = false;
     bool playback_hud_enabled = true;
     bool playback_controls_visible = true;
-    bool show_details = true, key_repeat = true, show_hud = true, hud_warnings = false, per_cell = true;
+    bool key_repeat = true, show_hud = true, hud_warnings = false, per_cell = true;
     MenuStage stage = MenuStage::Pick;
     uint64_t menu_version = 0, key_count = 0, rejected_inputs = 0;
     std::string last_key = "--", input_sources = "stdin", control_path;
@@ -197,7 +197,7 @@ public:
     int arena_style() const { return show_hud && hud_style != "vector" && hud_overlay >= 2 ? hud_overlay - 1 : 0; }
     canopy::LinkVisual visual;
     int calibrated_voltage_mv() const { return supply_calibrated_mv(backend.vrx.voltage_mv, voltage_offset_mv); }
-    UiPreferences preferences() const { return {theme, fps, show_details, key_repeat, show_hud ? hud_overlay : 0, per_cell, clock, bf_osd, debug, dynamic, ui_scale, link_edge_warning, fps_counter, battery, battery_cells, voltage_offset_mv, hud_warnings, beeps, supply_warning, rec_indicator, rec_on_arm}; }
+    UiPreferences preferences() const { return {theme, fps, key_repeat, show_hud ? hud_overlay : 0, per_cell, clock, bf_osd, debug, dynamic, ui_scale, link_edge_warning, fps_counter, battery, battery_cells, voltage_offset_mv, hud_warnings, beeps, supply_warning, rec_indicator, rec_on_arm}; }
     std::string clock_text(std::time_t wall_time, uint64_t now) const;
     void set_preferences(const UiPreferences& p);
     std::vector<int> side_tabs() const;

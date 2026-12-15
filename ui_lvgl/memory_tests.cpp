@@ -87,7 +87,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("a UI Scaling sweep left more than 5 MiB of heap in use");
             if (three_heap > one_heap + 256 * 1024)
                 throw std::runtime_error("each UI Scaling sweep leaves more heap in use");
-            if (kestrel_ui::PerspectiveText::loaded_fonts() > 8)
+            // The menu keeps its five sizes at this scale loaded (View::apply_scale,
+            // PerspectiveText::keep_sizes); at most four others stay a while.
+            if (kestrel_ui::PerspectiveText::loaded_fonts() > 5 + 4)
                 throw std::runtime_error("the menu still holds atlases of sizes it no longer draws");
         }
         {

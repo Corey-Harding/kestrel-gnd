@@ -4,6 +4,9 @@
 #include "perspective_text.hpp"
 #include "arena_panel.hpp"
 #include "lvgl.h"
+#include <array>
+#include <map>
+#include <vector>
 
 namespace kestrel_ui {
 // Passive LVGL View: it draws HudData exactly as provided. No Model, backend,
@@ -51,6 +54,15 @@ private:
     void arena_theme(int theme);
     void arena_quad(lv_layer_t* layer, bool left, float x0, float y0, float x1, float y1, const float* rgb, float alpha);
     void track(lv_layer_t* layer, bool left, float start, float end, float y, float height,
-               int segments, float level, const float* rgb, float alpha, float block);
+               int segments, float level, const float* rgb, float alpha, float block, float lit_k = 1.0f);
+    float arm_line_reach() const;
+    // A track segment's coverage, rasterized once (hud_view.cpp).
+    struct QuadMask {
+        std::vector<uint8_t> pixels;
+        lv_image_dsc_t image{};
+        int x = 0, y = 0, width = 0, height = 0;
+    };
+    std::map<std::array<int, 8>, QuadMask> quad_masks_;
+    const QuadMask& quad_mask(const std::array<canopy::Point, 4>& q);
 };
 } // namespace kestrel_ui

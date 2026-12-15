@@ -2,6 +2,7 @@
 #include "hal/vdec.hpp"
 #include "display/ascent_mode.hpp"
 #include "base/damage.hpp"
+#include "base/slice_stages.hpp"   // kLatSlices, PackedSlices
 #include "display/refresh_sync.hpp"
 #include <memory>
 #include <stdexcept>
@@ -35,6 +36,11 @@ class PlaneScreen : public hal::FrameSink {
         uint64_t stamp_us = 0;
         int width = 0, height = 0, fps = 0;
         float latency_ms = -1;
+        // Each slice's latency, top first, the medians over the last second's
+        // pictures timed slice by slice (as the VRX Pro's LatencyRing::
+        // slice_medians): how many (0: not timed so, or fewer than two).
+        int nslices = 0;
+        float slice_ms[kLatSlices] = {0, 0, 0, 0};
         uint64_t pts_us = 0; // timestamp of the last completed video flip
         uint64_t frames = 0; // pictures shown so far
         // The last decoded picture this pipeline could not scan out (its size

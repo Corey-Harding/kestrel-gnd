@@ -83,11 +83,11 @@ Layout decode_layout(const std::vector<uint8_t>& bytes) {
 std::vector<uint8_t> encode(const HudData& data) {
     if(data.text_scale<5 || data.text_scale>20) throw std::runtime_error("Invalid HUD text scale");
     if (data.theme < 0 || data.theme > 255) throw std::runtime_error("Invalid HUD theme");
-    Writer w; w.flag(data.enabled); w.flag(data.details); w.flag(data.show_status); w.u(data.theme, 4); w.text(data.status);
+    Writer w; w.flag(data.enabled); w.flag(data.show_status); w.u(data.theme, 4); w.text(data.status);
     for (const auto& p : data.panels) {
         w.flag(p.visible); w.flag(p.picked); w.flag(p.fresh); w.flag(p.armed); w.flag(p.primary_blink_dim);
         for (float v : {p.shade, p.rule, p.block, p.dim, p.rail_dim, p.upper_level, p.lower_level, p.state_opacity}) w.fraction(v);
-        for (const auto* s : {&p.primary, &p.primary_unit, &p.secondary, &p.secondary_unit, &p.state, &p.upper_label, &p.lower_label, &p.detail1, &p.detail2}) w.text(*s);
+        for (const auto* s : {&p.primary, &p.primary_unit, &p.secondary, &p.secondary_unit, &p.tertiary, &p.tertiary_unit, &p.state, &p.upper_label, &p.lower_label, &p.detail1, &p.detail2}) w.text(*s);
     }
     if (data.metrics.size() > 24) throw std::runtime_error("Too many HUD metrics");
     w.flag(data.simulated); w.u(data.metrics.size(), 2);
@@ -132,13 +132,13 @@ std::vector<uint8_t> encode(const HudData& data) {
     return w.out;
 }
 HudData decode_data(const std::vector<uint8_t>& bytes) {
-    Reader r{bytes}; HudData data; data.enabled = r.flag(); data.details = r.flag(); data.show_status = r.flag();
+    Reader r{bytes}; HudData data; data.enabled = r.flag(); data.show_status = r.flag();
     data.theme = int(r.u(4)); if (data.theme < 0 || data.theme > 255) throw std::runtime_error("Invalid HUD theme");
     data.status = r.text();
     for (auto& p : data.panels) {
         p.visible = r.flag(); p.picked = r.flag(); p.fresh = r.flag(); p.armed = r.flag(); p.primary_blink_dim = r.flag();
         for (auto* v : {&p.shade, &p.rule, &p.block, &p.dim, &p.rail_dim, &p.upper_level, &p.lower_level, &p.state_opacity}) *v = r.fraction();
-        for (auto* s : {&p.primary, &p.primary_unit, &p.secondary, &p.secondary_unit, &p.state, &p.upper_label, &p.lower_label, &p.detail1, &p.detail2}) *s = r.text();
+        for (auto* s : {&p.primary, &p.primary_unit, &p.secondary, &p.secondary_unit, &p.tertiary, &p.tertiary_unit, &p.state, &p.upper_label, &p.lower_label, &p.detail1, &p.detail2}) *s = r.text();
     }
     data.simulated = r.flag(); const size_t count = r.u(2);
     if (count > 24) throw std::runtime_error("Too many HUD metrics");

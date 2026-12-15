@@ -191,10 +191,6 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
             else if (row.id == "trick_mode") result.push_back(unavailable(row.id, row.name, row.help));
             else if (row.id == "trick_library" && backend.trick_library) result.push_back(unavailable(row.id, row.name, row.help));
         }
-        // HUD > Stats (ui_lvgl/view_stats.cpp): only where this receiver offers it;
-        // the VRX Pro opens its stats from the gallery's STATS tile instead.
-        if (backend.controls.count("stats"))
-            result.push_back(unavailable("stats", "Stats", "Latency from capture to screen, how evenly the pictures reach it, and the link: the last 2 s to 3 min. Up and down change the window."));
         return result;
     }
     if (tab == 3) {
@@ -207,14 +203,21 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
             if (row.id != "screen_mode" && row.id != "picture_size" && backend.controls.count(row.id))
                 result.push_back(unavailable(row.id, row.name, row.help));
             else if (row.id == "bg_video")
-                result.push_back(reading("bg_video", row.name, "STATIC", "The compiled artwork is cached and drawn only when it changes."));
+            {
+                // OFF, as the VRX Pro's with it off: this receiver has no
+                // video to put behind the idle screen.
+                auto off = reading("bg_video", row.name, "OFF",
+                                   "No video behind the idle screen on this receiver: its artwork is drawn still.");
+                off.disabled = true;
+                result.push_back(std::move(off));
+            }
             else if (row.id == "picture_size")
                 result.push_back(backend.controls.count("picture_size")
                     ? unavailable("picture_size", row.name, "Shrink the picture and HUD if your optics clip the edges. The screen restarts to take the new size.")
                     : reading("picture_size", row.name, "FULL", "Picture Size needs this receiver's own control."));
             else if (row.id == "screen_mode")
                 result.push_back(backend.controls.count("screen_mode")
-                    ? unavailable("screen_mode", row.name, "Select the HDMI output resolution and refresh rate. Confirm the new picture within 15 seconds or it will revert.")
+                    ? unavailable("screen_mode", row.name, kScreenModeHelp)
                     : reading("screen_mode", row.name, screen_mode, "The current HDMI output mode."));
             else if (row.id == "frame_mode")
                 result.push_back(reading("frame_mode", row.name, "FULL DECODE", "The decoder receives whole pictures; only complete decoded frames are displayed."));
@@ -243,8 +246,8 @@ std::vector<MenuRow> Model::rows(uint64_t now) const {
             else if (backend.controls.count(row.id)) result.push_back(unavailable(row.id, row.name, row.help));
             else if (row.id == "build") result.push_back(reading("build", row.name, build, row.help));
             else if (row.id == "version") result.push_back(reading("version", row.name, version, row.help));
-            else if (row.id == "decoder") result.push_back(reading("decoder", row.name, decoder, "The Ascent hardware video decoder."));
-            else if (row.id == "wifi") result.push_back(reading("wifi", row.name, "NOT SUPPORTED", "The native Ascent image has no WiFi AP or spectator video service."));
+            else if (row.id == "decoder") result.push_back(reading("decoder", row.name, decoder, row.help));
+            else if (row.id == "wifi") result.push_back(reading("wifi", row.name, "N/A", "The native Ascent image has no WiFi AP or spectator video service."));
             else result.push_back(unavailable(row.id, row.name, row.help));
         }
         return result;
@@ -314,7 +317,6 @@ int Model::setting(const std::string& id) const {
     if (const int c = hud_choice(preferences(), id, hud_caps(0)); c >= 0) return c;
     if (const int c = display_choice(preferences(), id); c >= 0) return c;
     if (const int c = alerts_choice(preferences(), id, hud_caps(0), menu.beeper); c >= 0) return c;
-    if (id == "details") return show_details ? 1 : 0;
     if (id == "repeat") return key_repeat ? 1 : 0;
     if (id == "fps") return fps - 1;
     return 0;
@@ -327,7 +329,6 @@ void Model::set_setting(const std::string& id, int value) {
     }
     if (auto p = preferences(); set_hud_choice(p, id, value, hud_caps(0)) || set_display_choice(p, id, value) ||
                                          set_alerts_choice(p, id, value, hud_caps(0), menu.beeper)) set_preferences(p);
-    else if (id == "details") show_details = value != 0;
     else if (id == "repeat") key_repeat = value != 0;
     else if (id == "fps") fps = std::clamp(value + 1, 1, 60);
 }
@@ -336,7 +337,7 @@ void Model::set_preferences(const UiPreferences& p) {
         p.battery<0 || p.battery>1 || p.battery_cells<0 || p.battery_cells>6 ||
         p.voltage_offset_mv<-1000 || p.voltage_offset_mv>1500 || (p.voltage_offset_mv%50)!=0)
         throw std::invalid_argument("Invalid UI preferences");
-    theme = p.theme; fps = p.fps; show_details = p.details; key_repeat = p.repeat; show_hud = p.hud != 0; if (p.hud) hud_overlay = p.hud; hud_warnings = p.hud_warnings; per_cell = p.per_cell;
+    theme = p.theme; fps = p.fps; key_repeat = p.repeat; show_hud = p.hud != 0; if (p.hud) hud_overlay = p.hud; hud_warnings = p.hud_warnings; per_cell = p.per_cell;
     clock=p.clock;
     bf_osd=p.bf_osd;debug=p.debug;dynamic=p.dynamic;
     ui_scale=p.ui_scale; link_edge_warning=p.link_edge_warning; fps_counter=p.fps_counter;
@@ -369,7 +370,7 @@ std::string Model::describe() const {
     std::ostringstream out;
     out << "OK open=" << menu_open << " stage=" << (!menu_open ? "closed" : stage == MenuStage::Pick ? "pick" : stage == MenuStage::Browse ? "browse" : "edit")
         << " side=" << (side ? "air" : "ground") << " tab=" << tab_name(tab) << " row=" << selected
-        << " theme=" << hud_theme_at(theme).name << " fps=" << fps << " details=" << show_details << " repeat=" << key_repeat
+        << " theme=" << hud_theme_at(theme).name << " fps=" << fps << " repeat=" << key_repeat
         << " keys=" << key_count << " last=" << last_key << " hud_pid=" << hud_pid << " hud_restarts=" << hud_restarts
         << " vrx_temp_c=" << (backend.vrx.cpu_temperature_x100 == Telemetry::unavailable ? std::string("--")
                               : std::to_string(backend.vrx.cpu_temperature_x100 / 100))

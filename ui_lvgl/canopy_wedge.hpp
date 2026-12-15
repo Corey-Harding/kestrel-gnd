@@ -59,14 +59,16 @@ inline WedgeMask bake_wedge(int width, int height, bool left, float s = 1) {
 }
 // Where a canopy wing's panel lands at UI scale s (1 = 1.0x): the whole
 // panel - ground, rules, tracks, every line of type - with a margin, clamped
-// to its half of the screen. The HUD renderer's regions (HudView).
-inline hud_ipc::Region canopy_wing_region(int w, int h, bool left, float s) {
+// to its half of the screen. The HUD renderer's regions (HudView). reach:
+// how far inward its type can run, in mockup columns (HudView measures the
+// left wing's longest ARM line with its font).
+inline hud_ipc::Region canopy_wing_region(int w, int h, bool left, float s, float reach = 320.0f) {
     // The panel's extent in mockup units: from past the edge (kBleed) to
     // beyond its tracks and rules (271, 252) and the wedge's tip (300); from
     // over the REC label above the top rule (442, less its type) to the
     // bottom. Projected at s, its corners bound everything panel() draws.
     float x1 = float(w), y1 = float(h), x2 = 0;
-    for (float mx : {-canopy::kBleed, 0.0f, 150.0f, 320.0f}) for (float my : {400.0f, 620.0f}) {
+    for (float mx : {-canopy::kBleed, 0.0f, 150.0f, std::max(320.0f, reach)}) for (float my : {400.0f, 620.0f}) {
         const auto p = canopy::project(w, h, left, mx, my, s);
         x1 = std::min(x1, p.x); x2 = std::max(x2, p.x); y1 = std::min(y1, p.y);
     }

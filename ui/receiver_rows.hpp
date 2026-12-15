@@ -12,6 +12,9 @@ namespace kestrel_ui {
 // Trick Score: AUTO, ON, OFF (motion::Tricks::Mode's 1, 2, 0), applied as it
 // is stepped; its help says the best flight so far (0: none yet).
 void trick_controls(BackendState& b, int mode, int best);
+// DISPLAY > No Signal: IDLE SCREEN or LAST PICTURE (base::NoSignal),
+// applied as it is stepped.
+void no_signal_control(BackendState& b, int value);
 // Source: FPV or SCREEN where the screen can be recorded, else a reading.
 void dvr_source_control(BackendState& b, bool screen_source, bool screen);
 // Folder, and the room left there (bytes; negative: unknown, not mounted).

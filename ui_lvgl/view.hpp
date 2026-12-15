@@ -126,7 +126,6 @@ private:
     int old_theme_ = -1, old_selected_ = -1, old_tab_ = -1;
     uint64_t menu_version_ = 0;
     uint64_t rejected_inputs_ = 0;
-    bool old_details_ = true;
     bool old_hud_visible_ = true;
     int active_menu_side_ = 0;
     bool old_menu_ = false;
@@ -167,6 +166,7 @@ private:
     std::array<lv_image_dsc_t,2> edge_images_{};
     float edge_fade_ = 0;
     int edge_level_ = 0, edge_opacity_ = 0;
+    canopy::EdgeBreath edge_breath_;   // red's breath, from the warning's start
     void draw_edge(lv_layer_t*, int side);
     uint64_t channel_revision_ = 0;
     bool old_channel_ = false;
@@ -174,14 +174,20 @@ private:
     lv_obj_t *capture_screen_=nullptr,*menu_capture_=nullptr;
     struct MenuLayout {
         float u,help_y;
-        int pad,row_h,list_top,extra,start,visible;
+        // In pixels unrounded, as the VRX Pro lays out its menu (hud/hud_menu.cpp):
+        // whole pixels made each row a fraction short, and the rows ran up.
+        float pad,row_h,list_top,extra;
+        int start,visible;
         std::vector<MenuRow> rows;
         std::vector<std::string> help_lines;
         // Each row's height, and a list row's lines (AIR UNIT > CAPABILITIES,
         // wrapped as on the VRX Pro): a row of them is as tall as they need.
-        std::vector<int> heights;
+        std::vector<float> heights;
         std::vector<std::vector<std::string>> wrapped;
-        int top(int i) const { int y = list_top; for (int r = start; r < i; ++r) y += heights[r]; return y; }
+        // Each help line's colour: 0 the help, 1 a pending change (accent),
+        // 2 the row's warning (amber), as the VRX Pro colours them.
+        std::vector<int> help_kinds;
+        float top(int i) const { float y = list_top; for (int r = start; r < i; ++r) y += heights[r]; return y; }
     };
     std::optional<MenuLayout> menu_cached_layout_;
     const MenuLayout* capture_layout_=nullptr;
@@ -195,6 +201,10 @@ private:
     void draw_menu(lv_layer_t* layer);
     lv_area_t menu_reveal(float progress) const;
     void draw_picker(lv_layer_t* layer);
+    void warm_menu_text(bool open_and_still);
+    bool picker_warmed_ = false;
+    std::string warmed_for_;     // side:tab:theme:scale whose neighbours warm_tabs_ holds
+    std::vector<int> warm_tabs_; // tabs still to render ahead
     void draw_channel(lv_layer_t* layer);
     void draw_status(lv_layer_t* layer);
     void draw_prompt(lv_layer_t* layer);

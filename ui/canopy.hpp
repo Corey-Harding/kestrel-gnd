@@ -62,6 +62,26 @@ constexpr float kIdleFloor   = 0.5f;
 constexpr float kLinkRuleUs  = 120000.0f;   // rules run in from the edges
 constexpr float kLinkShadeUs = 260000.0f;   // ...then the ground fades up
 constexpr float kLinkAllUs   = 420000.0f;   // ...then the blocks sweep in
+
+// Whether an aircraft is there, for the panels (link_visual's `connected`),
+// on every receiver: evidence from any of three sources - the radio linked in
+// the last 3 s, pictures arriving, its flight controller heard in the last
+// 3 s - held through kLinkDropHoldUs of silence, so a link that blinks never
+// leaves CONNECTED (hud/hud_strip.cpp says why the hold is on the way out).
+constexpr uint64_t kAircraftEvidenceUs = 3000000;
+constexpr uint64_t kLinkDropHoldUs = 1500000;
+struct AircraftPresence {
+    bool present = false;
+    uint64_t down_us = 0;
+    bool update(bool evidence, uint64_t now) {
+        if (evidence) { down_us = 0; present = true; }
+        else if (present) {
+            if (!down_us) down_us = now;
+            if (now - down_us >= kLinkDropHoldUs) present = false;
+        }
+        return present;
+    }
+};
 // The wedge under each panel: its outline's x stops (mockup px from the edge),
 // top and bottom at each, and the ground's alpha there. The last row's
 // baseline is 584, so a floor at 612 left 28px of empty ground under it
@@ -143,13 +163,15 @@ struct Point { float x, y; };
 // host asset baking and dynamic software gauge positions, not video rendering.
 // s is the UI scale, as canopy_frame takes it: the slant pivots where the
 // scaled frame puts it, as on the GLES OSD (slant_mvp).
-inline Point project_world(int width, int height, bool left, float x, float y, float s = 1) {
+// slant: the canopy's own 3.4 degrees about its pivot (hud_canopy.cpp
+// slant_mvp); ARENA's panels have only the wing's yaw (hud_arena.cpp).
+inline Point project_world(int width, int height, bool left, float x, float y, float s = 1, bool slant = true) {
     constexpr float depth = 3.2f;
     const float fh = std::tan(0.785f / 2) * depth;
     const float fw = fh * width / height;
     const auto f = canopy_frame(fw, fh, 0.02f, s, depth);
     const float px = left ? f.LXo(56) : f.RXo(56), py = f.MY(502);
-    const float angle = left ? kSlantRad : -kSlantRad;
+    const float angle = !slant ? 0.0f : left ? kSlantRad : -kSlantRad;
     const float dx = x - px, dy = y - py;
     const float sx = px + dx * std::cos(angle) - dy * std::sin(angle);
     const float sy = py + dx * std::sin(angle) + dy * std::cos(angle);
@@ -157,6 +179,22 @@ inline Point project_world(int width, int height, bool left, float x, float y, f
     const float mag = depth / (depth + sx * std::sin(yaw));
     return {width * (0.5f + sx * std::cos(yaw) * mag / (2 * fw)),
             height * (0.5f - sy * mag / (2 * fh))};
+}
+
+// How much nearer than the screen plane a panel point is, as the
+// perspective magnifies it (project_world's mag): a lift of the whole wing in
+// the world (the VRX Pro's pick lift, hud/osd_frame.cpp) moves that point
+// this many times the lift at the screen plane.
+inline float project_gain(int width, int height, bool left, float x, float y, float s = 1) {
+    constexpr float depth = 3.2f;
+    const float fh = std::tan(0.785f / 2) * depth;
+    const auto f = canopy_frame(fh * width / height, fh, 0.02f, s, depth);
+    const float wx = left ? f.LXo(x) : f.RXo(x), wy = f.MY(y);
+    const float px = left ? f.LXo(56) : f.RXo(56), py = f.MY(502);
+    const float angle = left ? kSlantRad : -kSlantRad;
+    const float sx = px + (wx - px) * std::cos(angle) - (wy - py) * std::sin(angle);
+    const float yaw = left ? 0.26f : -0.26f;
+    return depth / (depth + sx * std::sin(yaw));
 }
 
 inline CanopyFrame screen_frame(int width, int height, float s = 1) {
@@ -173,15 +211,15 @@ inline Point project(int width, int height, bool left, float x, float y, float s
 // the glyphs. Matches OSD::draw_text/draw_icon, including its baseline padding.
 inline std::array<Point, 4> text_quad(int width, int height, bool left, float x,
                                     float y, float scale, float bitmap_width,
-                                    float advance, bool right_align, float s = 1) {
+                                    float advance, bool right_align, float s = 1, bool slant = true) {
     const auto f = screen_frame(width, height, s);
     float wx = left ? f.LXo(x) : f.RXo(x);
     if (right_align) wx -= advance * scale / kTextCellHeight;
     const float wy = f.MY(y), w = bitmap_width * scale / kTextCellHeight;
-    return {project_world(width, height, left, wx, wy + scale, s),
-            project_world(width, height, left, wx + w, wy + scale, s),
-            project_world(width, height, left, wx + w, wy, s),
-            project_world(width, height, left, wx, wy, s)};
+    return {project_world(width, height, left, wx, wy + scale, s, slant),
+            project_world(width, height, left, wx + w, wy + scale, s, slant),
+            project_world(width, height, left, wx + w, wy, s, slant),
+            project_world(width, height, left, wx, wy, s, slant)};
 }
 
 // The arm wipe: arming draws the accent along both blades' rules from the
@@ -226,6 +264,12 @@ constexpr float kTempWarnC = 70.0f, kTempHotC = 85.0f;
 // warn/crit, which the flight pack's warning wears): amber, then red. The
 // temperatures, the receiver's supply, the VIDEO track and the screen edge.
 constexpr float kAlertAmber[3] = {1.0f, 0.72f, 0.15f}, kAlertRed[3] = {1.0f, 0.30f, 0.25f};
+// The state word at rest (DISARMED, IDLE, STANDBY): a cool slate on every
+// theme, the accent kept for ARMED.
+constexpr float kRestRgb[3] = {0.663f, 0.706f, 0.741f};
+// The tracks' segments: 20 on each, the VIDEO track's 12 (the range left, in
+// twelfths: ui/link_warning.hpp).
+constexpr int kTrackSegs = 20, kVideoTrackSegs = 12;
 inline const float* alert_rgb(int alert, const float* normal) {
     return alert >= 2 ? kAlertRed : alert == 1 ? kAlertAmber : normal;
 }
@@ -295,6 +339,18 @@ inline float ease_to(float v, float target, float tau, float dt) {
 inline float edge_pulse(uint64_t t_us) {
     return 0.65f + 0.35f * (0.5f + 0.5f * std::sin((float)(t_us % 10000000ULL) / 1e6f * 7.54f));
 }
+// Red's breathing from when the red warning began, so every red warning
+// starts at the same point of it, on every receiver. at() each update with
+// the live warning level (0 none, 1 amber, 2 red), whatever the glow shows.
+struct EdgeBreath {
+    int live = 0;
+    uint64_t since = 0;
+    float at(int level, uint64_t now) {
+        if (level >= 2 && live < 2) since = now;
+        live = level;
+        return edge_pulse(now >= since ? now - since : 0);
+    }
+};
 
 struct LinkVisual {
     bool visible = false, animating = false;

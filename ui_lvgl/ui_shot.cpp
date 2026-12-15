@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
                 fl = {}; model.backend.vrx.mcs = 5;
             }
             model.backend.vrx.mcs=2; shot("canopy_red_recording");
-            model.backend.vrx.mcs=8; model.backend.media.recording=false; model.show_details=true; shot("canopy_details");
+            model.backend.vrx.mcs=8; model.backend.media.recording=false; shot("canopy_details");
             // HUD Style ARENA and ARENA FULL: the radio's own readings of the link.
             {
                 auto& l=model.backend.link;
@@ -154,7 +154,9 @@ int main(int argc, char** argv) {
                 for(int i=0;i<5;++i) controller.key(Key::Right);
                 shot("gallery_stats");
                 controller.key(Key::Left); controller.key(Key::Left); controller.key(Key::Down); shot("gallery_actions");
-                controller.key(Key::Right); controller.key(Key::Enter); shot("gallery_delete");
+                controller.key(Key::Right); shot("gallery_actions_delete");
+                controller.key(Key::Enter); shot("gallery_delete");
+                controller.key(Key::Right); shot("gallery_delete_lit"); controller.key(Key::Left);
                 controller.key(Key::Back); controller.key(Key::Back); controller.key(Key::Right);
                 model.backend.media.video_stamp_us=0; shot("gallery_last_frame");
                 model.backend.live_picture=nullptr; shot("gallery_no_video");

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <array>
 #include <string>
 #include <vector>
@@ -28,6 +29,12 @@ float rung_level(int rung);
 // rung's downshift (full at 6 dB) and the pre-FEC codeword errors (3-8% is the
 // FEC working; falls above 10%, dead at 50%). 0 without a rung.
 float link_quality(int rung, float snr_db, float fec_error);
+// The panel's link badge holds this long after the last good link status:
+// the radio's status blips for a poll or two while it reconfigures an MCS
+// change, and IDLE for that reads as a lost link when nothing was lost.
+// The radio's readings stay on the panel either way, as it last gave them.
+constexpr uint64_t kBadgeHoldUs = 3000000;
+
 // Smoothed once, so the gauge's strip and the LINK figure cannot disagree.
 // Only while connected: a dropped link would decay it with readings that mean
 // nothing.

@@ -60,11 +60,13 @@ private:
     struct modeset_output *output_list_original = nullptr;
 
     int video_zpos = 0;
-    pthread_mutex_t video_mutex;
-    pthread_cond_t video_cond;
+    // Ready before init() (which makes them again): a DrmDevice that never
+    // sets a mode (tools/test/hud_shot) still has its readers lock them.
+    pthread_mutex_t video_mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t video_cond = PTHREAD_COND_INITIALIZER;
 
     int osd_zpos = 0;
-    pthread_mutex_t osd_mutex;
+    pthread_mutex_t osd_mutex = PTHREAD_MUTEX_INITIALIZER;
     uint32_t pending_osd_fb_id = 0;   // rendered, waiting for a commit to carry it
     uint32_t current_osd_fb_id = 0;   // in the last commit made
     // The OSD fb the last in-flight video flip carried, and the one the display
@@ -106,9 +108,9 @@ private:
     }
     void expire_lost_flip(uint64_t now_us);
 
-    pthread_mutex_t stats_mutex;
-    pthread_mutex_t flip_mutex;
-    pthread_cond_t flip_cond;
+    pthread_mutex_t stats_mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t flip_mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t flip_cond = PTHREAD_COND_INITIALIZER;
     FlipStats pending_stats;
     CompletedStats latest_stats = {0};
     std::deque<SliceFlip> slice_flips_;   // under stats_mutex
@@ -265,6 +267,10 @@ public:
     }
     std::vector<display::Mode> modes() const override;
     std::vector<display::Mode> unlisted_modes() const override;
+    // The tests' screen (tools/test/hud_shot): modes() lists these in place of
+    // a connector's, where there is none to ask (a render node). Empty: the
+    // connector's, as always.
+    std::vector<display::Mode> test_modes;
     // Screen Mode Auto, following the camera: a mode calibration confirmed for
     // this screen, in step with it (check_follow_camera).
     bool pick_confirmed(const display::ScreenProfile& prof, const drmModeConnector* conn, uint32_t fps, uint16_t w,

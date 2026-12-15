@@ -83,8 +83,8 @@ constexpr float kArmedHoldUs = 1800000.0f;
 constexpr float kFrameEnd = canopy::kFrameEnd;
 
 // Segment counts: the coarse "state" track and the fine "stress" one.
-constexpr int kSegsMain = 20;
-constexpr int kSegsThin = 12;     // the VIDEO track: range left, twelfths (osd.cpp)
+constexpr int kSegsMain = canopy::kTrackSegs;
+constexpr int kSegsThin = canopy::kVideoTrackSegs;   // the VIDEO track: range left, twelfths
 
 // The slant, as a matrix rather than a transform threaded through every
 // draw call: rotate in the panel's own plane about a pivot on its outer
@@ -298,13 +298,19 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
     // Unknown (nothing said either way) draws the disarmed colour but no
     // label, so we never assert an arm state we did not read.
     const bool armed = (in.bf.arm == 1);
+    // Only arming or disarming runs the wipe: disarmed going unknown (a stale
+    // link) and back is no disarm, and running one painted both rules the
+    // accent ahead of its front and held the old word for its length (as the
+    // AR9311s' ui/controller.cpp).
     if (in.bf.arm != canopy_arm_prev_) {
-        // The first reading settles rather than animating - the frame should
-        // not wipe itself in every time the goggle boots or the link returns.
-        canopy_arm_change_ = (canopy_arm_prev_ == -2) ? 0 : now_us;
-        canopy_arm_prev_   = in.bf.arm;
-        // The state word's wipe starts from what it said (canopy_tag_shown_).
-        snprintf(canopy_tag_old_, sizeof(canopy_tag_old_), "%s", canopy_tag_shown_);
+        if ((in.bf.arm == 1) != (canopy_arm_prev_ == 1) || canopy_arm_prev_ == -2) {
+            // The first reading settles rather than animating - the frame should
+            // not wipe itself in every time the goggle boots or the link returns.
+            canopy_arm_change_ = (canopy_arm_prev_ == -2) ? 0 : now_us;
+            // The state word's wipe starts from what it said (canopy_tag_shown_).
+            snprintf(canopy_tag_old_, sizeof(canopy_tag_old_), "%s", canopy_tag_shown_);
+        }
+        canopy_arm_prev_ = in.bf.arm;
     }
     float wipe = 1.0f;
     if (canopy_arm_change_) {
@@ -324,7 +330,7 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
     // reserved for ARMED so it still stands out as the state change that
     // matters. See kRestR/G/B below - named so STANDBY's text can match it
     // without repeating the literal.
-    constexpr float kRestR = 0.663f, kRestG = 0.706f, kRestB = 0.741f;
+    const float kRestR = canopy::kRestRgb[0], kRestG = canopy::kRestRgb[1], kRestB = canopy::kRestRgb[2];
     const float nc[3] = { armed ? kLimeR : kRestR, armed ? kLimeG : kRestG,
                           armed ? kLimeB : kRestB };
     const float oc[3] = { armed ? kRestR : kLimeR, armed ? kRestG : kLimeG,
@@ -501,8 +507,12 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
         } else if (in.bf.arm == 0) {
             tag = "DISARMED";
         }
-        // A battery warning takes the slot, turn about with the state.
-        const char* warning = kestrel_ui::pack_warning(batt_alert, tag != nullptr, now_us);
+        // A battery warning takes the slot, turn about with the state - but
+        // not ARMED's hold: the state change is read first, as on the
+        // AR9311s (ui/hud_data.cpp).
+        canopy_warn_since_ = kestrel_ui::pack_warning_since(canopy_warn_since_, batt_alert, holding && armed, now_us);
+        const char* warning = canopy_warn_since_
+            ? kestrel_ui::pack_warning(batt_alert, tag != nullptr, now_us, canopy_warn_since_) : nullptr;
         float wc[3] = {0, 0, 0};
         if (warning) {
             tag = warning;
@@ -896,11 +906,12 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
         float y = MY(456.0f);
         if (mark > 0.0f) {
             const char* tag = "IDLE";
-            // Fixed, where the left panel's label lands. It cannot track the
-            // distance figure the way DISARMED tracks the current, because
-            // there is no distance reading when the link is down - which is
-            // the only time this label is drawn.
-            const float lx = 150.0f;
+            // Fixed, in STANDBY's slot: its inboard end where DISARMED's sits
+            // on the left blade (sb_lx, above), so the right blade's words
+            // mirror the left's. It cannot track the distance figure the way
+            // DISARMED tracks the current, because there is no distance
+            // reading when the link is down - the only time it is drawn.
+            const float lx = sb_disarmed_end - canvas_->text_width(tag, T_STATE) / UX;
             float tw_px = canvas_->text_width(tag, T_STATE) / UX;
             // The gap opens from the middle of where the word will be, so the
             // rail parts around the label rather than the label appearing in a
@@ -981,7 +992,7 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
             snprintf(buf, sizeof(buf), "%.0f", in.bf.speed_kmh);
             canvas_->text(buf, x, BL(base, T_BIG), T_BIG, true,
                       kWhiteR * dim, kWhiteG * dim, kWhiteB * dim);
-            x -= canvas_->text_width(buf, T_BIG) + 10.0f * U;
+            x -= num_adv(buf, T_BIG) + 10.0f * U;   // held still as the digits change
         } else {
             canvas_->text("--", x, BL(base, T_BIG), T_BIG, true, 0.45f, 0.45f, 0.45f);
             x -= canvas_->text_width("--", T_BIG) + 10.0f * U;
@@ -995,7 +1006,7 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
             snprintf(buf, sizeof(buf), "%d", in.dist_m);
             canvas_->text(buf, x, BL(base, T_UNIT), T_UNIT, true,
                       ldim * 0.82f, ldim * 0.82f, ldim * 0.82f);
-            x -= canvas_->text_width(buf, T_UNIT) + 10.0f * U;
+            x -= num_adv(buf, T_UNIT) + 10.0f * U;
         }
         // The video link's SNR beside the distance: how far, and how well it
         // hears at that distance.
@@ -1022,9 +1033,12 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
         float rc = 0.0f;
         bool have_rc = false;
         if (in.bf.have_lq) { rc = in.bf.lq_pct / 100.0f; have_rc = true; }
-        canvas_->text("RC", RXo(kEdge), MY(527.0f), T_LABEL, true,
+        // Named as every receiver names it (kestrel_ui::RcSignal::label):
+        // RC LQ, or RC -- where the FC sends none.
+        const char* rc_label = have_rc ? "RC LQ" : "RC --";
+        canvas_->text(rc_label, RXo(kEdge), MY(527.0f), T_LABEL, true,
                   kWhiteR * ldim, kWhiteG * ldim, kWhiteB * ldim);
-        float rlab_w = fmaxf(canvas_->text_width("RC", T_LABEL), canvas_->text_width("VIDEO", T_LABEL));
+        float rlab_w = fmaxf(canvas_->text_width(rc_label, T_LABEL), canvas_->text_width("VIDEO", T_LABEL));
         float rx0    = RXo(271.0f);
         float rtw    = (RXo(kEdge) - rlab_w - kLabelGap * UX) - rx0;
         canvas_->seg_track(rx0, MY(525.0f), rtw, 9.0f * U, kSegsMain,

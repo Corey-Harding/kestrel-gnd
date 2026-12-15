@@ -534,7 +534,7 @@ void OSD::measure_link(Frame& f) {
         uint64_t badge_now = get_time_ms();
         if (link_copy.state == 2) last_connected_ms = badge_now;
         connected = (last_connected_ms != 0 &&
-                          badge_now - last_connected_ms < 3000);
+                          badge_now - last_connected_ms < kestrel_ui::arena::kBadgeHoldUs / 1000);
         dim = connected ? 1.0f : 0.50f;
         // The bar is the MCS rung, not SNR. SNR is an input to link quality,
         // not a measure of it: the SNR a link needs rises with its MCS, so the
