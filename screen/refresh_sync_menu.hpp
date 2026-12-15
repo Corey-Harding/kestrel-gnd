@@ -155,6 +155,9 @@ inline std::string sync_help(int mode, const SyncFacts& f) {
                              std::max(1.0f, std::floor(hz / fps + 1e-6f)) * fps, now.c_str());
         return "The screen's frames follow the camera's: the lowest latency, for screens that take it.";
     case sv::kLead:
+        if (!f.lead_capable)
+            return "Cannot hold: this air unit does not hold its camera to a screen. The newest picture is shown at "
+                   "each refresh.";
         if (live && !display::in_step(hz, fps))
             return "Cannot hold here. " + mode_advice(f.modes, fps, f.calibrated, f.has_auto);
         if (live) return sync_text("The camera is held to this screen's %.2f Hz, which is left alone.%s", hz, now.c_str());
@@ -171,7 +174,8 @@ inline std::string sync_help(int mode, const SyncFacts& f) {
     }
 }
 
-// The row: OFF, AUTO, FOLLOW, LEAD - those this screen takes (sync_verified),
+// The row: OFF, AUTO, FOLLOW, LEAD - those this screen takes (sync_verified:
+// LEAD always, FOLLOW once calibration saw it),
 // each with its help; OFF's says what is not offered, and why. A value not
 // offered reads OFF: it does nothing on this screen.
 struct SyncRow {
@@ -190,9 +194,7 @@ inline SyncRow sync_row(const SyncFacts& f) {
             r.choices.push_back({m, refresh_sync_label(m)});
             r.helps.push_back(sync_help(m, f));
         } else {
-            const char* why = m == sv::kLead && !f.lead_capable ? "the air unit does not hold its camera to a screen"
-                                                                 : sv::why_not(m, bits, lead);
-            missing += sync_text("%s%s: %s", missing.empty() ? "" : "; ", refresh_sync_label(m), why);
+            missing += sync_text("%s%s: %s", missing.empty() ? "" : "; ", refresh_sync_label(m), sv::why_not(m, bits, lead));
         }
     }
     if (!missing.empty() && !r.helps.empty()) r.helps[0] = "Not offered here - " + missing + ".";

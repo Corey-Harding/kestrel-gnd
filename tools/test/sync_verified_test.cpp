@@ -11,10 +11,10 @@ static int fails;
 
 int main() {
     using namespace display::sync_verified;
-    // Never calibrated: OFF and AUTO, and LEAD only where a mode is in step.
+    // Never calibrated: OFF, AUTO and LEAD, LEAD whether or not a mode is in step.
     CHECK(allowed(kOff, 0, false) && allowed(kAuto, 0, false));
     CHECK(!allowed(kFollow, 0, true));
-    CHECK(allowed(kLead, 0, true) && !allowed(kLead, 0, false));
+    CHECK(allowed(kLead, 0, true) && allowed(kLead, 0, false));
     // NUDGE is gone: never offered, even where an old calibration saw it.
     CHECK(!allowed(kNudge, kNudgeTried | kNudgeOk, true));
     CHECK(allowed(kFollow, kFollowTried | kFollowOk, false));
@@ -33,7 +33,7 @@ int main() {
     CHECK(why_not(kOff, 0, false) == nullptr && why_not(kAuto, 0, false) == nullptr);
     CHECK(std::strstr(why_not(kFollow, 0, false), "Calibrate Screen"));
     CHECK(std::strstr(why_not(kFollow, kFollowTried, false), "blanked"));
-    CHECK(std::strstr(why_not(kLead, ~0, false), "in step"));
+    CHECK(why_not(kLead, 0, false) == nullptr);
     // Screen Mode (ScreenProfile::usable): listed unless seen black, the
     // rest only once seen; native: usable and not seen converted.
     auto prof = [](const char* ok, const char* no, const char* conv = "") {

@@ -38,15 +38,17 @@ inline int effective(int saved, int bits) {
 // The menu's value for the saved one: NUDGE saved before reads AUTO.
 inline int menu_value(int saved) { return saved == kNudge ? kAuto : saved < 0 || saved > kAuto ? kOff : saved; }
 
-// Whether the menu offers value `mode` on this screen; lead_in_step: a mode
-// it lists, or one calibration confirmed (and not seen converted), is in step
-// with the camera.
+// Whether the menu offers value `mode` on this screen. LEAD always: it never
+// touches the screen's timing, so it is the pilot's to pick even where it
+// cannot hold (its help says why; the newest picture is then shown at each refresh).
+// lead_in_step (a mode in step with the camera) no longer decides it.
 inline bool allowed(int mode, int bits, bool lead_in_step) {
+    (void)lead_in_step;
     switch (mode) {
     case kOff:
-    case kAuto: return true;
+    case kAuto:
+    case kLead: return true;
     case kFollow: return (bits & kFollowOk) != 0;
-    case kLead: return lead_in_step;
     default: return false;
     }
 }
@@ -61,7 +63,6 @@ inline const char* why_not(int mode, int bits, bool lead_in_step) {
     case kFollow:
         if (!(bits & kFollowTried)) return "not tried on this screen: Calibrate Screen";
         return "this screen blanked on it in calibration";
-    case kLead: return "no mode of this screen is in step with the camera";
     default: return "";
     }
 }

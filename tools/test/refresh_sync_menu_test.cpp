@@ -49,12 +49,12 @@ int main() {
     CHECK(screen::sync_help(sv::kFollow, f).find("Holding now.") != std::string::npos);
     CHECK(screen::sync_help(sv::kAuto, f).find("Runs FOLLOW here") != std::string::npos);
 
-    // A 100 fps camera on that 60 Hz screen: LEAD not offered, and the help
+    // A 100 fps camera on that 60 Hz screen: LEAD still offered, and its help
     // asks for calibration (nothing listed in step).
     f.camera_fps = f.now.camera_fps = 100;
     f.now.mode = 0;
     r = screen::sync_row(f);
-    CHECK(!offers(r, sv::kLead));
+    CHECK(offers(r, sv::kLead));
     CHECK(screen::sync_help(sv::kLead, f).find("Calibrate Screen") != std::string::npos);
     CHECK(screen::needs_calibration(f.modes, 100, false));
     // A 720p100 calibration found, not listed: the advice names it.
@@ -66,10 +66,12 @@ int main() {
     CHECK(offers(r, sv::kLead));
     CHECK(screen::mode_advice(f.modes, 100, true, false) == "Pick 1280x720 @ 100 Hz in Screen Mode.");
     CHECK(screen::lead_rates(f.modes) == "60 or 100 fps");
-    // No LEAD air unit: said why.
+    // No LEAD air unit: LEAD still offered, and its help says why it cannot hold.
     f.lead_capable = false;
+    f.shown = sv::kLead;
     r = screen::sync_row(f);
-    CHECK(!offers(r, sv::kLead) && r.helps[0].find("does not hold its camera") != std::string::npos);
+    CHECK(offers(r, sv::kLead) && r.value == sv::kLead);
+    CHECK(screen::sync_help(sv::kLead, f).find("does not hold its camera") != std::string::npos);
     if (fails) return 1;
     std::printf("refresh_sync_menu: ok\n");
     return 0;
