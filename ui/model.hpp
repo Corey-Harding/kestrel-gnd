@@ -99,7 +99,6 @@ struct MenuView {
 
 // Graphics-independent menu state. Rows follow the VRX Pro UI; unsupported
 // controls remain disabled until the platform provides a working backend.
-enum class RecordingAction { Export, Delete };
 
 class Model {
 public:
@@ -146,13 +145,7 @@ public:
         gallery::Place p; p.scroll = float(gallery_selected); p.k = 1; p.sel = gallery_selected;
         return p;
     }
-    std::string gallery_action_name; // pinned when REC opens the actions menu
-    RecordingAction gallery_action = RecordingAction::Export;
-    bool recording_export_available() const {
-        const auto i = backend.controls.find("recording_export");
-        return i != backend.controls.end() && i->second.known && i->second.enabled;
-    }
-    std::string gallery_delete_name;
+    std::string gallery_delete_name; // pinned when Down or REC asks to delete a recording
     bool gallery_delete_chosen=false;
     int tab = 0, selected = 0, theme = 0;
     int side = 0, fps = 60;

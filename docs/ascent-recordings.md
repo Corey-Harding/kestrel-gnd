@@ -69,15 +69,9 @@ empty sidecars. The catalog delete operation removes both companion files.
 
 ## Playback
 
-In the gallery, REC opens the selected recording's actions menu with EXPORT
-WITH HUD and DELETE. UP/LEFT selects Export; DOWN/RIGHT selects Delete; OK opens
-the selected action. BACK or REC closes the menu. Export is visibly unavailable
-until the receiver provides the export worker; selecting it cannot start an
-unsupported operation.
-
-DELETE opens a separate confirmation with CANCEL selected initially. LEFT
-selects CANCEL, RIGHT selects DELETE, and OK confirms. Cancel or BACK returns to
-the actions menu; REC closes both dialogs. The actions and confirmation stay
+In the gallery, REC asks to delete the selected recording, CANCEL selected
+initially, as the VRX Pro's question. LEFT selects CANCEL, RIGHT selects DELETE,
+and OK confirms; BACK or REC closes it. The question stays
 tied to the original filename if the catalog refreshes. Deletion removes the
 video, preview and telemetry sidecar on the storage worker, then refreshes the
 gallery. Recording/saving and playback must finish first.
@@ -140,77 +134,10 @@ affected regions; its render cost can still prevent a 60 Hz UI cadence at 1080p.
 The timeline refreshes at 10 Hz and invalidates only the playback header while
 the scene is unchanged. A paused, unchanged timeline does not trigger redraws.
 
-## HUD export implementation
+## Export with the HUD
 
-The initial export backend is `hal/artosyn/ge2d_compositor.*`. It imports decoded
-YUV DMA buffers and separate ARGB HUD panels, clips translated panels to the
-output bounds, and asks fpvOS's native GE2D driver to compose into a separate
-encoder input buffer. It never modifies decoder reference pictures. The kernel
-UAPI copy in `hal/artosyn/ar9311_ge2d.h` must match fpvOS's `ar9311-ge2d` package
-(kestrel-gnd builds outside Buildroot). Change both together and bump the ABI
-version: struct sizes are checked at compile time, the version when opening.
-
-This backend supports BT.709 limited-range planar YUV and straight-alpha ARGB up
-to 1920x1080. Calls are synchronous; callers retain all buffers until return and
-must not queue unsuccessful output to an encoder. The bitmap path passes YUV
-through RGB, which can round or clip out-of-gamut colors. Clean-video exports
-should bypass composition. An engine timeout disables composition until reboot.
-
-`ascent-export-probe` (720p) and `ascent-export-probe 1080` exercise imported DRM
-buffers, clipped panels and invalid requests without changing HDMI's mode or
-acquiring DRM master. `ge2d_compositor_test` checks request layout and clipping on
-the host.
-
-In the gallery, REC opens recording actions. Choose **Export with HUD** and press
-OK. Progress appears in the gallery; BACK cancels, and so does arming the
-aircraft (live video comes back at once). Recording, playback, deletion
-and screen changes are excluded during export. Live decoding is suspended, then
-restored on success, failure or cancellation. HDMI stays in its current mode.
-The capability remains unavailable on firmware without the encoder/GE2D devices
-or a packaged `kestrel-export` executable.
-
-`kestrel-export` runs in a separate process so its synchronous LVGL renderer does
-not contend with the menu's LVGL instance. It uses the same playback View,
-including Canopy/Vector panels, recorded telemetry, translated motion, optional
-Betaflight OSD, clock and link warning edges. Current visual preferences apply;
-Export with HUD explicitly includes the HUD, while Dynamic HUD still controls
-movement. Playback controls and the timeline are omitted. Missing telemetry is
-reported as an error; stale intervals hide the HUD just as in playback. A
-snapshot that failed while recording (stored empty) keeps the previous HUD on
-screen while that one is fresh, instead of failing the export.
-
-The worker accepts native single-track HEVC MP4 recordings at 720p or 1080p. It
-preserves every sample duration, including variable timing, using cumulative
-90 kHz timestamps. Imported audio tracks and composition-offset/reordered video
-are rejected rather than silently discarded or assigned incorrect HUD timing.
-The encoder produces HEVC at 8 Mbps. It is the V4L2 memory-to-memory node whose
-output is HEVC, found when kestrel-gnd starts, not a fixed `/dev/videoN`. Packets
-are written as the encoder returns them; at the end it is drained with
-`V4L2_ENC_CMD_STOP` if it still holds pictures. CPU work renders only the UI: GE2D reads the
-decoder's DMA-BUF, composites the ARGB overlay into a separate YUV DMA-BUF, and
-the hardware encoder imports that output. The UI surface is full-size, but only
-the regions LVGL redrew are copied into it, and the recorded HUD is decoded
-again only when it changes.
-
-Completed videos appear in `exports/<original-stem>-hud-<unique-id>.mp4` beneath
-the recording directory. Original video, thumbnail and telemetry are unchanged.
-Exports are kept outside the recording gallery to avoid applying the HUD twice.
-Output is first written to a private partial file, flushed and finalized, then
-published atomically without overwriting an earlier export. Cancellation and
-ordinary failures remove the partial file; a power interruption can leave a
-hidden partial file, never a completed-looking gallery entry. The worker dies
-with kestrel-gnd (parent-death signal), so a crash never leaves it holding the
-compositor and a decoder; partial files left that way are removed when
-kestrel-gnd starts and before each export.
-
-Ascent fpvOS needs a 64 MiB CMA pool for the three 1080p scanout buffers plus
-export's ARGB/YUV surfaces. Unused CMA pages remain usable for movable system
-allocations. The offline decoder uses a smaller queue and capture pool than live
-reception, with one outstanding picture and explicit buffer ownership. Decoder
-references remain read-only until composition returns. The export worker never
-acquires DRM master or changes HDMI timing.
-
-`export_test` covers MP4 timing, safe filenames, child failure/cancellation,
-no-overwrite publication and preservation of originals. The source-decoder test
-covers hardware release/resume; LVGL tests cover the progress dialog and input
-exclusion at both supported UI resolutions.
+The receiver does not burn the HUD into a recording. That is the Companion
+app's job: it reads the video and its telemetry sidecar (above), which carry
+everything the HUD needs. Receiver-side export (GE2D composition and the
+hardware encoder in a `kestrel-export` worker) was removed: next to kestrel-gnd
+it did not fit the SteadyDigital's memory.

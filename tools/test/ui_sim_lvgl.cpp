@@ -78,7 +78,6 @@ int main(int argc, char** argv) {
         facts.screen_has_id = false;
         facts.sync.clock_follow = true; facts.sync.has_auto = false; facts.sync.camera_fps = 60;
         facts.sync.shown = 4;
-        facts.export_available = false;
         // As the app: the Betaflight glyphs its assets hold, the trick library
         // (HUD > Trick Library; its moves only matter once it is opened), and
         // Trick Score at its default, AUTO (motion::Tricks).

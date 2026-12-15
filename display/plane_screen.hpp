@@ -29,6 +29,9 @@ class PlaneScreen : public hal::FrameSink {
     // Recorded playback may intentionally stop feeding while paused. Keep its
     // last picture until an explicit decoder flush; live reception times out.
     virtual void hold_video(bool) {}
+    // DISPLAY > No Signal > LAST PICTURE: live pictures kept however old,
+    // not dropped after 2 s (IDLE SCREEN drops them, the idle screen follows).
+    virtual void keep_last_picture(bool) {}
     // Which air unit the pictures come from (its radio MAC, hex): a screen
     // that follows the camera keeps each one's camera rate.
     virtual void set_source(const std::string&) {}

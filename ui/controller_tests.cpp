@@ -417,7 +417,7 @@ int main() {
             for (int i = 0; i < 9; ++i) c.key(Key::Right);
             check(m.gallery_selected == 4 && m.gallery_tile == Model::GalleryTile::Stats, "STATS at the right end");
             c.key(Key::Down);
-            check(asked.empty() && m.gallery_action_name.empty(), "STATS: nothing to delete");
+            check(asked.empty() && m.gallery_delete_name.empty(), "STATS: nothing to delete");
             c.key(Key::Enter);
             check(m.stats_open && m.scene == SceneMode::GalleryBrowse && m.stats_window == 2, "OK on STATS opens the stats page, 10 s");
             c.key(Key::Up); c.key(Key::Right);
@@ -426,11 +426,11 @@ int main() {
             check(!m.stats_open && m.scene == SceneMode::GalleryBrowse && m.gallery_tile == Model::GalleryTile::Stats,
                   "Back: the strip again, on STATS");
             c.key(Key::Left); c.key(Key::Down);
-            check(m.gallery_action_name.empty(), "the live tile has no actions");
+            check(m.gallery_delete_name.empty(), "the live tile has nothing to delete");
             c.key(Key::Left); c.key(Key::Down);
-            check(m.gallery_action_name == "c.mp4" && m.gallery_action == RecordingAction::Export, "Down on a recording opens its actions");
+            check(m.gallery_delete_name == "c.mp4" && !m.gallery_delete_chosen, "Down on a recording asks to delete it, CANCEL lit");
             c.key(Key::Back);
-            check(m.gallery_action_name.empty() && m.scene == SceneMode::GalleryBrowse, "Back closes them, the strip stays");
+            check(m.gallery_delete_name.empty() && m.scene == SceneMode::GalleryBrowse, "Back closes it, the strip stays");
             c.key(Key::Enter);
             check(m.scene == SceneMode::GalleryPlayback && asked.back() == "play:c.mp4", "OK plays it");
             c.key(Key::Back);
@@ -461,7 +461,7 @@ int main() {
             m.backend.recordings.clear(); c.set_scene(SceneMode::GalleryBrowse);
             check(m.gallery_selected == 0 && m.gallery_tiles() == 2, "no recordings: live and STATS");
             c.key(Key::Left); c.key(Key::Record);
-            check(m.gallery_selected == 0 && m.gallery_action_name.empty(), "nothing left of it, no actions");
+            check(m.gallery_selected == 0 && m.gallery_delete_name.empty(), "nothing left of it, nothing to delete");
             // The shared geometry: the selected tile in the middle, the live
             // one filling the screen at k = 0, its neighbours 66% apart.
             const gallery::Rect full{960, 540, 1920, 1080};

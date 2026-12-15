@@ -52,8 +52,6 @@
 #include "hal/artosyn/wave5_strips.hpp"
 #include "hal/v4l2/vdec_v4l2.hpp"
 #include "dvr/stream_player.hpp"
-#include "dvr/export_job.hpp"
-#include "hal/v4l2/find_encoder.hpp"
 #include "ui_lvgl/view.hpp"
 #include "app/ascent_stats.hpp"
 #include "ui/frame_cadence.hpp"
@@ -68,6 +66,9 @@
 #include <thread>
 #include <utility>
 #include <cstdarg>
+#include <cstdlib>
+#include <sys/prctl.h>
+#include <unistd.h>
 
 namespace {
 volatile sig_atomic_t interrupted = 0, menu_requested = 0;
@@ -144,6 +145,27 @@ private:
     std::atomic<uint64_t> copy_us_{0};
     std::thread thread_;
 };
+// A crash: what Debug's card log holds is written out first, as the VRX
+// Pro's handler does (app/signals.cpp, not linked here), then a line saying
+// which signal in which thread, on the card and the service's log; then the
+// default action (a core, if enabled). Async-signal-safe only.
+void crash_handler(int sig) {
+    sd_log::flush(false);
+    int fds[2] = {-1, -1};
+    sd_log::crash_fds(&fds[0], &fds[1]);
+    char name[17] = {0};
+    prctl(PR_GET_NAME, name);
+    const char* what = sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" : "SIGABRT";
+    char line[64];
+    size_t n = 0;
+    for (const char* part : {"\n### ", what, " in thread ", static_cast<const char*>(name), " ###\n"})
+        for (; *part && n < sizeof line; ++part) line[n++] = *part;   // no stdio in a handler
+    for (int fd : fds)
+        if (fd >= 0) { ssize_t w = write(fd, line, n); (void)w; }
+    if (fds[1] >= 0) fsync(fds[1]);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 void signal_handler(int signal) {
     if (signal == SIGUSR1)
         menu_requested = 1;
@@ -417,12 +439,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 source_exited = true;
             });
         }
-        const auto export_executable=std::filesystem::read_symlink("/proc/self/exe").parent_path()/"kestrel-export";
-        auto exporter=std::make_unique<dvr::ExportJob>(o.recordings,export_executable.string(),dvr::ExportJob::Media{
-            [&](bool on){source_decoder->suspend(on);},[&]{return source_decoder->suspended();}});
-        const auto export_encoder=hal::find_hevc_encoder();
-        const bool export_available=exporter->available() && access("/dev/ar9311-ge2d",R_OK|W_OK)==0 && !export_encoder.empty();
-        uint64_t export_revision=0;
         lv_init();
         struct LvLifetime { ~LvLifetime() { lv_deinit(); } } lv_lifetime;
         lv_tick_set_cb([] { return uint32_t(kestrel_ui::monotonic_us() / 1000); });
@@ -504,26 +520,12 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         // DISPLAY > No Signal, one setting with the VRX Pro's (base/no_signal.hpp):
         // SNOW (nothing to draw here) keeps the last picture, as it does there.
         int no_signal = settings.get(base::setting::no_signal);
+        receiver.screen->keep_last_picture(no_signal != base::kNoSignalIdle);
         controller.apply_receiver=[&](const std::string& id,int value) {
             // Nothing opens a file on the card while it is being formatted
             // under a receiver that keeps running.
-            if(format_card.formatting() && (id=="record" || id.compare(0,5,"play:")==0 || id.compare(0,7,"delete:")==0 ||
-                              id.compare(0,7,"export:")==0))
+            if(format_card.formatting() && (id=="record" || id.compare(0,5,"play:")==0 || id.compare(0,7,"delete:")==0))
                 throw std::runtime_error("Wait for the format to finish");
-            if(id=="export_cancel") {exporter->cancel();return std::string("Canceling export...");}
-            if(exporter->state().busy)throw std::runtime_error("Wait for export or cancel it first");
-            if(id.compare(0,7,"export:")==0) {
-                const auto rec=recorder.state();const auto play=player.state();
-                if(recorder.is_recording() || rec.finishing || play.busy || play.deleting || mode.pending)
-                    throw std::runtime_error("Stop recording/playback and finish screen changes before exporting");
-                if(access("/dev/ar9311-ge2d",R_OK|W_OK) || export_encoder.empty())
-                    throw std::runtime_error("Hardware export needs updated fpvOS firmware");
-                exporter->start(id.substr(7),{assets_root.string(),o.settings_file.empty()?"-":o.settings_file,
-                    o.platform.decoder_device,export_encoder,o.vector?"vector":"canopy"});
-                model.backend.export_busy=true;model.backend.export_percent=0;
-                model.backend.export_file=id.substr(7);model.backend.export_message="Preparing export";
-                return std::string("Export started");
-            }
             if(id=="calibrate_screen") {
                 if(cal.phase!=display::AscentCalibration::Phase::Off) return std::string();
                 if(recorder.is_recording() || recorder.state().finishing || player.state().busy || player.state().deleting)
@@ -580,6 +582,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             if(id=="no_signal") {
                 if(value!=base::kNoSignalIdle && value!=base::kNoSignalLast)throw std::runtime_error("No Signal is IDLE SCREEN or LAST PICTURE");
                 no_signal=value;settings.set(base::setting::no_signal,value);settings.flush();
+                receiver.screen->keep_last_picture(value != base::kNoSignalIdle);
                 return std::string(value==base::kNoSignalIdle?"No Signal: idle screen":"No Signal: last picture");
             }
             if(id=="picture_size") {
@@ -715,11 +718,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 settings.set(display::setting::ascent_screen_hz,mode.current.hz);
                 settings.flush();
                 printf("menu: screen mode %s kept (armed)\n",mode.current.label().c_str());
-            }
-            // An export holds the live decoder: arming brings the video back.
-            if(arming && exporter->state().busy) {
-                exporter->cancel();
-                printf("export: canceled (armed)\n");
             }
             if(mode.pending && mode.deadline && now>=mode.deadline && controller.armed(now)) mode.deadline=now+1000000;
             if(mode.tick(now)) break;
@@ -900,10 +898,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                     {"Nothing to do if the picture is wrong: it goes back by itself."},
                     {{"ENTER","Keep"},{"BACK","Go back"}},std::to_string(left)+" s",""};
             } else model.prompt={};
-            const auto exporting=exporter->state();
-            model.backend.export_busy=exporting.busy;model.backend.export_percent=exporting.percent;
-            model.backend.export_file=exporting.file;model.backend.export_message=exporting.message;
-            if(exporting.revision!=export_revision){export_revision=exporting.revision;model.feedback=exporting.message;}
             {
                 // HUD > Trick Library: the tricks, and each one's record.
                 model.backend.trick_library=trick_library;
@@ -1039,7 +1033,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 f.picture_scale=o.platform.picture_scale;
                 f.no_signal=no_signal==base::kNoSignalIdle?base::kNoSignalIdle:base::kNoSignalLast;
                 f.picture_full_size=VdecV4l2::picture_state()==2;
-                f.export_busy=exporting.busy; f.export_available=export_available;
                 f.recordings=playback.recordings.size();
                 f.recording=recorder.is_recording(); f.finishing=recording.finishing;
                 f.storage_ready=recording.storage_ready; f.playback_busy=playback.busy;
@@ -1330,7 +1323,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             display.dump(o.screenshot);
         const bool source_failed = source_exited.load();
         player.stop();
-        exporter.reset();
         workers.finish();
         printf("ar9311: display presentations=%llu UI presentations=%llu\n",
                (unsigned long long)receiver.screen->presented(), (unsigned long long)display.presentations);
@@ -1356,6 +1348,10 @@ int main(int argc, char **argv) {
         setvbuf(stdout,nullptr,_IOLBF,0);
         if (!o.trace_dir.empty()) ltrace::start(o.trace_dir);
         signal(SIGINT, signal_handler); signal(SIGTERM, signal_handler); signal(SIGUSR1, signal_handler);
+        // Debug's card log keeps up to 2 s in memory: onto the card on every
+        // way out - main's returns (atexit) and a crash.
+        std::atexit([] { sd_log::flush(); });
+        signal(SIGSEGV, crash_handler); signal(SIGBUS, crash_handler); signal(SIGABRT, crash_handler);
         Settings settings;
         if (o.settings_file.empty() && !o.preferences.empty()) o.settings_file=o.preferences+".receiver";
         if (!o.settings_file.empty()) settings.load(o.settings_file);

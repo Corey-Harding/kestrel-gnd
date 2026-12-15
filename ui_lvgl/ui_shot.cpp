@@ -153,11 +153,9 @@ int main(int argc, char** argv) {
                 controller.key(Key::Right); shot("gallery_no_preview");
                 for(int i=0;i<5;++i) controller.key(Key::Right);
                 shot("gallery_stats");
-                controller.key(Key::Left); controller.key(Key::Left); controller.key(Key::Down); shot("gallery_actions");
-                controller.key(Key::Right); shot("gallery_actions_delete");
-                controller.key(Key::Enter); shot("gallery_delete");
+                controller.key(Key::Left); controller.key(Key::Left); controller.key(Key::Down); shot("gallery_delete");
                 controller.key(Key::Right); shot("gallery_delete_lit"); controller.key(Key::Left);
-                controller.key(Key::Back); controller.key(Key::Back); controller.key(Key::Right);
+                controller.key(Key::Back); controller.key(Key::Right);
                 model.backend.media.video_stamp_us=0; shot("gallery_last_frame");
                 model.backend.live_picture=nullptr; shot("gallery_no_video");
                 model.backend.live_picture=scene_picture(480*h/1080,270*h/1080,160); model.backend.media.video_stamp_us=now;

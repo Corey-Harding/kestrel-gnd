@@ -114,6 +114,9 @@ void HudView::render(const HudData& data, HudBuffer& buffer, uint32_t slot) {
     // another scale is drawn at this one until the new renderer takes over.
     data_ = data; text_.begin_frame();
     // Between frames, never in a draw callback: no draw task holds the image.
+    // So is the quads' limit, as a draw task may read a mask (std::map keeps
+    // the others where they are as one is added).
+    if (quad_masks_.size() > 1024) quad_masks_.clear();
     if (arena_layout_ && data_.arena_style) arena_theme(data_.theme);
     for (size_t i = 0; i < objects_.size(); ++i) {
         const auto& r = layout_.regions[i]; lv_draw_buf_t draw{};
@@ -140,7 +143,6 @@ const HudView::QuadMask& HudView::quad_mask(const std::array<canopy::Point, 4>& 
     for (int i = 0; i < 4; ++i) { key[i * 2] = int(std::lround(q[i].x * 8)); key[i * 2 + 1] = int(std::lround(q[i].y * 8)); }
     auto found = quad_masks_.find(key);
     if (found != quad_masks_.end()) return found->second;
-    if (quad_masks_.size() > 1024) quad_masks_.clear();
     QuadMask& m = quad_masks_[key];
     float minx = q[0].x, maxx = minx, miny = q[0].y, maxy = miny;
     for (auto p : q) { minx = std::min(minx, p.x); maxx = std::max(maxx, p.x); miny = std::min(miny, p.y); maxy = std::max(maxy, p.y); }

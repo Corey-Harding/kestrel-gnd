@@ -10,6 +10,7 @@
 #include <vector>
 #include <optional>
 #include <map>
+#include <list>
 
 namespace kestrel_ui {
 class View {
@@ -105,9 +106,11 @@ private:
     // The strip's pictures scaled once to the size they are drawn at, opaque:
     // a scaled draw is a transform per pixel (the live tile cost the
     // SteadyDigital ~230 ms of a 340 ms redraw), a copy a fraction of that.
-    // Those no redraw used since the last update() go then.
+    // Those no redraw used since the last update() go then. A list: one is
+    // added from inside a draw callback, while LVGL may still hold earlier
+    // ones' pictures, which a growing vector would move.
     struct Scaled { std::shared_ptr<const media::Thumbnail> from; int w = 0, h = 0; Picture pic; bool used = false; };
-    std::vector<Scaled> scaled_;
+    std::list<Scaled> scaled_;
     bool scaled_drawn_ = false;
     const Picture& scaled_picture(const Picture& p, int w, int h, bool drawing = true);
     // The selected tile's neighbours, scaled ahead to the size they take

@@ -22,9 +22,6 @@ public:
     void feed_playback(void* data,int len,int64_t pts,uint64_t recv,uint8_t nal,bool key=false);
     void feed_packet_to_decoder(void*,int,int64_t,uint64_t,uint8_t,uint32_t,uint32_t,bool=false) override;
     void feed_picture(const bus::PictureRef&,int64_t,uint64_t,uint8_t,uint32_t,uint32_t) override;
-    // Temporarily yield the hardware to an offline export. HDMI/UI stay alive.
-    void suspend(bool on);
-    bool suspended() const;
     // Strips decoded by decoders of their own (hal/artosyn/wave5_strips),
     // which need the live decoder's hardware and memory: no live decoder
     // while on (a playback still runs). live_released: none left.
@@ -42,7 +39,7 @@ private:
     mutable std::mutex mutex_;
     std::shared_ptr<Vdec> active_;
     std::array<std::vector<uint8_t>,3> live_parameters_;
-    bool suspended_=false,live_held_=false;
+    bool live_held_=false;
     bool wanted_=false,playing_=false,paused_=false;
     uint64_t generation_=0,active_generation_=0;
     std::atomic<bool> quit_{false},failed_{false},playback_failed_{false};

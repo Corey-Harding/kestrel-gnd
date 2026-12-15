@@ -936,43 +936,13 @@ void View::draw_gallery(lv_layer_t* layer) {
     }
     draw_strip(layer);
     label(model_.feedback,48*u,height_-35*uw,20,theme.quiet);
-    // A dialog: designed 1140 wide at 1080p, its contents in its own units
-    // (k), centred, as large as the scale asks and the screen allows.
-    struct Dialog { float k,x,y; };
-    auto dialog=[&](float design_h) {
-        const float k=std::min({uw,width_*0.96f/1140,height_*0.96f/design_h});
-        Dialog d{k,(width_-1140*k)/2,(height_-design_h*k)/2};
-        rect(layer,0,0,width_,height_,theme.ground,.65f);
-        rect(layer,int(d.x),int(d.y),int(1140*k),int(design_h*k),theme.ground,1);
-        rect(layer,int(d.x),int(d.y),int(1140*k),int(design_h*k),theme.accent,1,std::max(1,int(2*k)));
-        return d;
-    };
-    auto say=[&](const Dialog& d,const std::string& s,float x,float y,float size,const float* rgb) {
-        // x, y in the dialog's design units (its top left at 0,0).
-        text_.canvas(layer,s,d.x+x*d.k,d.y+y*d.k,fit(s,size*d.k,(1090-x)*d.k),false,rgb,1);
-    };
-    if(model_.backend.export_busy) {
-        const auto d=dialog(430);
-        say(d,"EXPORT WITH HUD",50,65,32,theme.text);
-        auto name=model_.backend.export_file;
-        if(name.size()>64)name=name.substr(0,61)+"...";
-        say(d,name,50,125,24,theme.text);
-        say(d,model_.backend.export_message,50,185,22,theme.quiet);
-        const auto progress=std::clamp(model_.backend.export_percent,0,100);
-        rect(layer,int(d.x+50*d.k),int(d.y+240*d.k),int(940*d.k),std::max(2,int(10*d.k)),theme.quiet,.5f);
-        if(progress)rect(layer,int(d.x+50*d.k),int(d.y+240*d.k),int(940*d.k*progress/100),std::max(2,int(10*d.k)),theme.accent,1);
-        say(d,std::to_string(progress)+"%",1010,255,24,theme.text);
-        say(d,"BACK  Cancel export",50,385,24,theme.text);
-        return;
-    }
-    // A recording's questions, as the VRX Pro's delete question
-    // (hud/osd_gallery.cpp): the strip steps back under black, a small dark
-    // panel ringed in the quiet colour, two buttons and nothing else. The lit
+    // A recording's delete question, as the VRX Pro's (hud/osd_gallery.cpp):
+    // the strip steps back under black, a small dark panel ringed in the
+    // quiet colour, two buttons and nothing else, CANCEL lit first. The lit
     // one is filled, the accent's colour or red for DELETE, its word in the
-    // ground colour. Here the first asks EXPORT WITH HUD or DELETE (the VRX
-    // Pro has no export), then DELETE asks CANCEL or DELETE, CANCEL lit first.
-    // Their words follow UI Scaling (uw), and each button is as wide as its word.
-    auto question=[&](const std::string& left_word,const std::string& right_word,bool right_lit,bool left_quiet) {
+    // ground colour. Their words follow UI Scaling (uw), and each button is
+    // as wide as its word.
+    auto question=[&](const std::string& left_word,const std::string& right_word,bool right_lit) {
         static const float black[3]={0,0,0},danger[3]={0.93f,0.33f,0.28f};
         const float panel[3]={theme.ground[0]*0.45f,theme.ground[1]*0.45f,theme.ground[2]*0.45f};
         auto fill=[&](float x,float y,float w,float h,const float* c,float a) {
@@ -993,23 +963,17 @@ void View::draw_gallery(lv_layer_t* layer) {
         const float pw=lw+rw+gx+2*pad,ph=bh+2*pad*0.8f;
         const float px=(W-pw)*0.5f,py=(H-ph)*0.5f,by=py+(ph-bh)*0.5f;
         fill(px,py,pw,ph,panel,0.98f); ring(px,py,pw,ph,theme.quiet);
-        auto button=[&](float x,float bw,const std::string& word,bool lit,const float* lit_fill,bool quiet) {
+        auto button=[&](float x,float bw,const std::string& word,bool lit,const float* lit_fill) {
             fill(x,by,bw,bh,lit?lit_fill:panel,1); ring(x,by,bw,bh,lit?lit_fill:theme.quiet);
             const float size=fit(word,30*uw,bw-16*uw);
             text_.canvas(layer,word,x+(bw-text_.canvas_advance(word,size))*0.5f,by+bh*0.5f+11*uw,size,false,
-                         lit?theme.ground:quiet?theme.quiet:theme.text,1);
+                         lit?theme.ground:theme.text,1);
         };
-        // EXPORT WITH HUD unavailable (no HUD data): lit, it is filled grey, not the accent.
-        button(px+pad,lw,left_word,!right_lit,left_quiet?theme.quiet:theme.accent,left_quiet);
-        button(px+pad+lw+gx,rw,right_word,right_lit,danger,false);
+        button(px+pad,lw,left_word,!right_lit,theme.accent);
+        button(px+pad+lw+gx,rw,right_word,right_lit,danger);
     };
-    if(!model_.gallery_action_name.empty() && model_.gallery_delete_name.empty())
-        question("EXPORT WITH HUD","DELETE",int(model_.gallery_action)==1,!model_.recording_export_available());
     if(!model_.gallery_delete_name.empty())
-        question("CANCEL","DELETE",model_.gallery_delete_chosen,false);
-    // An export's answer (why it cannot run) over the dialog's backdrop.
-    if((!model_.gallery_action_name.empty() || !model_.gallery_delete_name.empty()) && !model_.feedback.empty())
-        label(model_.feedback,48*u,height_-35*uw,20,theme.quiet);
+        question("CANCEL","DELETE",model_.gallery_delete_chosen);
 }
 lv_area_t View::menu_reveal(float progress) const {
     const float p = std::clamp(progress, 0.0f, 1.0f), e = p * p * (3 - 2 * p);
@@ -1300,8 +1264,6 @@ void View::update(uint64_t now) {
         drop_scaled(false);
         std::ostringstream signature;
         signature<<int(model_.scene)<<':'<<model_.gallery_selected<<':'<<model_.theme<<':'<<model_.feedback<<':'
-            <<model_.backend.export_busy<<':'<<model_.backend.export_percent<<':'<<model_.backend.export_file<<':'<<model_.backend.export_message<<':'
-            <<model_.gallery_action_name<<':'<<int(model_.gallery_action)<<':'<<model_.recording_export_available()<<':'
             <<model_.gallery_delete_name<<':'<<model_.gallery_delete_chosen<<':'
             <<model_.backend.playback_position_us/100000<<':'<<model_.backend.playback_duration_us/1000000<<':'<<model_.backend.playback_seeking<<':'
             <<model_.playback_hud_enabled<<bool(model_.backend.playback_hud)<<model_.backend.playback_telemetry_error<<model_.backend.playback_paused<<':'<<model_.backend.media.playback_id<<':'<<model_.backend.playback_error;

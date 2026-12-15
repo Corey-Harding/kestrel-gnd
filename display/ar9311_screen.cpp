@@ -283,6 +283,7 @@ class Ar9311Screen final : public PlaneScreen {
     std::atomic<uint64_t> presented_{0};
     std::atomic<bool> failed_{false};
     std::atomic<bool> hold_video_{false};
+    std::atomic<bool> keep_last_{false};   // No Signal > LAST PICTURE
     uint64_t video_updates_ = 0;
     std::atomic<uint64_t> ui_updates_{0};
 
@@ -459,7 +460,14 @@ class Ar9311Screen final : public PlaneScreen {
             sync_why_ = "measuring the screen's refresh";
             return;
         }
-        if (!display::LeadRunner::usable(P, Pc, &why)) return;
+        if (!display::LeadRunner::usable(P, Pc, &why)) {
+            // LEAD picked where it cannot hold: its arrivals are of no use
+            // either, and kept they would reach the runner all at once when
+            // it can (a camera rate change), hundreds of them stale.
+            std::lock_guard<std::mutex> lock(mutex_);
+            lead_in_.clear();
+            return;
+        }
         std::vector<display::LeadRunner::Arrival> in;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -1234,6 +1242,7 @@ class Ar9311Screen final : public PlaneScreen {
     uint64_t presented() const override { return presented_.load(); }
     uint64_t overlay_presented() const override { return ui_updates_.load(); }
     void hold_video(bool on) override { hold_video_=on;wake_.notify_all(); }
+    void keep_last_picture(bool on) override { keep_last_=on;wake_.notify_all(); }
     bool failed() const override { return failed_.load(); }
     void run() override {
         Shown showing, pending;
@@ -1272,7 +1281,7 @@ class Ar9311Screen final : public PlaneScreen {
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
                     frame = latest_;   // the newest picture, always
-                    if (!hold_video_ && frame && frame->dec_end_ts && clock_us() - frame->dec_end_ts > 2000000)
+                    if (!hold_video_ && !keep_last_ && frame && frame->dec_end_ts && clock_us() - frame->dec_end_ts > 2000000)
                         frame.reset();
                     next_ui = active_ui;
                     // Anything new goes up just before the vblank, with

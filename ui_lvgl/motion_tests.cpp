@@ -99,27 +99,12 @@ int main(int argc, char** argv) {
             model.backend.recordings={{"recording_test.mp4",1234567}};draw();full_matches();
             const auto gallery=display.pixels();
             controller.key(kestrel_ui::Key::Record);draw();full_matches();
-            check(display.pixels()!=gallery,"Recording actions did not appear");
-            const auto actions=display.pixels();
-            model.backend.controls["recording_export"].known=true;
-            model.backend.controls["recording_export"].enabled=true;draw();full_matches();
-            check(display.pixels()!=actions,"Export capability change did not redraw actions");
-            controller.key(kestrel_ui::Key::Down);draw();full_matches();
-            const auto delete_action=display.pixels();
-            controller.key(kestrel_ui::Key::Enter);draw();full_matches();
-            check(display.pixels()!=delete_action,"Delete action did not open confirmation");
+            const auto question=display.pixels();
+            check(question!=gallery,"The delete question did not appear");
             controller.key(kestrel_ui::Key::Right);draw();full_matches();
+            check(display.pixels()!=question,"DELETE lit did not redraw the question");
             controller.key(kestrel_ui::Key::Back);draw();full_matches();
-            check(display.pixels()==delete_action,"Cancel did not restore recording actions");
-            controller.key(kestrel_ui::Key::Back);draw();full_matches();
-            check(display.pixels()==gallery,"Closing actions left stale dialog pixels");
-            model.backend.export_busy=true;model.backend.export_file="recording_test.mp4";
-            model.backend.export_message="Exporting with HUD";model.backend.export_percent=12;draw();full_matches();
-            const auto progress=display.pixels();
-            model.backend.export_percent=75;draw();full_matches();
-            check(display.pixels()!=progress,"Export progress did not redraw");
-            model.backend.export_busy=false;draw();full_matches();
-            check(display.pixels()==gallery,"Completed export left stale progress pixels");
+            check(display.pixels()==gallery,"Closing the question left stale dialog pixels");
         }
         {
             // Picking a side over live video: the wings lift and fall each

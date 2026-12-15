@@ -142,12 +142,11 @@ int Controller::shown_arm_state() const {
     if (!f.stamp_us) return -1;
     return f.arm == 1 ? 1 : f.arm == 0 ? 0 : -1;
 }
-void Controller::open_menu() { model_.gallery_action_name.clear(); model_.gallery_delete_name.clear(); model_.menu_open = true; model_.stage = MenuStage::Pick; model_.scene = SceneMode::Live; model_.feedback.clear(); ++model_.menu_version; }
+void Controller::open_menu() { model_.gallery_delete_name.clear(); model_.menu_open = true; model_.stage = MenuStage::Pick; model_.scene = SceneMode::Live; model_.feedback.clear(); ++model_.menu_version; }
 void Controller::set_scene(SceneMode scene) {
     // Into the gallery from anywhere but itself: the strip, on the live tile.
     const bool in_gallery=model_.scene==SceneMode::GalleryBrowse || model_.scene==SceneMode::GalleryPlayback;
     if(scene==SceneMode::GalleryBrowse && !in_gallery) gallery_select(model_.gallery_live());
-    model_.gallery_action_name.clear();model_.gallery_action=RecordingAction::Export;
     model_.gallery_delete_name.clear();model_.gallery_delete_chosen=false;
     if (model_.stage == MenuStage::Edit) cancel_edit();
     if(scene==SceneMode::GalleryPlayback) {
@@ -229,51 +228,22 @@ void Controller::key(Key key, bool repeat) {
         if (key != Key::Menu && key != Key::Record) { m.prompt_answered = true; m.prompt_answer = key; }
         return;
     }
-    if(m.backend.export_busy) {
-        if(key==Key::Back && !repeat && apply_receiver) {
-            try{m.feedback=apply_receiver("export_cancel",0);}catch(const std::exception& e){m.feedback=e.what();}
-        }
-        return;
-    }
     // The stats page opened from the strip's STATS tile takes the keys (below)
     // until it closes, back to the strip.
     if(!m.stats_open && (m.scene==SceneMode::GalleryBrowse || m.scene==SceneMode::GalleryPlayback)) {
         if(m.scene==SceneMode::GalleryBrowse && !m.gallery_delete_name.empty()) {
             if(key==Key::Back || key==Key::Menu || key==Key::Record) {
                 m.gallery_delete_name.clear();m.gallery_delete_chosen=false;
-                if(key!=Key::Back)m.gallery_action_name.clear();
             } else if(key==Key::Left) m.gallery_delete_chosen=false;
             else if(key==Key::Right) m.gallery_delete_chosen=true;
             else if(key==Key::Enter) {
                 const auto name=m.gallery_delete_name;
                 const bool remove=m.gallery_delete_chosen;
                 m.gallery_delete_name.clear();m.gallery_delete_chosen=false;
-                if(remove)m.gallery_action_name.clear();
                 if(remove)try {
                     if(!apply_receiver)throw std::runtime_error("Recording storage is not connected");
                     m.feedback=apply_receiver("delete:"+name,0);
                 }catch(const std::exception& e){m.feedback=e.what();}
-            }
-            return;
-        }
-        if(m.scene==SceneMode::GalleryBrowse && !m.gallery_action_name.empty()) {
-            if(key==Key::Back || key==Key::Menu || key==Key::Record) {
-                m.gallery_action_name.clear();m.feedback.clear();
-            } else if(key==Key::Up || key==Key::Left) {
-                m.gallery_action=RecordingAction::Export;m.feedback.clear();
-            } else if(key==Key::Down || key==Key::Right) {
-                m.gallery_action=RecordingAction::Delete;m.feedback.clear();
-            } else if(key==Key::Enter) {
-                if(m.gallery_action==RecordingAction::Delete) {
-                    m.gallery_delete_name=m.gallery_action_name;
-                    m.gallery_delete_chosen=false;m.feedback.clear();
-                } else if(!m.recording_export_available()) {
-                    m.feedback="HUD export unavailable";
-                } else try {
-                    if(!apply_receiver)throw std::runtime_error("Recording export is not connected");
-                    m.feedback=apply_receiver("export:"+m.gallery_action_name,0);
-                    m.gallery_action_name.clear();
-                } catch(const std::exception& e) {m.feedback=e.what();}
             }
             return;
         }
@@ -297,14 +267,14 @@ void Controller::key(Key key, bool repeat) {
             // The strip, as the VRX Pro's: left and right walk it, OK plays a
             // recording, opens the stats page (STATS) or goes back to the
             // picture (the live tile). Down
-            // or REC on a recording opens its actions, export and delete.
+            // or REC on a recording asks to delete it, CANCEL lit.
             gallery_select(m.gallery_selected);
             const auto* clip=m.gallery_clip(m.gallery_selected);
             if(key==Key::Left) gallery_select(m.gallery_selected-1);
             else if(key==Key::Right) gallery_select(m.gallery_selected+1);
             else if((key==Key::Down || key==Key::Record) && clip && !repeat) {
-                m.gallery_action_name=clip->name;
-                m.gallery_action=RecordingAction::Export;m.feedback.clear();
+                m.gallery_delete_name=clip->name;
+                m.gallery_delete_chosen=false;m.feedback.clear();
             } else if(key==Key::Enter && m.gallery_tile==Model::GalleryTile::Live) {
                 close_gallery();
             } else if(key==Key::Enter && m.gallery_tile==Model::GalleryTile::Stats) {

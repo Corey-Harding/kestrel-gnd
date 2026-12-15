@@ -35,7 +35,6 @@ struct ControlFacts {
     int picture_scale = 100;
     bool picture_full_size = false;
     // DVR.
-    bool export_busy = false, export_available = false;
     size_t recordings = 0;
     bool recording = false, finishing = false, storage_ready = false;
     bool playback_busy = false, video_fresh = false;

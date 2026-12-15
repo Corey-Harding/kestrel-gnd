@@ -61,11 +61,6 @@ void Controls::update(kestrel_ui::Model& model, const ControlFacts& f, uint64_t 
                        "% it cannot sit exactly under the HUD on this screen, or the decoder has no scaler.";
     }
     kestrel_ui::no_signal_control(b, f.no_signal);
-    {
-        auto& c = b.controls["recording_export"];
-        c = {}; c.known = true; c.action = true;
-        c.enabled = !f.export_busy && f.export_available;
-    }
     region.update(b);
     kestrel_ui::trick_controls(b, f.trick_mode, f.trick_best);
     channel.update(b, now, model.channel_open);
