@@ -9,8 +9,10 @@
 // recording being written refused, and thumbnails both ways (made on asking,
 // the VRX Pro's; only as found, the AR9311s').
 //   ctest -R web_dvr_test (cmake -DKESTREL_TESTS=ON)
-// WEB_DVR_TEST_DIR: an empty folder that is a mount of its own (a tmpfs) to
-// check "free" and "total" too; otherwise a folder in /tmp, "card": false.
+// WEB_DVR_TEST_DIR: an empty folder on a block device's filesystem other than
+// the root's (in Docker: a named volume, the root being overlay), to check
+// "free" and "total" too; otherwise a folder in /tmp, "card": false where /tmp
+// is the root's or a RAM filesystem's.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>

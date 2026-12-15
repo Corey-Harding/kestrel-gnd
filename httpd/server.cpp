@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -503,12 +504,16 @@ std::string Server::Impl::recordings_json() {
     }
     const std::string act = active();
     // The card's room, bytes: free (what recordings can still take) and total.
-    // "card": false, both 0, where the DVR folder is not a mount of its own -
-    // no card in, and statvfs would give the system's own partition.
-    struct stat ds, ps;
+    // "card": false, both 0, where the DVR folder is on no card - statvfs
+    // would give the system's own room. A card is a block device's
+    // filesystem (a major number: not tmpfs, not overlay) that is not the
+    // root's: the VRX Pro's DVR partition (/media/dvr, the folder on the
+    // root's partition when it is missing), the AR9311s' SD card (a folder
+    // in it, /mnt/sd/fpvos/recordings, beside a RAM root; /run/... with none).
+    struct stat ds, rs;
     struct statvfs vs;
-    const bool card = stat(dir.c_str(), &ds) == 0 && stat((dir + "/..").c_str(), &ps) == 0 &&
-                      ds.st_dev != ps.st_dev && statvfs(dir.c_str(), &vs) == 0;
+    const bool card = stat(dir.c_str(), &ds) == 0 && stat("/", &rs) == 0 &&
+                      major(ds.st_dev) != 0 && ds.st_dev != rs.st_dev && statvfs(dir.c_str(), &vs) == 0;
     char room[128];
     snprintf(room, sizeof(room), "{\"card\":%s,\"free\":%llu,\"total\":%llu,",
              card ? "true" : "false",
