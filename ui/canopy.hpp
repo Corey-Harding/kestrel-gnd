@@ -336,9 +336,18 @@ inline float ease_to(float v, float target, float tau, float dt) {
     return std::fabs(target - v) < 0.002f ? target : v;
 }
 // Red's breathing, as a factor on its alpha: t is any microsecond clock.
+// In steps of 1/kEdgePulseSteps (about 8 of 255 once scaled by the glow's
+// strength, 3% of its brightness): the glow is a full-width strip each side,
+// and a new brightness repaints and copies both on the AR9311, where it
+// otherwise changed nearly every frame. Both engines share the steps, so the
+// breath looks the same on each.
+constexpr float kEdgePulseSteps = 24.0f;
 inline float edge_pulse(uint64_t t_us) {
-    return 0.65f + 0.35f * (0.5f + 0.5f * std::sin((float)(t_us % 10000000ULL) / 1e6f * 7.54f));
+    const float v = 0.65f + 0.35f * (0.5f + 0.5f * std::sin((float)(t_us % 10000000ULL) / 1e6f * 7.54f));
+    return std::floor(v * kEdgePulseSteps + 0.5f) / kEdgePulseSteps;
 }
+// The LVGL view re-reads the breath at most this often (30 Hz).
+constexpr uint64_t kEdgePulseEveryUs = 33333;
 // Red's breathing from when the red warning began, so every red warning
 // starts at the same point of it, on every receiver. at() each update with
 // the live warning level (0 none, 1 amber, 2 red), whatever the glow shows.

@@ -31,6 +31,7 @@ public:
     lv_area_t picker_band() const;
     // How far the idle wordmark and "Ready" are moved across, in pixels.
     int title_dx() const { return title_dx_; }
+    int edge_opacity() const { return edge_opacity_; }   // the link glow's applied opacity, of 255
 private:
     const Controller& controller_;
     const Model& model_;
@@ -169,6 +170,8 @@ private:
     std::array<lv_image_dsc_t,2> edge_images_{};
     float edge_fade_ = 0;
     int edge_level_ = 0, edge_opacity_ = 0;
+    int edge_warning_ = 0; bool edge_pulse_valid_ = false;
+    float edge_pulse_ = 1; uint64_t edge_pulse_us_ = 0;   // the breath as last read (30 Hz)
     canopy::EdgeBreath edge_breath_;   // red's breath, from the warning's start
     void draw_edge(lv_layer_t*, int side);
     uint64_t channel_revision_ = 0;

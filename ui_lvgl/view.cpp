@@ -1365,8 +1365,16 @@ void View::update(uint64_t now) {
     edge_fade_ = canopy::edge_fade(edge_fade_, edge_target, dt);
     const int prior_level = edge_level_;
     if (warning) edge_level_ = warning;
-    const float breath = edge_breath_.at(warning, replay?model_.backend.playback_position_us:now);
-    const float pulse = edge_level_ == 2 ? breath : 1;
+    const uint64_t breath_us = replay?model_.backend.playback_position_us:now;
+    const float breath = edge_breath_.at(warning, breath_us);
+    // The breath is re-read at 30 Hz at most (replay may seek back); a new
+    // warning or level takes it at once, and the fade below is every frame.
+    if (warning != edge_warning_ || prior_level != edge_level_ || !edge_pulse_valid_ ||
+        breath_us < edge_pulse_us_ || breath_us - edge_pulse_us_ >= canopy::kEdgePulseEveryUs) {
+        edge_pulse_ = breath; edge_pulse_us_ = breath_us; edge_pulse_valid_ = true;
+    }
+    edge_warning_ = warning;
+    const float pulse = edge_level_ == 2 ? edge_pulse_ : 1;
     const int edge_opacity = int(255 * edge_rail::kStrength * edge_fade_ * pulse);
     if (edge_opacity != edge_opacity_ || prior_level != edge_level_) {
         edge_opacity_ = edge_opacity;

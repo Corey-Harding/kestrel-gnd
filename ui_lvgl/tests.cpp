@@ -1,6 +1,7 @@
 #include "ui/model.hpp"
 
 #include "ui/hud_theme.hpp"
+#include "ui/canopy.hpp"
 #include "font_atlas.hpp"
 #include "canopy_wedge.hpp"
 #include "input.hpp"
@@ -48,6 +49,28 @@ canopy::Point gles_projection(int width, int height, bool left, float x, float y
 int main(int argc, char** argv) {
     using namespace kestrel_ui;
     try {
+        {
+            // Red's breath moves in steps (canopy::kEdgePulseSteps): few
+            // repaints, within one step of the smooth curve, a pure function of t.
+            const float quantum = 1.0f / canopy::kEdgePulseSteps;
+            int changes = 0, applied_changes = 0, smooth_changes = 0; float last = -1, last_smooth = -1; int last_opacity = -1;
+            for (uint64_t t = 0; t < 2000000; t += 16667) {
+                const float v = canopy::edge_pulse(t);
+                const float smooth = 0.65f + 0.35f * (0.5f + 0.5f * std::sin(float(t) / 1e6f * 7.54f));
+                check(std::fabs(v - smooth) <= quantum / 2 + 1e-4f, "The breath stays within half a step of the smooth curve");
+                check(canopy::edge_pulse(t) == v && canopy::edge_pulse(t + 10000000ULL) == v, "The breath is a pure function of time");
+                if (smooth != last_smooth) ++smooth_changes;
+                last_smooth = smooth;
+                if (v != last) ++changes;
+                last = v;
+                const int o = int(255 * 0.75f * v);   // edge_rail::kStrength
+                if (o != last_opacity) ++applied_changes;
+                last_opacity = o;
+            }
+            std::printf("red breath over 2 s at 60 fps: %d changes of 120 frames (%d unquantized)\n", changes, smooth_changes);
+            check(changes <= 60 && applied_changes <= 60, "Red's breath changes at most 60 times in two seconds");
+            check(quantum * 255 * 0.75f <= 8.1f, "A step is at most 8 of 255 of the glow's opacity");
+        }
         check(next_frame_deadline(1000, 1090, 100) == 1100, "Small render/poll jitter does not move cadence phase");
         check(next_frame_deadline(1000, 1100, 100) == 1200, "A missed exact deadline is skipped, not retried");
         check(next_frame_deadline(1000, 1435, 100) == 1500, "Long overruns skip stale animation poses");

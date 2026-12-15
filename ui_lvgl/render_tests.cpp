@@ -384,6 +384,34 @@ int main(int argc, char** argv) {
             const auto stable=display.presentations;
             draw();
             if(display.presentations!=stable)throw std::runtime_error("Static hidden HUD caused unnecessary redraw");
+            // Red's breath, two seconds at 60 fps: the glow repaints only when
+            // its applied opacity changes, so count those and what they flush.
+            {
+                controller.set_scene(kestrel_ui::SceneMode::GalleryPlayback);
+                model.show_hud=true; model.menu_open=false; model.link_edge_warning=true;
+                model.backend.playback_warning=2; model.playback_hud_enabled=true;
+                model.backend.playback_hud=std::make_shared<kestrel_ui::HudData>(controller.hud_data(now,true));
+                uint64_t replay_us=1000000;
+                auto frame=[&] {
+                    now+=16667; replay_us+=16667; model.backend.playback_position_us=replay_us;
+                    controller.tick(now); view.update(now); lv_refr_now(display.lv_display());
+                };
+                for(int i=0;i<90;++i) frame();   // the fade in (0.4 s or so) done
+                const auto flushes0=display.flushes; const auto bytes0=display.bytes_written;
+                int changes=0, last=view.edge_opacity(), lo=last, hi=last;
+                for(int i=0;i<120;++i) {
+                    frame();
+                    const int o=view.edge_opacity();
+                    if(o!=last) ++changes;
+                    last=o; lo=std::min(lo,o); hi=std::max(hi,o);
+                }
+                std::printf("red breath, 2 s at 60 fps: opacity %d..%d, %d changes, %llu flushes, %.1f MB written\n",
+                            lo,hi,changes,(unsigned long long)(display.flushes-flushes0),(display.bytes_written-bytes0)/1e6);
+                if(hi<150) throw std::runtime_error("The red glow was not drawn in the replay");
+                if(changes>60) throw std::runtime_error("The red breath changed too often");
+                model.backend.playback_warning=0; model.link_edge_warning=false;
+                for(int i=0;i<60;++i) frame();
+            }
             std::printf("PASS: 240 frames, menu motion/tabs/themes, text LRU lifetime, stable-cache reuse, channel/clock damage, static idle; bytes=%zu rasters=%llu\n",
                         view.text_cache_bytes(), (unsigned long long)view.text_rasterizations());
         }
