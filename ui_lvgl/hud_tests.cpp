@@ -157,6 +157,9 @@ int main(int argc, char** argv) {
                     // its pixels those drawn inline; only what changed drawn again.
                     auto prefs = model.preferences(); prefs.hud = 3; model.set_preferences(prefs);
                     model.backend.video = {now, 1920, 1080, 60, 31.5f};
+                    // ARENA shows the radio's readings as the controller kept
+                    // them on its last tick with a link (the app ticks every loop).
+                    controller.tick(now);
                     const uint64_t baking = monotonic_us();
                     reference.update(controller.hud_data(now), monotonic_us());
                     std::printf("ARENA renderer made (inline) in %llu ms\n", (unsigned long long)(monotonic_us() - baking) / 1000);
@@ -170,7 +173,7 @@ int main(int argc, char** argv) {
                           "ARENA starts a renderer laid out for it");
                     f.rssi_pct = 60; compare(controller.hud_data(now));
                     check(worker.changed_regions() == 0 && reference.changed_regions() == 0, "A reading ARENA does not show draws nothing");
-                    model.backend.vrx.mcs = 5; compare(controller.hud_data(now));
+                    model.backend.vrx.mcs = 5; controller.tick(now); compare(controller.hud_data(now));
                     const auto d = worker.damage(1);
                     check(worker.changed_regions() == 1u << 1 && reference.changed_regions() == 1u << 1 && d == reference.damage(1) &&
                           !d.empty() && d.height < worker.layout().regions[1].height / 2,

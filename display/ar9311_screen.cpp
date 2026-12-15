@@ -23,7 +23,6 @@
 #include <drm_fourcc.h>
 #include <drm_mode.h>
 #include <fcntl.h>
-#include <deque>
 #include <map>
 #include <mutex>
 #include <poll.h>
@@ -303,25 +302,11 @@ class Ar9311Screen final : public PlaneScreen {
         return ratio > 1 ? src + ":" + std::to_string(ratio) : src;
     }
     std::string source_, pending_source_;  // pending_source_ under mutex_
-    // In order: while pictures come within kNearUs of the deadline (either
-    // side), jitter puts two in one refresh and none in the next - newest
-    // first loses one and repeats one. Held here instead and shown oldest
-    // first, one a refresh (at most two waiting: one refresh more latency),
-    // until the phase has been clear of the deadline for kClearS seconds.
-    static constexpr double kNearUs = 2500;
-    static constexpr unsigned kClearS = 10;
-    std::deque<std::shared_ptr<DecodedUnit>> held_;  // under mutex_
-    std::atomic<bool> in_order_{false};
-    unsigned in_order_clear_s_ = 0, in_order_s_ = 0;
-    std::atomic<unsigned> held_dropped_{0};
-    void set_in_order(bool on) {
-        if (on == in_order_) return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        in_order_ = on;
-        held_.clear();
-        printf("screen lock: %s\n", on ? "pictures near the deadline - shown in order, one a refresh"
-                                       : "pictures clear of the deadline - newest first again");
-    }
+    // Each commit takes the newest picture decoded, always. (Pictures held
+    // and shown oldest first near the deadline, as here until 2026-12-14,
+    // stayed on once locked - FOLLOW's spread puts a picture within 2.5 ms
+    // of the deadline most seconds - and kept one picture waiting behind
+    // the one shown: a whole refresh more, every picture.)
     std::vector<uint64_t> ready_us_;  // under mutex_
     // DISPLAY > Refresh Sync (display/sync_verified.hpp), as on the VRX Pro:
     // FOLLOW is the trim below - the screen follows the camera by its clock -
@@ -718,7 +703,6 @@ class Ar9311Screen final : public PlaneScreen {
         }
         // 1:1 (e.g. 60->60) or 2:1 (e.g. 120->60), with enough pictures to go by.
         if (ready.size() < 30) {
-            set_in_order(false);
             trim_in_step_ = false;
             trim_why_ = "waiting for the camera's pictures";
             return;
@@ -726,7 +710,6 @@ class Ar9311Screen final : public PlaneScreen {
         const double interval = double(ready.back() - ready.front()) / double(ready.size() - 1);
         const int ratio = (interval > 0) ? int(std::lround(refresh_us_ / interval)) : 0;
         if ((ratio != 1 && ratio != 2) || std::fabs(interval * ratio / refresh_us_ - 1) > 0.03) {
-            set_in_order(false);
             trim_in_step_ = false;
             trim_why_ = "the refresh is not the camera's rate or twice it";
             return;
@@ -781,22 +764,8 @@ class Ar9311Screen final : public PlaneScreen {
             if (median < 0) median += period;
         }
         // Late: ready past the deadline the slack's median aims at.
-        unsigned near = 0;
-        for (const double x : slacks) {
+        for (const double x : slacks)
             if (std::fabs(x - median) > period / 2) ++lock_late_;
-            if (ratio == 1 && (x < kNearUs || x > P - kNearUs)) ++near;
-        }
-        if (ratio == 1) {
-            if (near) {
-                in_order_clear_s_ = 0;
-                set_in_order(true);
-            } else if (in_order_ && ++in_order_clear_s_ >= kClearS) {
-                set_in_order(false);
-            }
-            if (in_order_) ++in_order_s_;
-        } else {
-            set_in_order(false);
-        }
         // Held where it is unless FOLLOW runs (OFF; LEAD moves the camera).
         const bool lock_off = access("/tmp/kestrel-screenlock-off", F_OK) == 0 ||
                               sync_run_.load(std::memory_order_relaxed) != display::sync_verified::kFollow;
@@ -815,11 +784,11 @@ class Ar9311Screen final : public PlaneScreen {
             lock_log_us_ = now + 5000000;
             std::sort(lock_slacks_.begin(), lock_slacks_.end());
             const auto at = [&](double q) { return lock_slacks_[size_t(q * double(lock_slacks_.size() - 1))]; };
-            printf("screen lock [%d:1%s]: slack min %.0f p01 %.0f p05 %.0f p50 %.0f p95 %.0f us (target %.0f), trim %+.1f ppm, camera %+.1f ppm%s, refresh %.2f us, off-median %u, late flips %u, replaced %u, in order %us (held dropped %u)\n",
+            printf("screen lock [%d:1%s]: slack min %.0f p01 %.0f p05 %.0f p50 %.0f p95 %.0f us (target %.0f), trim %+.1f ppm, camera %+.1f ppm%s, refresh %.2f us, off-median %u, late flips %u, replaced %u\n",
                    ratio, lock_off ? " OFF" : "",
                    lock_slacks_.front(), at(0.01), at(0.05), at(0.5), at(0.95), clock_lock_.target_us(), ppm,
                    clock_lock_.base_ppm(), clock_lock_.estimated() ? "" : " (not yet)", P, lock_late_,
-                   lock_missed_vblanks_, lock_replaced_.load(), in_order_s_, held_dropped_.load());
+                   lock_missed_vblanks_, lock_replaced_.load());
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 lock_view_.on = true;
@@ -831,11 +800,10 @@ class Ar9311Screen final : public PlaneScreen {
                 lock_view_.refresh_us = float(P);
                 lock_view_.late = lock_late_;
                 lock_view_.late_flips = lock_missed_vblanks_;
-                lock_view_.replaced = lock_replaced_.exchange(0) + held_dropped_.exchange(0);
+                lock_view_.replaced = lock_replaced_.exchange(0);
                 lock_view_.stamp_us = now;
             }
             lock_missed_vblanks_ = 0;
-            in_order_s_ = 0;
             lock_slacks_.clear();
             lock_late_ = 0;
         }
@@ -1151,11 +1119,7 @@ class Ar9311Screen final : public PlaneScreen {
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (latest_ && !latest_taken_ && !in_order_) { ++lock_replaced_; ++skipped_since_shown_; }
-            if (in_order_) {
-                held_.push_back(frame);
-                while (held_.size() > 2) { held_.pop_front(); ++held_dropped_; ++skipped_since_shown_; }
-            }
+            if (latest_ && !latest_taken_) { ++lock_replaced_; ++skipped_since_shown_; }
             const uint64_t air_cap_us = frame->slices ? frame->slices->air_cap_us : 0;
             latest_ = std::move(frame);
             latest_taken_ = false;
@@ -1186,7 +1150,6 @@ class Ar9311Screen final : public PlaneScreen {
     void request_flush() override {
         std::unique_lock<std::mutex> lock(mutex_);
         latest_.reset();
-        held_.clear();
         wake_.notify_all();
         wake_.wait(lock, [this] { return done_ || !video_active_; });
     }
@@ -1308,8 +1271,7 @@ class Ar9311Screen final : public PlaneScreen {
                 std::shared_ptr<DecodedUnit> frame;
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
-                    // In order: the oldest held picture, else nothing new.
-                    frame = !in_order_ ? latest_ : held_.empty() ? showing.frame : held_.front();
+                    frame = latest_;   // the newest picture, always
                     if (!hold_video_ && frame && frame->dec_end_ts && clock_us() - frame->dec_end_ts > 2000000)
                         frame.reset();
                     next_ui = active_ui;
@@ -1324,7 +1286,6 @@ class Ar9311Screen final : public PlaneScreen {
                         }
                     }
                     if (frame && frame == latest_) latest_taken_ = true;  // committed now
-                    if (in_order_ && !held_.empty() && frame == held_.front()) held_.pop_front();
                     for (int i = 0; i < 3; ++i)
                         if (slots_[i] == Slot::Ready) {
                             next_ui = i;
@@ -1454,7 +1415,6 @@ class Ar9311Screen final : public PlaneScreen {
             done_ = true;
             video_active_ = false;
             latest_.reset();
-            held_.clear();
         }
         wake_.notify_all();
         printf("display: video updates=%llu UI updates=%llu hardware composition\n",

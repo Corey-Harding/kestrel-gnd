@@ -54,7 +54,8 @@ void Controller::arena_panels(HudData& data, uint64_t now) const {
     in.connected = linked_us_ && now >= linked_us_ && now - linked_us_ < arena::kBadgeHoldUs;
     in.rx_mcs = h.mcs;
     in.quality = h.quality;
-    in.have_snr = in.have_gains = in.have_fec = in.have_rate = h.any;
+    in.have_snr = in.have_gains = in.have_fec = h.radio;
+    in.have_rate = h.any;
     in.snr = h.snr; in.gains_cur = h.gains_cur; in.gains_max = h.gains_max; in.fec_error = h.fec_error;
     in.power = h.any ? vtx_power_text(h.air_power_mw, h.air_live_dbm, h.standby) : std::string();
     in.standby = h.any && h.standby;

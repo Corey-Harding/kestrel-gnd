@@ -56,7 +56,7 @@ private:
     // keeps showing them after a loss as the VRX Pro's does (its link_copy);
     // BackendState::link clears them with the link.
     struct ArenaHeld {
-        bool any = false, standby = false;
+        bool any = false, radio = false, standby = false;
         int mcs = -1, gains_cur = 0, gains_max = 0, bw_step = -1, freq_mhz = 0, air_power_mw = 0, air_live_dbm = 0;
         float snr = 0, fec_error = 0, rx_mbps = 0, quality = 0;
     } arena_held_;

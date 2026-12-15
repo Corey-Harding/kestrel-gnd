@@ -93,12 +93,17 @@ void Controller::tick(uint64_t now) {
         const auto& link = m.backend.link;
         link_quality_ = quality_average_.update(linked,
             linked ? arena::link_quality(arena::rung(m.backend.vrx.mcs), link.snr_db, link.fec_error) : 0.0f);
-        if (linked) {
-            auto& h = arena_held_;
+        // ARENA's readings as they last were: the link's own while the video
+        // link is up, the radio's (SNR, gains, FEC) once its status is valid too.
+        auto& h = arena_held_;
+        if (m.backend.vrx.link_valid(now)) {
             h.any = true; h.mcs = m.backend.vrx.mcs; h.freq_mhz = m.backend.vrx.frequency_mhz;
-            h.snr = link.snr_db; h.fec_error = link.fec_error; h.gains_cur = link.gains_cur; h.gains_max = link.gains_max;
             h.rx_mbps = link.link_mbps; h.bw_step = link.bandwidth_step; h.quality = link_quality_;
             h.air_power_mw = link.air_power_mw; h.air_live_dbm = link.air_live_dbm; h.standby = link.standby;
+        }
+        if (linked) {
+            h.radio = true;
+            h.snr = link.snr_db; h.fec_error = link.fec_error; h.gains_cur = link.gains_cur; h.gains_max = link.gains_max;
         }
     }
     {
