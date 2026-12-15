@@ -10,5 +10,8 @@ namespace gnd { class Radio; }
 
 // What BIND opens the pairing window of; before the threads start.
 void input_set_radio(gnd::Radio* r);
+// The channel a radio's keys come in on (platform/rc_buttons.hpp), 1-16,
+// 0 for none; before the threads start.
+void input_set_rc_buttons(int channel);
 void* vrx_button_thread_func(void* osd);
 void* kb_thread_func(void* osd);

@@ -166,8 +166,8 @@ Options options(int argc, char **argv) {
     o.link.decode_enabled = true;
     o.link.stream_decode = false;
     o.link.replay_stock_rf = 0;
-    o.link.tx_power_dbm = gnd::uplink_dbm(o.link.uplink, 25);
-    o.link.tx_power_mw = o.link.tx_power_want_mw = 25;
+    o.link.tx_power_dbm = gnd::uplink_dbm(o.link.uplink, kArPwrDefaultMw);
+    o.link.tx_power_mw = o.link.tx_power_want_mw = kArPwrDefaultMw;
     o.link.mode_w = 1920;
     o.link.mode_h = 1080;
     o.link.mode_fps = 60;

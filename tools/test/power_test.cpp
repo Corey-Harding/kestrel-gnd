@@ -84,6 +84,12 @@ int main() {
     for (const auto &l : kArPwrLevels) CHECK(ar_pwr_wire(l.mw) == (l.mw == 26 ? 25 : l.mw));
     CHECK(ar_pwr_fit(AR_AIR_P1, 26, true) == 26 && ar_pwr_fit(AR_AIR_P1, 26) == 25);   // stock's list has no 25 AUTO
 
+    // The default: 25 mW AUTO, sent as 25; a value no level matches is 25 held.
+    CHECK(kArPwrDefaultMw == 26 && ar_pwr_is_auto(kArPwrDefaultMw) && ar_pwr_top(kArPwrDefaultMw) == 25);
+    CHECK(ar_pwr_wire(kArPwrDefaultMw) == 25);
+    CHECK(ar_pwr_fit(AR_AIR_LITE_PLUS, kArPwrDefaultMw, 1) == 26 && ar_pwr_fit(AR_AIR_LITE_PLUS, kArPwrDefaultMw) == 25);
+    CHECK(kArPwrLevels[ar_pwr_index(24)].mw == 25 && !kArPwrLevels[ar_pwr_index(24)].automode);
+
     // Round trip of the two rows over one value.
     int v = 316;
     v = ar_pwr_pick(AR_AIR_LITE_PLUS, true, true, ar_pwr_top(v));     // FIXED -> AUTO

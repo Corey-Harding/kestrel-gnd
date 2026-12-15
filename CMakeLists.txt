@@ -186,7 +186,7 @@ kestrel_module(display FOLDERS display DEPS hal
 # what the boxes with KMS and GLES share.
 kestrel_module(platform FOLDERS platform DEPS hal bsp render display system
     SOURCES platform/caps.cpp platform/kms_gles.cpp platform/gles_hud_layer.cpp platform/supply.cpp platform/temperature.cpp platform/pwm_beeper.cpp platform/box_beeper.cpp ${KESTREL_PLATFORM_SRC}
-            ${KESTREL_PANEL_SRC}
+            ${KESTREL_PANEL_SRC} platform/rc_buttons.cpp
     LIBS ${GFX_LIBRARIES} ${DRM_LIBRARIES} ${CAIRO_LIBRARIES})
 kestrel_module(dvr FOLDERS dvr DEPS platform system
     SOURCES dvr/camera_track.cpp dvr/h264_cfr.cpp dvr/hevc_repair.cpp dvr/dvr.cpp dvr/dvr_sink.cpp dvr/writer.cpp dvr/mp4.cpp
@@ -315,6 +315,7 @@ if(KESTREL_TESTS)
     kestrel_test(hal_test hal)
     kestrel_test(canvas_test render)
     kestrel_test(platform_test platform)
+    kestrel_test(rc_buttons_test)   # platform/rc_buttons.hpp's frames and levels: header only
     kestrel_test(battery_alarm_test)
     kestrel_test(air_clock_test radio)
     kestrel_test(display_lock_test)

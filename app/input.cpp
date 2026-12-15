@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "app/signals.hpp"
@@ -17,6 +18,7 @@
 #include "dvr/dvr.hpp"
 #include "hud/osd.hpp"
 #include "platform/native_panel.hpp"
+#include "platform/rc_buttons.hpp"
 #include "ui/clock.hpp"
 #include "ui/keys.hpp"
 #include "ui/model.hpp"
@@ -31,6 +33,12 @@ static gnd::Radio* g_radio = nullptr;
 
 void input_set_radio(gnd::Radio* r) { g_radio = r; }
 
+// The channel a radio's keys come in on (app::setting::rc_buttons_channel),
+// set before the threads start; 0 is none.
+static int g_rc_buttons_channel = 0;
+
+void input_set_rc_buttons(int channel) { g_rc_buttons_channel = channel; }
+
 // The box's front panel (platform/native_panel.hpp), owned by the front
 // buttons' thread: its keys, and its beeper - the keys click, REC clicks (or
 // sounds a failure when a recording would not start), and the pairing window
@@ -38,10 +46,16 @@ void input_set_radio(gnd::Radio* r) { g_radio = r; }
 // box without them (the PC) has no keys and plays nothing.
 namespace {
 
+// The radio's keys, while the button thread has them: the beeps go to it too,
+// as haptics (platform/rc_buttons.hpp). Only that thread beeps.
+static platform::RcButtonSource* g_radio_haptics = nullptr;
+
 // A sound of kind (ui/beeps.hpp), where ALERTS has it on; with no OSD
-// (--no-osd), as the defaults have them.
+// (--no-osd), as the defaults have them. The radio buzzes for it too.
 void beep(platform::NativePanel& panel, OSD* osd, int kind, platform::PanelTone tone = platform::PanelTone::Click) {
-	if (osd ? osd->beep_on(kind) : kestrel_ui::beep_on(kestrel_ui::kBeepDefault, kind)) panel.beep(tone);
+	if (!(osd ? osd->beep_on(kind) : kestrel_ui::beep_on(kestrel_ui::kBeepDefault, kind))) return;
+	panel.beep(tone);
+	if (g_radio_haptics) g_radio_haptics->buzz(int(tone));
 }
 
 // REC: one beep as a recording starts, two as it ends, the failure tone when
@@ -67,11 +81,45 @@ void toggle_recording(platform::NativePanel& panel, const char* who, OSD* osd) {
 //   link (BIND)          opens the radio's pairing window, menu or not
 // Each press clicks on the beeper; a held direction's repeats do not. The
 // low-battery alarm plays on it too.
+//
+// A radio's keys (platform/rc_buttons.hpp: PPM, CRSF or SBUS on the box's RX pin)
+// are the same keys, taken the same way: a second panel. Its beeps go back to
+// the radio as haptics.
 void* vrx_button_thread_func(void* arg) {
 	OSD* osd = (OSD*)arg;
 	SchedulingHelper::set_thread_params_max_realtime("VRX_BTN", 10);
 	const std::unique_ptr<platform::NativePanel> panel = platform::make_native_panel();
 	if (osd) osd->set_has_beeper(panel->has_buzzer());   // ALERTS' sounds
+	const bsp::RemotePort& rp = bsp::board().remote;
+	platform::RcButtonSource rc_buttons(
+	    {rp.uart, rp.uart_device, rp.uart_driver, rp.gpiochip, rp.gpio_line, rp.gpio_tx_line}, g_rc_buttons_channel);
+	g_radio_haptics = &rc_buttons;
+	printf("rc buttons: %s\n", rc_buttons.describe().c_str());
+	fflush(stdout);
+	auto handle = [&](const platform::PanelEvent& e, const char* who) {
+		if (std::strcmp(who, "radio") == 0) {   // the radio's keys are rare: each one in the log
+			printf("radio: key %s\n", bsp::ascent_panel::name(e.key));
+			fflush(stdout);
+		}
+		if (e.key == platform::PanelKey::Rec) {
+			if (!e.repeat) toggle_recording(*panel, who, osd);
+			return;
+		}
+		if (e.key == platform::PanelKey::Link || e.key == platform::PanelKey::Upgrade) {
+			// Binding is not a menu action: it has to work with the menu
+			// shut, which is the state anyone reaching for this button is in.
+			printf("%s: bind -> requesting bind\n", who);
+			fflush(stdout);
+			if (g_radio) g_radio->bind();
+			beep(*panel, osd, kestrel_ui::kBeepKeys);
+			if (osd) osd->signal_render(prof::kWakeInput);
+			return;
+		}
+		kestrel_ui::Key key;
+		if (!kestrel_ui::parse_key(bsp::ascent_panel::name(e.key), key)) return;
+		if (!e.repeat) beep(*panel, osd, kestrel_ui::kBeepKeys);
+		if (osd) osd->handle_key(key);   // no OSD (--no-osd): only REC and BIND
+	};
 	int bind_heard = -1;   // the bind state the beeper last followed
 	uint32_t radio_version = 0;
 	int alarm_tick = 0;
@@ -104,33 +152,20 @@ void* vrx_button_thread_func(void* arg) {
 			else if (tone == 1) beep(*panel, osd, kestrel_ui::kBeepBatteries, platform::PanelTone::Warning);
 		}
 		// Calibrate Screen's beeps: always, whatever ALERTS says - they are
-		// how a screen gone black is answered.
+		// how a screen gone black is answered, so the radio buzzes them too.
 		if (osd) {
 			const int t = osd->take_cal_tone();
-			if (t >= 0) panel->beep((platform::PanelTone)t);
-		}
-		for (const platform::PanelEvent& e : panel->take()) {
-			if (e.key == platform::PanelKey::Rec) {
-				if (!e.repeat) toggle_recording(*panel, "panel", osd);
-				continue;
+			if (t >= 0) {
+				panel->beep((platform::PanelTone)t);
+				if (g_radio_haptics) g_radio_haptics->buzz(t);
 			}
-			if (e.key == platform::PanelKey::Link || e.key == platform::PanelKey::Upgrade) {
-				// Binding is not a menu action: it has to work with the menu
-				// shut, which is the state anyone reaching for this button is in.
-				printf("panel: bind -> requesting bind\n");
-				fflush(stdout);
-				if (g_radio) g_radio->bind();
-				beep(*panel, osd, kestrel_ui::kBeepKeys);
-				if (osd) osd->signal_render(prof::kWakeInput);
-				continue;
-			}
-			kestrel_ui::Key key;
-			if (!kestrel_ui::parse_key(bsp::ascent_panel::name(e.key), key)) continue;
-			if (!e.repeat) beep(*panel, osd, kestrel_ui::kBeepKeys);
-			if (osd) osd->handle_key(key);   // no OSD (--no-osd): only REC and BIND
 		}
+		for (const platform::PanelEvent& e : panel->take()) handle(e, "panel");
+		if (rc_buttons.available())
+			for (const platform::PanelEvent& e : rc_buttons.take(get_time_ms())) handle(e, "radio");
 		usleep(20000);   // 50 Hz, as the debouncing takes it (and stock polls)
 	}
+	g_radio_haptics = nullptr;   // rc_buttons goes with this frame
 	return nullptr;
 }
 

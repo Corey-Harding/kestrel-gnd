@@ -52,6 +52,13 @@ static const Board kVrxPro = {
     { { "fe6e0020.pwm", 0, 250000, 50, 0 },
       { "/sys/bus/iio/devices/iio:device0/in_voltage2_raw", 1800, 1024 }, 300, 450,
       { "fe700010.pwm", 0, 250000, 50, 0 } },
+    // uart0 (GPIO0_C0 RX, GPIO0_C1 TX), the one UART the tree enables
+    // besides uart2, the console (ttyFIQ0): the port stock's VRX-UART
+    // feature opens as /dev/ttyS0. A radio's keys come in on its RX: CRSF or
+    // SBUS through the UART, PPM timed on the same pin as GPIO0_C0
+    // (gpiochip0, the GPIO0 bank at fdd60000, line 16).
+    // TX, GPIO0_C1 (line 17), sends the radio its haptics.
+    { "/dev/ttyS0", "fdd50000.serial", "dw-apb-uart", "/dev/gpiochip0", 16, 17 },
 };
 
 const Board &vrx_pro() { return kVrxPro; }

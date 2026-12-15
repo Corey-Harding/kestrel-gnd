@@ -57,14 +57,16 @@ static const ar_pwr_level kArPwrLevels[] = {
 static const int kArPwrCount = (int)(sizeof(kArPwrLevels) / sizeof(kArPwrLevels[0]));
 
 // An air unit's TX power until it is given one (tx_power_mw, and each air
-// unit's own sky_<MAC>_tx_power_mw): the lowest level, held. Stock starts at
-// 500mW AUTO; the goggle's own uplink follows the same setting.
-static const int kArPwrDefaultMw = 25;
+// unit's own sky_<MAC>_tx_power_mw): the lowest level in AUTO mode, so the
+// menu opens on AUTO and raising the level is all it takes. On the wire it is
+// 25 (ar_pwr_wire), as a held 25 mW; an air unit not offered 25 mW AUTO gets
+// 25 mW (ar_pwr_fit). Stock starts at 500mW AUTO; the goggle's own uplink
+// follows the same setting.
+static const int kArPwrDefaultMw = 26;
 
 static inline int ar_pwr_index(int mw) {
     for (int i = 0; i < kArPwrCount; i++) if (kArPwrLevels[i].mw == mw) return i;
-    for (int i = 0; i < kArPwrCount; i++) if (kArPwrLevels[i].mw == kArPwrDefaultMw) return i;
-    return 0;   // a value no level matches: the default
+    return 0;   // a value no level matches: the lowest level, held
 }
 
 // What an air unit is offered, by the project number it reports (0: not yet).

@@ -11,6 +11,7 @@
 #include "app/input.hpp"
 #include "app/options.hpp"
 #include "app/signals.hpp"
+#include "app/settings.hpp"
 #include "app/wiring.hpp"
 #include "base/ltrace.hpp"
 #include "base/restart.hpp"
@@ -140,6 +141,7 @@ int main(int argc, char **argv)
 	                       radio_model.air_unit(), radio_model.fc(), radio_model.radio(),
 	                       radio_model.timing()};
 	input_set_radio(&radio_model.radio());
+	input_set_rc_buttons(g_settings.get(app::setting::rc_buttons_channel));
 
 	std::shared_ptr<OSD> osd;
 	std::shared_ptr<display::Presenter> renderer;

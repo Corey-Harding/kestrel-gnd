@@ -99,6 +99,17 @@ struct Radio {
     int default_max_bw_mhz = 40;
 };
 
+// A radio's key input (platform/rc_buttons.hpp): one pin, read either by its
+// UART or as a GPIO.
+struct RemotePort {
+    const char *uart;          // its tty, e.g. /dev/ttyS0
+    const char *uart_device;   // the UART's platform device, rebound to give it the pin back
+    const char *uart_driver;   // and that device's driver, in /sys/bus/platform/drivers
+    const char *gpiochip;      // the pin as a GPIO: its chip
+    int gpio_line;             // and its line on that chip
+    int gpio_tx_line;          // the TX pin's line, for haptics back to the radio; -1 for none
+};
+
 struct Board {
     const char *name;
     AdcLadder   buttons;        // front panel
@@ -112,6 +123,10 @@ struct Board {
     // a unit without the hwmon device or the PWM controller has none.
     SupplyHwmon supply_hwmon[2];
     Beeper      beeper;
+    // The pin a radio's keys come in on (platform/rc_buttons.hpp): its UART,
+    // for CRSF or SBUS, and the same pin as a GPIO, to time PPM's edges.
+    // All null where the box has none.
+    RemotePort  remote;
 };
 
 // Counts on `adc` to millivolts at the pin.
