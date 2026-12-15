@@ -145,6 +145,14 @@ std::vector<Scene> make() {
         v.push_back(s);
     }
     {
+        // A P1 Air in 720p100, saying each mode's field of view (fov=):
+        // Video Mode, the tab's first row, reads "720p100 (67%)".
+        Scene s = linked("menu_video_fov", "Menu: AIR UNIT > VIDEO, a P1 Air in 720p100 with its field of view");
+        s.menu_tab = 0;
+        s.p1_fov = true;
+        v.push_back(s);
+    }
+    {
         // The picker, before a tab: the picked blade's name in the accent.
         Scene s = linked("menu_pick_ground", "Menu: the picker, GOGGLE picked");
         s.menu_pick = 0;

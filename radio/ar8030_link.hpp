@@ -595,6 +595,9 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
         // lists the modes it runs, and those of sky::kFpvModes it lists.
         std::atomic<bool> air_modes_said_{false};
         std::atomic<uint32_t> air_modes_{0};
+        // Its info's fov= (UnitState::mode_fov), as last said; link thread only.
+        uint8_t air_fov_[32] = {};
+        bool air_fov_said_ = false;
         // The mode stored for this air unit, if it lacks it: the default asked
         // for, or where its info lists its modes, one of them
         // (sky::fallback_mode_index). Bits said in the info only once it has come.

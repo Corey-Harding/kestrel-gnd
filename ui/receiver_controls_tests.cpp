@@ -99,6 +99,15 @@ int main() {
             check(offered()=="720p90 1080p60 " && state.controls.at("Video Mode").enabled,
                   "Video Mode offers a P1 Air its two modes");
             check(refused(0) && refused(2) && refused(6),"A P1 Air is not asked for 720p60, 720p100 or 1080p100");
+            // With its faster clock 720p100 too, and each mode's field of view
+            // where it says it (fov=): the 720p modes are its centre 1280 columns.
+            unit.value.video_modes=1u<<1|1u<<2|1u<<5; unit.value.mode_fov[1]=67; unit.value.mode_fov[2]=67;
+            unit.value.mode_fov[5]=100; changed();
+            check(offered()=="720p90 (67%) 720p100 (67%) 1080p60 (100%) ",
+                  "Video Mode names each mode's field of view where the air unit says it");
+            std::memset(unit.value.mode_fov,0,sizeof(unit.value.mode_fov));
+            unit.value.video_modes=1u<<1|1u<<5; changed();
+            check(offered()=="720p90 1080p60 ","Video Mode names no field of view where none is said");
             // A P1 Air whose sensor driver has no 720p modes: 1080p60 alone,
             // named, with nothing to pick.
             unit.value.video_modes=1u<<5; unit.value.features=0; changed();

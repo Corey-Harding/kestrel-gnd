@@ -34,6 +34,17 @@ int main() {
     CHECK(sky::modes_of("2560x1440@30,junk,,1920x1080@60") == bit("1080p60"));
     CHECK(sky::modes_of("1920x1080@60:60") == bit("1080p60"));
     CHECK(sky::modes_of("") == 0);
+    // Fields of view (fov=): by the size and rate asked for, as the list.
+    {
+        const auto f = sky::fov_of("1920x1080@60:100,1280x720@90:67,1280x720@120:67,1536x864@120:97");
+        CHECK((int)f.size() == sky::kFpvModeCount);
+        CHECK(f[index_of("1080p60")] == 100 && f[index_of("720p90")] == 67 && f[index_of("720p100")] == 67 &&
+              f[index_of("864p120")] == 97 && f[index_of("1080p100")] == 0 && f[index_of("720p60")] == 0);
+        // Not a percentage, not a mode, no figure: left out.
+        const auto g = sky::fov_of("1920x1080@60:0,1280x720@60:101,1280x720@90,junk,2560x1440@30:50,1920x1080@120:80");
+        for (int i = 0; i < sky::kFpvModeCount; i++) CHECK(g[i] == (i == index_of("1080p100") ? 80 : 0));
+        CHECK(sky::fov_of("").size() == (size_t)sky::kFpvModeCount);
+    }
     // 720p90 is asked for at 90, on the wire as in the list.
     const int m90 = index_of("720p90");
     CHECK(m90 >= 0 && sky::kFpvModes[m90].w == 1280 && sky::kFpvModes[m90].h == 720 &&

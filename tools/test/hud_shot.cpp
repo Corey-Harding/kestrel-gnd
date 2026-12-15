@@ -436,6 +436,10 @@ int main(int argc, char** argv) {
                 r.air.vtx_temp_valid = known;
                 r.air.vtx_cpu_c = 55.0f;
                 r.air.low_power = s.standby;
+                if (!was || was->p1_fov != s.p1_fov) {
+                    sim_p1_fov(r.camera.s, r.air, s.p1_fov);
+                    r.camera.publish();
+                }
                 r.video_on = up;
                 r.lat_ms = s.latency_ms;
                 r.strips = s.strips;

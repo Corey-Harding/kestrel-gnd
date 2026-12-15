@@ -4,6 +4,7 @@
 #include "base/camera_lead.hpp"
 #include "radio/ar8030_link_detail.hpp"
 #include <poll.h>
+#include <cstring>
 #include "system/air/encoder.hpp"
 
 using namespace radio;
@@ -65,10 +66,13 @@ void Ar8030Link::clear_air_info() {
         air_cam_ = air::kCamAll;
         model_.update_unit([&](air::UnitState &a) { a.cam_settings = air::kCamAll; });
     }
-    if (air_modes_said_ || air_modes_) {
+    if (air_modes_said_ || air_modes_ || air_fov_said_) {
         air_modes_said_ = false;
         air_modes_ = 0;
-        model_.update_unit([&](air::UnitState &a) { a.modes_said = false; a.video_modes = 0; });
+        air_fov_said_ = false;
+        model_.update_unit([&](air::UnitState &a) {
+            a.modes_said = false; a.video_modes = 0; std::memset(a.mode_fov, 0, sizeof(a.mode_fov));
+        });
     }
     publish_air_info();
 }
@@ -1111,6 +1115,21 @@ void Ar8030Link::note_air_info(const uint8_t *pl, size_t n) {
             model_.update_unit([&](air::UnitState &a) { a.modes_said = said; a.video_modes = modes; });
             printf("ar8030: the air unit's video modes: %s\n",
                    said ? list.c_str() : "those its features give");
+        }
+    }
+    // Each mode's field of view (fov=): the Video Mode row shows it by the name.
+    {
+        std::string list;
+        for (const auto &e : kv)
+            if (e.first == "fov") list = e.second;
+        const std::vector<uint8_t> fov = sky::fov_of(list);
+        uint8_t now[32] = {};
+        for (size_t i = 0; i < fov.size() && i < sizeof(now); i++) now[i] = fov[i];
+        if (std::memcmp(now, air_fov_, sizeof(now))) {
+            std::memcpy(air_fov_, now, sizeof(now));
+            air_fov_said_ = !list.empty();
+            model_.update_unit([&](air::UnitState &a) { std::memcpy(a.mode_fov, now, sizeof(now)); });
+            if (!list.empty()) printf("ar8030: the air unit's fields of view: %s\n", list.c_str());
         }
     }
     // The modes it says it has beyond its header's bits (864p144): the Video

@@ -80,6 +80,9 @@ struct Scene {
     // (0 GROUND UNIT, 1 AIR UNIT), no tab opened.
     int menu_pick = -1;    // a step setting it back to -1: BACK, the picker closed
     bool standby = false;  // the air unit radiating at standby power (STANDBY on the right blade)
+    // A P1 Air in 720p100 (its info's modes= and fov=): Video Mode reads
+    // "720p100 (67%)", the list's modes as sky::kFpvModes.
+    bool p1_fov = false;
     // The radio's own readings (HUD Style ARENA).
     int gains_cur = 3, gains_max = 7;
     float fec_error = 0.04f;

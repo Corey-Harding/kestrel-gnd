@@ -115,7 +115,11 @@ void ReceiverControls::update(BackendState& state, uint64_t now) {
         const auto& v = video_modes_[i];
         const bool runs = air::video_mode_offered(u.modes_said, u.video_modes, u.features, i, v.need);
         offered += runs;
-        if (runs || i == c.video_mode) modes.push_back({i, v.name});
+        // Its field of view by the name, where the air unit says it (fov=):
+        // "720p100 (67%)" - the P1's 720p is its sensor's centre 1280 columns.
+        const int fov = i < 32 ? u.mode_fov[i] : 0;
+        if (runs || i == c.video_mode)
+            modes.push_back({i, fov > 0 ? v.name + " (" + std::to_string(fov) + "%)" : v.name});
     }
     // A list of one (a P1 Air whose sensor driver has no 720p modes) is a
     // reading: nothing else to pick.

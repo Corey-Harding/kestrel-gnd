@@ -45,6 +45,20 @@ uint32_t modes_of(const std::string& list) {
     return m;
 }
 
+std::vector<uint8_t> fov_of(const std::string& list) {
+    std::vector<uint8_t> fov(kFpvModeCount, 0);
+    for (size_t p = 0; p < list.size();) {
+        size_t c = list.find(',', p);
+        if (c == std::string::npos) c = list.size();
+        unsigned w = 0, h = 0, fps = 0, pct = 0;
+        if (sscanf(list.substr(p, c - p).c_str(), "%ux%u@%u:%u", &w, &h, &fps, &pct) == 4 && pct >= 1 && pct <= 100)
+            for (int i = 0; i < kFpvModeCount; i++)
+                if (kFpvModes[i].w == w && kFpvModes[i].h == h && kFpvModes[i].fps == fps) fov[i] = (uint8_t)pct;
+        p = c + 1;
+    }
+    return fov;
+}
+
 int fallback_mode_index(uint32_t modes, unsigned w, unsigned h) {
     for (int i = kFpvModeCount - 1; i >= 0; i--)
         if ((modes >> i & 1) && kFpvModes[i].w == w && kFpvModes[i].h == h) return i;

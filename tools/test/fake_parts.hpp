@@ -3,6 +3,8 @@
 // radio (tools/test/hud_shot.cpp, ui_lvgl/ui_shot.cpp): each holds the state
 // it is given and wakes its watcher, and numbers what it is asked without
 // carrying it out. All on one thread.
+#include <cstring>
+
 #include "base/bus.hpp"
 #include "system/air/camera.hpp"
 #include "system/air/encoder.hpp"
@@ -32,6 +34,17 @@ protected:
     uint32_t v_ = 0;
     bus::Waker* w_ = nullptr;
 };
+// The UI simulator's P1 Air in 720p100 (sim::Scene::p1_fov), or not: its
+// modes and fields of view by sky::kFpvModes' indices (720p90 1, 720p100 2,
+// 1080p60 5) - the same on both engines' tools.
+inline void sim_p1_fov(air::CameraState& c, air::UnitState& u, bool on) {
+    u.modes_said = on;
+    u.video_modes = on ? (1u << 1 | 1u << 2 | 1u << 5) : 0;
+    std::memset(u.mode_fov, 0, sizeof(u.mode_fov));
+    if (on) { u.mode_fov[1] = 67; u.mode_fov[2] = 67; u.mode_fov[5] = 100; }
+    c.mode_n = on ? 1 : 0;
+    c.video_mode = on ? 2 : -1;
+}
 struct FakeCamera : Fake<air::Camera> {
     Ticket set(air::CameraField, int v) override { return ask(v); }
     Ticket set_mode(int i) override { return ask(i); }

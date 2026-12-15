@@ -329,7 +329,7 @@ std::vector<MenuRow> system_rows(int zone, const SystemCaps& caps, const UiPrefe
 
 std::vector<MenuRow> video_rows(const VideoCaps& caps) {
     std::vector<MenuRow> rows;
-    rows.push_back(external("Video Mode", "Video Mode", "The picture the air unit sends: its size and rate."));
+    rows.push_back(external("Video Mode", "Video Mode", "The picture the air unit sends: its size, its rate and, in brackets, its field of view: how much of the camera's width it shows."));
     rows.push_back(external("Max Bitrate", "Max Bitrate",
         "Cap on the video bitrate. AUTO follows the link. A cap below it gives a steadier picture and less time "
         "on the air per frame. fpvOS air units only."));
