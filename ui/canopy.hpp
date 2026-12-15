@@ -309,8 +309,8 @@ inline int recording_label(char* out, size_t n, unsigned seconds) {
     return std::snprintf(out, n, "REC %u:%02u", seconds / 60, seconds % 60);
 }
 // The video link warning's screen-edge glow: it fades in fast and out slowly
-// (a, 0..1, towards target), and red breathes so it cannot be mistaken for a
-// tint in the footage. dt is the time since the last frame, seconds. At rest
+// (a, 0..1, towards target), and breathes, amber and red alike, so it cannot
+// be mistaken for a tint in the footage. dt is the time since the last frame, seconds. At rest
 // (fully off or fully on) a HUD draws seldom, so that time is no measure of
 // the fade: it starts with one animation frame, not a 100 ms jump.
 constexpr float kEdgeInS = 0.15f, kEdgeOutS = 0.60f;
@@ -335,7 +335,7 @@ inline float ease_to(float v, float target, float tau, float dt) {
     v += (target - v) * (1.0f - std::exp(-dt / tau));
     return std::fabs(target - v) < 0.002f ? target : v;
 }
-// Red's breathing, as a factor on its alpha: t is any microsecond clock.
+// The glow's breathing, as a factor on its alpha: t is any microsecond clock.
 // In steps of 1/kEdgePulseSteps (about 8 of 255 once scaled by the glow's
 // strength, 3% of its brightness): the glow is a full-width strip each side,
 // and a new brightness repaints and copies both on the AR9311, where it
@@ -348,14 +348,15 @@ inline float edge_pulse(uint64_t t_us) {
 }
 // The LVGL view re-reads the breath at most this often (30 Hz).
 constexpr uint64_t kEdgePulseEveryUs = 33333;
-// Red's breathing from when the red warning began, so every red warning
-// starts at the same point of it, on every receiver. at() each update with
-// the live warning level (0 none, 1 amber, 2 red), whatever the glow shows.
+// The breathing from when the warning began, so every warning starts at the
+// same point of it, on every receiver; amber turning red (or back) carries
+// on with no jump. at() each update with the live warning level (0 none,
+// 1 amber, 2 red), whatever the glow shows.
 struct EdgeBreath {
     int live = 0;
     uint64_t since = 0;
     float at(int level, uint64_t now) {
-        if (level >= 2 && live < 2) since = now;
+        if (level >= 1 && live < 1) since = now;
         live = level;
         return edge_pulse(now >= since ? now - since : 0);
     }

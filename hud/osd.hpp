@@ -943,7 +943,7 @@ class OSD : public display::VideoListener {
         // flash the screen edge.
         float link_edge_a_     = 0.0f;   // edge glow intensity, faded 0..1
         int   link_edge_shown_ = 0;      // level whose colour the glow wears
-        canopy::EdgeBreath link_edge_breath_;   // red's breath, from the warning's start
+        canopy::EdgeBreath link_edge_breath_;   // the glow's breath, from the warning's start
         uint64_t link_edge_ts_ = 0;      // last glow update, for the fade
         // Repaint at ~30 Hz while the link is up or the glow is moving: frames
         // normally drive the repaint, and a stall - the thing being warned

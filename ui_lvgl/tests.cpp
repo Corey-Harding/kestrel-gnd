@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     using namespace kestrel_ui;
     try {
         {
-            // Red's breath moves in steps (canopy::kEdgePulseSteps): few
+            // The glow's breath moves in steps (canopy::kEdgePulseSteps): few
             // repaints, within one step of the smooth curve, a pure function of t.
             const float quantum = 1.0f / canopy::kEdgePulseSteps;
             int changes = 0, applied_changes = 0, smooth_changes = 0; float last = -1, last_smooth = -1; int last_opacity = -1;
@@ -70,6 +70,13 @@ int main(int argc, char** argv) {
             std::printf("red breath over 2 s at 60 fps: %d changes of 120 frames (%d unquantized)\n", changes, smooth_changes);
             check(changes <= 60 && applied_changes <= 60, "Red's breath changes at most 60 times in two seconds");
             check(quantum * 255 * 0.75f <= 8.1f, "A step is at most 8 of 255 of the glow's opacity");
+            // Amber breathes from its start; red after it carries on, no jump.
+            canopy::EdgeBreath b;
+            b.at(0, 1000000);
+            check(b.at(1, 5000000) == canopy::edge_pulse(0), "An amber warning starts the breath at its start");
+            check(b.at(2, 5300000) == canopy::edge_pulse(300000), "Amber turning red carries the breath on");
+            b.at(0, 6000000);
+            check(b.at(2, 9000000) == canopy::edge_pulse(0), "A new warning starts the breath again");
         }
         check(next_frame_deadline(1000, 1090, 100) == 1100, "Small render/poll jitter does not move cadence phase");
         check(next_frame_deadline(1000, 1100, 100) == 1200, "A missed exact deadline is skipped, not retried");

@@ -172,7 +172,7 @@ private:
     int edge_level_ = 0, edge_opacity_ = 0;
     int edge_warning_ = 0; bool edge_pulse_valid_ = false;
     float edge_pulse_ = 1; uint64_t edge_pulse_us_ = 0;   // the breath as last read (30 Hz)
-    canopy::EdgeBreath edge_breath_;   // red's breath, from the warning's start
+    canopy::EdgeBreath edge_breath_;   // the glow's breath, from the warning's start
     void draw_edge(lv_layer_t*, int side);
     uint64_t channel_revision_ = 0;
     bool old_channel_ = false;

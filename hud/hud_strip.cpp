@@ -169,10 +169,10 @@ void OSD::draw_link_edge(Frame& f) {
     auto& canopy = f.canopy;
     // Video link warning: rails along the picture's top and bottom edges glow
     // amber, then red, as the link degrades - where the eye already is, without reading anything.
-    // Fades in fast and out slowly; red breathes so it cannot be mistaken
+    // Fades in fast and out slowly; it breathes so it cannot be mistaken
     // for a tint in the footage.
     {
-        // The fade and red's breathing are canopy::edge_fade / edge_pulse,
+        // The fade and the breathing are canopy::edge_fade / edge_pulse,
         // which the Ascent's HUD draws too.
         uint64_t t = get_time_us();
         const float dt = link_edge_ts_ ? (float)(t - link_edge_ts_) / 1e6f : 0.0f;
@@ -186,15 +186,14 @@ void OSD::draw_link_edge(Frame& f) {
             float a = link_edge_a_;
             const float* c = canopy::alert_rgb(link_edge_shown_ >= 2 ? 2 : 1, nullptr);
             const float r = c[0], g = c[1], b = c[2];
-            if (link_edge_shown_ >= 2) a *= breath;
+            a *= breath;   // amber and red both breathe
             canvas_->set_transform(mvp_c);
             // 15% of the picture's height deep, at 75% strength (base/edge_rail.hpp).
             canvas_->rail_glow(frustum_w, frustum_h, edge_rail::kDepth * 2.0f * frustum_h, edge_rail::kStrength * a, r, g, b);
         }
         link_watch_ = canopy.link_up;
-        // Fading in or out, or the red pulse: keep frames coming.
-        if ((link_edge_a_ > 0.001f && link_edge_a_ < 0.999f) ||
-            (link_edge_a_ > 0.001f && link_edge_shown_ >= 2))
+        // Shown (fading, or breathing): keep frames coming.
+        if (link_edge_a_ > 0.001f)
             signal_render(prof::kWakeAnim);
     }
 }

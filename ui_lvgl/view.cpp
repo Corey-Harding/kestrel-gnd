@@ -1374,7 +1374,7 @@ void View::update(uint64_t now) {
         edge_pulse_ = breath; edge_pulse_us_ = breath_us; edge_pulse_valid_ = true;
     }
     edge_warning_ = warning;
-    const float pulse = edge_level_ == 2 ? edge_pulse_ : 1;
+    const float pulse = edge_level_ ? edge_pulse_ : 1;   // amber and red both breathe
     const int edge_opacity = int(255 * edge_rail::kStrength * edge_fade_ * pulse);
     if (edge_opacity != edge_opacity_ || prior_level != edge_level_) {
         edge_opacity_ = edge_opacity;
@@ -1415,7 +1415,7 @@ void View::update(uint64_t now) {
         title_dx_ = title_dx;
         lv_obj_invalidate(status_);
     }
-    animating_ = moving || pick_moving || title_moving || model_.visual.animating || edge_fade_ != edge_target || (edge_fade_ > 0 && edge_level_ == 2);
+    animating_ = moving || pick_moving || title_moving || model_.visual.animating || edge_fade_ != edge_target || (edge_fade_ > 0 && edge_level_ > 0);
     menu_progress_ = next;
     if (unfolded) active_menu_side_ = model_.side;
     const bool right_side = active_menu_side_ != 0;

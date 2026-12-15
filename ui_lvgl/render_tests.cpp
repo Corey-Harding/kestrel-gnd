@@ -409,6 +409,17 @@ int main(int argc, char** argv) {
                             lo,hi,changes,(unsigned long long)(display.flushes-flushes0),(display.bytes_written-bytes0)/1e6);
                 if(hi<150) throw std::runtime_error("The red glow was not drawn in the replay");
                 if(changes>60) throw std::runtime_error("The red breath changed too often");
+                // Amber breathes too, over the same range.
+                model.backend.playback_warning=0; for(int i=0;i<60;++i) frame();
+                model.backend.playback_warning=1; for(int i=0;i<30;++i) frame();
+                int amber_lo=255, amber_hi=0, amber_changes=0; last=view.edge_opacity();
+                for(int i=0;i<120;++i) {
+                    frame(); const int o=view.edge_opacity();
+                    if(o!=last) ++amber_changes;
+                    last=o; amber_lo=std::min(amber_lo,o); amber_hi=std::max(amber_hi,o);
+                }
+                std::printf("amber breath, 2 s at 60 fps: opacity %d..%d, %d changes\n",amber_lo,amber_hi,amber_changes);
+                if(amber_hi-amber_lo<50 || amber_changes>60) throw std::runtime_error("Amber did not breathe as red does");
                 model.backend.playback_warning=0; model.link_edge_warning=false;
                 for(int i=0;i<60;++i) frame();
             }

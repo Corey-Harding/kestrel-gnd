@@ -369,9 +369,9 @@ HUD > Link Edge Warning defaults on. It follows the VRX Pro policy: MCS 1–2
 is red, 5–7 amber, and 8+ clear; a gap over 400 ms after video has started on
 the current connection also turns it red. Worsening is immediate; recovery
 must hold for two seconds. Top and bottom glows fade in over 150 ms and out
-over 600 ms; red pulses. Cached native-size alpha strips keep this animation
-independent of HUD text rasterization. A settled amber warning does not need
-continuous UI redraws. Paused gallery playback does not count as stalled live
+over 600 ms; amber and red both pulse (canopy::edge_pulse: in 1/24 steps, read
+at 30 Hz at most). Cached native-size alpha strips keep this animation
+independent of HUD text rasterization. Paused gallery playback does not count as stalled live
 video.
 
 Keep experiment logs, captures, local configurations and builds in ignored
