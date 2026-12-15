@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <condition_variable>
 #include <set>
@@ -974,7 +975,7 @@ void WebStream::Impl::on_request(Client* c, const std::string& method, const std
     };
 
     if (dvr_path && method == "OPTIONS") {
-        const std::string r = web_cors::preflight(req);
+        const std::string r = web_cors::preflight(req, path == "/api/recordings" ? "GET, HEAD" : "GET, HEAD, DELETE");
         c->out.insert(c->out.end(), r.begin(), r.end());
         c->close_after = true;
     } else if (path == "/" || path == "/index.html") {
@@ -1121,8 +1122,8 @@ void WebStream::Impl::on_request(Client* c, const std::string& method, const std
             return;
         }
         if (method == "DELETE") {
-            // The goggle's own page only (web/cors.hpp).
-            if (!web_cors::same_origin(req)) {
+            // The goggle's own page, or the fpvOS Companion (web/cors.hpp).
+            if (!web_cors::may_delete(req)) {
                 reply("403 Forbidden", "text/plain", "not from this page\n");
                 return;
             }
@@ -1300,7 +1301,19 @@ std::string WebStream::Impl::recordings_json() {
         closedir(d);
     }
     const std::string active = DvrRecorder::instance().current_file();
-    std::string j = "{\"recordings\":[";
+    // The card's room, bytes: free (what recordings can still take) and total.
+    // "card": false, both 0, where the DVR folder is not a mount of its own -
+    // no card in, and statvfs would give the system's own partition.
+    struct stat ds, ps;
+    struct statvfs vs;
+    const bool card = stat(dir.c_str(), &ds) == 0 && stat((dir + "/..").c_str(), &ps) == 0 &&
+                      ds.st_dev != ps.st_dev && statvfs(dir.c_str(), &vs) == 0;
+    char room[128];
+    snprintf(room, sizeof(room), "{\"card\":%s,\"free\":%llu,\"total\":%llu,",
+             card ? "true" : "false",
+             card ? (unsigned long long)vs.f_bavail * vs.f_frsize : 0ULL,
+             card ? (unsigned long long)vs.f_blocks * vs.f_frsize : 0ULL);
+    std::string j = std::string(room) + "\"recordings\":[";
     for (size_t i = 0; i < recs.size(); i++) {
         const Rec& r = recs[i];
         const bool rec = (r.name == active);

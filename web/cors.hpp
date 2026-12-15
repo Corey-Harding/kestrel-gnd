@@ -11,7 +11,8 @@
 //   http://localhost[:port], http://127.0.0.1[:port]   the Companion in development
 //   https://gehee.github.io                             the Companion published
 //
-// GET and HEAD only: DELETE stays the goggle's own page's (same origin).
+// GET and HEAD, and on /dvr/ DELETE too (the Companion's gallery deletes
+// recordings); a page on any other origin is refused all of them.
 // Header only, so tools/test/web_cors_test.cpp checks it without the server.
 
 #include <algorithm>
@@ -66,14 +67,14 @@ inline std::string reply_headers(const std::string& req) {
 }
 
 // The whole reply to an OPTIONS preflight of the recordings: 204, allowing
-// GET and HEAD with a Range header to the Companion's origins (a foreign one
-// gets the 204 without them, which the browser takes as a no). Chrome's
-// private network access asks too (the goggle is on a private address), with
-// Access-Control-Request-Private-Network.
-inline std::string preflight(const std::string& req) {
+// `methods` ("GET, HEAD", or with DELETE on /dvr/) with a Range header to the
+// Companion's origins (a foreign one gets the 204 without them, which the
+// browser takes as a no). Chrome's private network access asks too (the
+// goggle is on a private address), with Access-Control-Request-Private-Network.
+inline std::string preflight(const std::string& req, const char* methods) {
     std::string r = "HTTP/1.1 204 No Content\r\n" + reply_headers(req);
     if (companion_origin(header(req, "origin"))) {
-        r += "Access-Control-Allow-Methods: GET, HEAD\r\n"
+        r += std::string("Access-Control-Allow-Methods: ") + methods + "\r\n"
              "Access-Control-Allow-Headers: Range\r\n"
              "Access-Control-Max-Age: 600\r\n";
         if (header(req, "access-control-request-private-network") == "true")
@@ -83,14 +84,19 @@ inline std::string preflight(const std::string& req) {
 }
 
 // A request from this server's own pages, or not from a page at all: no
-// Origin, or one naming the host it was sent to. DELETE needs it - a browser
-// preflights a cross-origin DELETE (refused, above) anyway; this refuses one
-// from anything that skips that.
+// Origin, or one naming the host it was sent to.
 inline bool same_origin(const std::string& req) {
     const std::string o = header(req, "origin");
     if (o.empty()) return true;
     const std::string host = header(req, "host");
     return !host.empty() && (o == "http://" + host || o == "https://" + host);
+}
+
+// Who may DELETE a recording: this server's own pages and the Companion. A
+// browser preflights a cross-origin DELETE (allowed above to the Companion
+// only) anyway; this refuses one from anything that skips that.
+inline bool may_delete(const std::string& req) {
+    return same_origin(req) || companion_origin(header(req, "origin"));
 }
 
 } // namespace web_cors
