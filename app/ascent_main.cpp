@@ -40,6 +40,9 @@
 #include "dvr/stream_recorder.hpp"
 #include "ui/record_on_arm.hpp"
 #include "dvr/thumbnails.hpp"
+#include "dvr/dvr_library.hpp"
+#include "httpd/server.hpp"
+#include "httpd/settings.hpp"
 #include "app/recorded_hud.hpp"
 #include "dvr/settings.hpp"
 #include "msp/msp_osd.hpp"
@@ -381,6 +384,23 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         receiver.decoder=source_decoder;
         if(o.recordings.empty()) o.recordings=settings.get(dvr::setting::dvr_dir);
         dvr::StreamRecorder recorder(o.recordings,codec,1920,1080,60);
+        // The web server every receiver runs (httpd/server.hpp): the recordings
+        // over the USB network, for the fpvOS Companion. Thumbnails are the
+        // ones this box made while recording (dvr::Thumbnails, same folder);
+        // none made on asking - no software decode here for that. Small
+        // chunks and few clients: RAM is tight on the SteadyDigital. Stopped
+        // before the recorder goes (declared after it).
+        dvr_lib::set_dir(o.recordings);
+        httpd::Server web;
+        if(settings.get(httpd::setting::web_stream)) {
+            httpd::Dvr dvr;
+            dvr.active=[&recorder]{return recorder.active_file();};
+            httpd::Options opt;
+            opt.max_clients=8;
+            opt.file_chunk=64u<<10;
+            opt.sndbuf=128<<10;   // the kernel doubles it: ~256 KiB a client
+            web.start(settings.get(httpd::setting::web_port),dvr,nullptr,opt);
+        }
         kestrel_ui::RecordOnArm record_on_arm;
         dvr::StreamPlayer player(o.recordings,{
             [&](bool playing){thumbnails.cancel();preview_sink->playback_floor=0;receiver.screen->hold_video(playing);source_decoder->playback(playing);},

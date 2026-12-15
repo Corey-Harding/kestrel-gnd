@@ -28,6 +28,9 @@ public:
     State state() const;
     void set_telemetry(std::shared_ptr<const media::TelemetrySample> sample);
     bool is_recording() const override {return requested_.load();}
+    // The file being written now, a basename ("" none): from any thread (the
+    // web server's, which neither hands it out nor deletes it).
+    std::string active_file() const {std::lock_guard<std::mutex> lock(active_->mutex);return active_->name;}
     uint64_t session() const override {return session_.load();}
     void set_parameter_sets(const std::vector<std::vector<uint8_t>>&) override;
     void feed(std::shared_ptr<std::vector<uint8_t>>,uint64_t us) override;

@@ -46,8 +46,12 @@ add_subdirectory(ui_lvgl)
 add_library(kg_dvr STATIC dvr/telemetry_track.cpp dvr/thumbnails.cpp dvr/stream_recorder.cpp dvr/camera_track.cpp dvr/stream_player.cpp dvr/dvr_sink.cpp dvr/hevc_repair.cpp dvr/writer.cpp dvr/mp4.cpp dvr/dvr_library.cpp
     dvr/dvr_recover.cpp)
 target_link_libraries(kg_dvr PUBLIC kg_base)
+# The web server every receiver runs (the recordings over HTTP, for the fpvOS
+# Companion), as the VRX Pro's build makes it.
+add_library(kg_httpd STATIC httpd/server.cpp)
+target_link_libraries(kg_httpd PUBLIC kg_dvr)
 add_executable(kestrel-gnd app/ascent_main.cpp app/ascent_stats.cpp app/ascent_controls.cpp radio/bb_sdk_shim.cpp)
-target_link_libraries(kestrel-gnd PRIVATE kg_platform kg_radio kg_lvgl_view kg_dvr kg_msp kg_version)
+target_link_libraries(kestrel-gnd PRIVATE kg_platform kg_radio kg_lvgl_view kg_dvr kg_httpd kg_msp kg_version)
 # The native ar_libre API is intentionally linked, including optional fast-path
 # symbols when packaged as a static archive; no SDK runtime interposition needed.
 target_link_options(kestrel-gnd PRIVATE -Wl,-u,arlink_version)
@@ -67,6 +71,9 @@ if(KESTREL_TESTS)
     add_executable(telemetry_track_test tools/test/telemetry_track_test.cpp)
     target_link_libraries(telemetry_track_test PRIVATE kg_dvr)
     add_test(NAME telemetry_track COMMAND telemetry_track_test)
+    add_executable(web_dvr_test tools/test/web_dvr_test.cpp)
+    target_link_libraries(web_dvr_test PRIVATE kg_httpd)
+    add_test(NAME web_dvr COMMAND web_dvr_test)
     add_executable(thumbnails_test tools/test/thumbnails_test.cpp)
     target_link_libraries(thumbnails_test PRIVATE kg_dvr)
     add_test(NAME thumbnails COMMAND thumbnails_test)
@@ -95,8 +102,8 @@ if(KESTREL_TESTS)
         "radio: radio | hal region system\ndisplay: display | hal\n"
         "platform: platform | hal bsp render display system\nui: ui | system region motion\nui_lvgl: ui_lvgl | ui system\n"
         "motion: motion | system\nmsp: msp | motion\n"
-        "dvr: dvr | platform hal system\nscreen: screen | display ui\n"
-        "app: app | platform radio ui ui_lvgl region dvr msp screen\n")
+        "dvr: dvr | platform hal system\nhttpd: httpd | dvr\nscreen: screen | display ui\n"
+        "app: app | platform radio ui ui_lvgl region dvr httpd msp screen\n")
     add_executable(battery_alarm_test tools/test/battery_alarm_test.cpp)
     target_include_directories(battery_alarm_test PRIVATE "${PROJECT_SOURCE_DIR}")
     add_test(NAME battery_alarm COMMAND battery_alarm_test)

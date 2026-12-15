@@ -24,7 +24,7 @@
 #include "region/zones.hpp"
 #include "system/gnd/radio.hpp"
 #include "ui/hud_theme.hpp"
-#include "web/cors.hpp"
+#include "httpd/server.hpp"
 
 #include <dirent.h>
 #include <spawn.h>
@@ -454,7 +454,7 @@ show(location.hash === '#gallery' ? 'gallery' : 'live');
 </script></body></html>
 )HTML";
 
-// ---- server -------------------------------------------------------------------
+// ---- the live view, on every receiver's server (httpd/) --------------------------
 
 namespace {
 
@@ -464,14 +464,6 @@ constexpr int    kSndBuf      = 256 << 10;         // the viewer socket's kernel
 // up: given up on. A size limit cannot say it - mux_item stops queuing at
 // skip_bytes, so the backlog never grows much past it.
 constexpr uint64_t kBehindUs  = 10000000;
-constexpr int    kMaxClients  = 16;               // Safari opens several per video
-constexpr size_t kFileChunk   = 256u << 10;        // file bytes read ahead per client
-// A client that has not sent its whole request this long after connecting,
-// or whose reply has not moved for kStallUs, is given up: sixteen silent
-// sockets took every slot for good. (A viewer of /stream.mp4 has
-// TCP_USER_TIMEOUT and kBehindUs instead.)
-constexpr uint64_t kRequestUs = 10000000;
-constexpr uint64_t kStallUs   = 60000000;
 // /api/plog lines into the log, at most, a second: the log is on the card.
 constexpr unsigned kPlogPerSec = 10;
 
@@ -484,58 +476,36 @@ struct Item {
 // page reconnecting (WiFi, a decode error) is back within a second.
 constexpr uint64_t kScreenIdleUs = 10000000;
 
-struct Client {
-    int fd = -1;
-    uint64_t id = 0;                // for the worker's reply to find it
-    bool waiting = false;           // its reply is the worker's to make
-    uint64_t since_us = 0;          // connected then
-    uint64_t moved_us = 0;          // its reply last moved then (or it connected)
-    std::string in;                 // request, until the blank line
-    std::vector<uint8_t> out;       // bytes not yet sent
-    size_t out_off = 0;
-    bool streaming = false;         // /stream.mp4, as opposed to a one-shot reply
-    bool close_after = false;       // one-shot reply: close once `out` is sent
+// A viewer of /stream.mp4: the server's client, held open, with its muxer.
+struct Viewer : httpd::Conn::State {
+    explicit Viewer(httpd::Conn* c) : conn(c) {}
+    ~Viewer() override {
+        if (mux) {                  // same order as the DVR
+            MP4E_close(mux);
+            mp4_h26x_write_close(&wr);
+        }
+    }
+    httpd::Conn* conn;
     bool need_key = true;           // skipping until a keyframe
     MP4E_mux_t* mux = nullptr;
     mp4_h26x_writer_t wr{};
     unsigned gen = 0;               // the screen source its muxer was made for
     int dur = 750;                  // sample duration, 90 kHz ticks
     int64_t written = 0;            // bytes the muxer has emitted
-    int file_fd = -1;               // a recording being served, read in chunks
-    uint64_t file_left = 0;         // bytes of it still to read
     uint64_t behind_since_us = 0;   // backlog over skip_bytes since then, 0 not behind
-
-    size_t pending() const { return out.size() - out_off; }
 };
+
+Viewer* viewer(httpd::Conn* c) { return c->held ? static_cast<Viewer*>(c->state.get()) : nullptr; }
 
 // minimp4 writes forward only in fragmented mode, except for an optional
 // header rewrite when the file is closed - which a live stream never needs.
 int mux_write(int64_t offset, const void* buf, size_t size, void* token) {
-    Client* c = static_cast<Client*>(token);
-    if (offset != c->written) return 0;
+    Viewer* v = static_cast<Viewer*>(token);
+    if (offset != v->written) return 0;
     const uint8_t* p = static_cast<const uint8_t*>(buf);
-    c->out.insert(c->out.end(), p, p + size);
-    c->written += (int64_t)size;
+    v->conn->out.insert(v->conn->out.end(), p, p + size);
+    v->written += (int64_t)size;
     return 0;
-}
-
-void set_nonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
-
-// The DVR folder and what is in it (list, lengths, thumbnails) is dvr_library's,
-// shared with the goggle's own gallery.
-using dvr_lib::safe_name;
-using dvr_lib::ends_with;
-using dvr_lib::mp4_duration;
-using dvr_lib::thumb_dir;
-using dvr_lib::thumb_path;
-std::string dvr_dir() { return dvr_lib::dir(); }
-
-// A one-shot reply, whole. extra: more headers, each ending "\r\n".
-std::string http_reply(const char* status, const char* type, const std::string& body,
-                       const std::string& extra = "") {
-    return std::string("HTTP/1.1 ") + status + "\r\nContent-Type: " + type +
-           "\r\nContent-Length: " + std::to_string(body.size()) +
-           "\r\nCache-Control: no-store\r\n" + extra + "Connection: close\r\n\r\n" + body;
 }
 
 std::string hex_colour(const float c[3]) {
@@ -602,11 +572,11 @@ std::vector<std::vector<uint8_t>> split_nals(const uint8_t* p, size_t n) {
 
 } // namespace
 
-struct WebStream::Impl {
-    int listen_fd = -1;
-    int wake_fd = -1;
-    pthread_t tid = 0;
-    std::atomic<bool> run{false};
+// The VRX Pro's own on the server: the page, its live view and what the page
+// asks beside the recordings (theme, time zone, fonts). All on the server's
+// thread but feed_screen() and set_screen_source(), from the encoder's.
+struct WebStream::Impl : httpd::Extension {
+    httpd::Server server;
     std::atomic<int> viewers{0};   // streaming clients, read lock-free by feed_screen()
     // Unsent bytes past which a viewer skips to the next keyframe: about a
     // second at the web view's cap.
@@ -628,43 +598,17 @@ struct WebStream::Impl {
     unsigned screen_gen = 0;
     unsigned q_dropped = 0;        // pictures dropped off q (the thread behind)
 
-    std::vector<Client*> clients;  // server thread only
-    uint64_t next_id = 0;          // server thread: the last client's id
     // Server thread: /api/plog lines in this second, and those let go.
     uint64_t plog_second_us = 0;
     unsigned plog_lines = 0, plog_dropped = 0;
 
-    // What touches the card - a recording deleted, the recordings listed
-    // with their lengths - is done on a thread of its own: on this one every
-    // viewer's picture stood still while the card was busy. Its replies come
-    // back to the server thread (done, then a wake), for their clients.
-    // cors: web_cors's headers for the reply (the client's Origin is not
-    // the worker's to read).
-    struct Job { uint64_t client; bool del; std::string name; std::string cors; };
-    struct Done { uint64_t client; std::string reply; };
-    std::mutex jm;                 // guards jobs, done, jstop
-    std::condition_variable jcv;
-    std::deque<Job> jobs;
-    std::deque<Done> done;
-    bool jstop = false;
-    std::thread worker;
-    void work();
-    void submit(Client* c, bool del, const std::string& name, const std::string& cors);
-
-    void loop();
-    void accept_one();
-    void on_readable(Client* c);
-    void on_request(Client* c, const std::string& method, const std::string& path,
-                    const std::string& query, const std::string& req);
-    void serve_file(Client* c, const std::string& method, const std::string& path,
-                    const char* type, const std::string& req, const char* extra,
-                    const std::string& cors = "");
-    std::string recordings_json();
-    void flush(Client* c);
-    void mux_item(Client* c, const Item& it,
+    bool on_request(httpd::Conn& conn, const httpd::Request& rq) override;
+    void before_io(std::vector<httpd::Conn*>& clients) override;
+    void after_io(std::vector<httpd::Conn*>& clients) override;
+    void on_drop(httpd::Conn& c) override;
+    void mux_item(httpd::Conn* c, Viewer* v, const Item& it,
                   const std::vector<std::vector<uint8_t>>& ps_now, int w_now, int h_now,
                   int dur_now);
-    void drop(Client* c);
 };
 
 WebStream& WebStream::instance() {
@@ -676,31 +620,16 @@ bool WebStream::start(int port) {
     if (impl_) return true;
     Impl* d = new Impl();
     d->skip_bytes = (size_t)DvrRecorder::instance().web_cap_kbps() * 1000 / 8;
-
-    d->listen_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    int one = 1;
-    setsockopt(d->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_port = htons((uint16_t)port);
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (d->listen_fd < 0 || bind(d->listen_fd, (sockaddr*)&a, sizeof(a)) < 0 ||
-        listen(d->listen_fd, 8) < 0) {
-        printf("webstream: cannot listen on port %d: %s\n", port, strerror(errno));
-        if (d->listen_fd >= 0) close(d->listen_fd);
+    httpd::Dvr dvr;
+    dvr.active = [] { return DvrRecorder::instance().current_file(); };
+    dvr.make_thumbnail = [](const std::string& name) { dvr_lib::request_thumbnail(name); };
+    httpd::Options opt;
+    opt.name = "webstream";
+    if (!d->server.start(port, dvr, d, opt)) {
         delete d;
         return false;
     }
-    set_nonblock(d->listen_fd);
-    d->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    d->run = true;
     impl_ = d;
-    d->worker = std::thread([d] { d->work(); });
-    pthread_create(&d->tid, nullptr, [](void* p) -> void* {
-        pthread_setname_np(pthread_self(), "webstream");
-        static_cast<Impl*>(p)->loop();
-        return nullptr;
-    }, d);
     printf("webstream: serving live video on http://<goggle>:%d/\n", port);
     return true;
 }
@@ -708,26 +637,13 @@ bool WebStream::start(int port) {
 void WebStream::stop() {
     Impl* d = impl_;
     if (!d) return;
-    d->run = false;
-    uint64_t one = 1;
-    if (write(d->wake_fd, &one, sizeof(one)) < 0) {}
-    pthread_join(d->tid, nullptr);
-    {
-        std::lock_guard<std::mutex> lk(d->jm);
-        d->jstop = true;
-    }
-    d->jcv.notify_one();
-    d->worker.join();
-    for (Client* c : d->clients) d->drop(c);
-    d->clients.clear();
-    close(d->listen_fd);
-    close(d->wake_fd);
+    d->server.stop();
     impl_ = nullptr;
     delete d;
 }
 
 void WebStream::recording_finished(const std::string& name) {
-    if (safe_name(name) && ends_with(name, ".mp4")) dvr_lib::request_thumbnail(name);
+    if (dvr_lib::safe_name(name) && dvr_lib::ends_with(name, ".mp4")) dvr_lib::request_thumbnail(name);
 }
 
 void WebStream::set_screen_source(const std::vector<uint8_t>& header, int w, int h, int dur90k) {
@@ -748,8 +664,7 @@ void WebStream::set_screen_source(const std::vector<uint8_t>& header, int w, int
         d->q.clear();
     }
     printf("webstream: screen source %dx%d, %.2f fps\n", w, h, 90000.0 / (dur90k > 0 ? dur90k : 3000));
-    uint64_t one = 1;
-    if (write(d->wake_fd, &one, sizeof(one)) < 0) {}
+    d->server.wake();
 }
 
 bool WebStream::feed_screen(const uint8_t* p, size_t n, int dur) {
@@ -767,218 +682,114 @@ bool WebStream::feed_screen(const uint8_t* p, size_t n, int dur) {
         if (d->q.size() >= kQueueMax) { d->q.pop_front(); d->q_dropped++; }
         d->q.push_back({au, key});
     }
-    uint64_t one = 1;
-    if (write(d->wake_fd, &one, sizeof(one)) < 0) {}
+    d->server.wake();
     return d->want_screen_key.load(std::memory_order_relaxed);
 }
 
-// ---- server thread ------------------------------------------------------------
+// ---- on the server's thread ------------------------------------------------------
 
-void WebStream::Impl::loop() {
-    std::vector<pollfd> pf;
-    while (run) {
-        // Top up the file bodies being served: a chunk at a time, only once
-        // the last one has mostly gone, so a large recording never sits in RAM.
-        for (Client* c : clients) {
-            if (c->fd < 0 || c->file_fd < 0 || c->pending() >= kFileChunk) continue;
-            const size_t want = (size_t)std::min<uint64_t>(kFileChunk, c->file_left);
-            const size_t at = c->out.size();
-            c->out.resize(at + want);
-            const ssize_t n = read(c->file_fd, c->out.data() + at, want);
-            if (n <= 0) { c->out.resize(at); close(c->file_fd); c->file_fd = -1; close(c->fd); c->fd = -1; continue; }
-            c->out.resize(at + (size_t)n);
-            c->file_left -= (uint64_t)n;
-            if (!c->file_left) { close(c->file_fd); c->file_fd = -1; }
-        }
-        pf.clear();
-        pf.push_back({listen_fd, POLLIN, 0});
-        pf.push_back({wake_fd, POLLIN, 0});
-        for (Client* c : clients) {
-            short ev = POLLIN;
-            if (c->pending()) ev |= POLLOUT;
-            pf.push_back({c->fd, ev, 0});
-        }
-        if (poll(pf.data(), pf.size(), 500) < 0 && errno != EINTR) break;
-
-        if (pf[1].revents & POLLIN) {
-            uint64_t n;
-            if (read(wake_fd, &n, sizeof(n)) < 0) {}
-        }
-
-        // The worker's replies, to their clients (one gone meanwhile: dropped).
-        {
-            std::deque<Done> ds;
-            {
-                std::lock_guard<std::mutex> lk(jm);
-                ds.swap(done);
-            }
-            for (const Done& r : ds)
-                for (Client* c : clients)
-                    if (c->id == r.client && c->fd >= 0) {
-                        c->out.insert(c->out.end(), r.reply.begin(), r.reply.end());
-                        c->waiting = false;
-                        c->close_after = true;
-                        c->moved_us = get_time_us();
-                    }
-        }
-
-        // New pictures: mux each one into every streaming viewer's buffer.
-        std::deque<Item> items;
-        std::vector<std::vector<uint8_t>> ps_now;
-        int w_now, h_now, dur_now;
-        unsigned dropped = 0;
-        {
-            std::lock_guard<std::mutex> lk(m);
-            items.swap(q);
-            dropped = q_dropped; q_dropped = 0;
-            ps_now = screen_ps;
-            w_now = sw; h_now = sh;
-            dur_now = sdur;
-            cur_gen = screen_gen;
-        }
-        // A new screen source (another encoder, another size): a viewer's
-        // muxer was made for the old one, so the page connects again.
-        for (Client* c : clients)
-            if (c->streaming && c->mux && c->gen != cur_gen && c->fd >= 0) {
+// New pictures: mux each one into every viewer's buffer.
+void WebStream::Impl::before_io(std::vector<httpd::Conn*>& clients) {
+    std::deque<Item> items;
+    std::vector<std::vector<uint8_t>> ps_now;
+    int w_now, h_now, dur_now;
+    unsigned dropped = 0;
+    {
+        std::lock_guard<std::mutex> lk(m);
+        items.swap(q);
+        dropped = q_dropped; q_dropped = 0;
+        ps_now = screen_ps;
+        w_now = sw; h_now = sh;
+        dur_now = sdur;
+        cur_gen = screen_gen;
+    }
+    // A new screen source (another encoder, another size): a viewer's
+    // muxer was made for the old one, so the page connects again.
+    for (httpd::Conn* c : clients)
+        if (Viewer* v = viewer(c))
+            if (v->mux && v->gen != cur_gen && c->fd >= 0) {
                 printf("webstream: viewer %d - the screen source changed, reconnecting it\n", c->fd);
-                close(c->fd); c->fd = -1;
+                c->close_now();
             }
-        if (dropped) {
-            printf("webstream: %u pictures dropped behind - viewers restart at the next keyframe\n", dropped);
-            for (Client* c : clients)
-                if (c->streaming) c->need_key = true;
-        }
-        for (const Item& it : items)
-            for (Client* c : clients)
-                if (c->streaming && c->fd >= 0) mux_item(c, it, ps_now, w_now, h_now, dur_now);
+    if (dropped) {
+        printf("webstream: %u pictures dropped behind - viewers restart at the next keyframe\n", dropped);
+        for (httpd::Conn* c : clients)
+            if (Viewer* v = viewer(c)) v->need_key = true;
+    }
+    for (const Item& it : items)
+        for (httpd::Conn* c : clients)
+            if (Viewer* v = viewer(c))
+                if (c->fd >= 0) mux_item(c, v, it, ps_now, w_now, h_now, dur_now);
+}
 
-        // Socket events. Indices 2.. match `clients` as it was when polled.
-        // A client is finished once its fd is closed (-1); every path that
-        // gives up on one closes it, and the sweep below removes it once.
-        for (size_t i = 0; i < clients.size() && i + 2 < pf.size(); i++) {
-            Client* c = clients[i];
-            const short re = pf[i + 2].revents;
-            if (c->fd < 0) continue;
-            if (re & (POLLERR | POLLHUP | POLLNVAL)) { close(c->fd); c->fd = -1; continue; }
-            if (re & POLLIN) on_readable(c);
+// Viewers too far behind given up; the screen encoder on while anyone
+// watches.
+void WebStream::Impl::after_io(std::vector<httpd::Conn*>& clients) {
+    for (httpd::Conn* c : clients) {
+        Viewer* v = viewer(c);
+        if (!v || c->fd < 0) continue;
+        const bool behind = c->pending() > skip_bytes;
+        if (!behind) {
+            v->behind_since_us = 0;
+        } else if (!v->behind_since_us) {
+            v->behind_since_us = get_time_us();
         }
-        for (Client* c : clients) {
-            if (c->fd < 0) continue;
-            if (c->pending()) flush(c);
-            if (c->fd < 0) continue;
-            const bool behind = c->streaming && c->pending() > skip_bytes;
-            if (!behind) {
-                c->behind_since_us = 0;
-            } else if (!c->behind_since_us) {
-                c->behind_since_us = get_time_us();
-            }
-            if (behind && get_time_us() - c->behind_since_us >= kBehindUs) {
-                printf("webstream: viewer %d too far behind for %llu s, disconnecting\n",
-                       c->fd, (unsigned long long)(kBehindUs / 1000000));
-                close(c->fd); c->fd = -1;
-            } else if (c->close_after && !c->pending() && c->file_fd < 0) {
-                close(c->fd); c->fd = -1;
-            } else if (!c->streaming && !c->waiting &&
-                       (c->close_after ? get_time_us() - c->moved_us >= kStallUs
-                                       : get_time_us() - c->since_us >= kRequestUs)) {
-                close(c->fd); c->fd = -1;     // no request, or a reply nobody reads
-            }
+        if (behind && get_time_us() - v->behind_since_us >= kBehindUs) {
+            printf("webstream: viewer %d too far behind for %llu s, disconnecting\n",
+                   c->fd, (unsigned long long)(kBehindUs / 1000000));
+            c->close_now();
         }
-        for (size_t i = 0; i < clients.size();) {
-            if (clients[i]->fd < 0) { drop(clients[i]); clients.erase(clients.begin() + i); }
-            else i++;
-        }
-        bool waiting = false;
-        // Only once it can take one: a keyframe that comes while it is still
-        // behind is skipped like the rest, and costs the radio link for nothing.
-        for (Client* c : clients) waiting |= c->streaming && c->need_key && c->pending() <= skip_bytes;
-        {
-            // The screen encoder makes a keyframe every 2 s by itself; one is
-            // forced only for a viewer waiting to start. It runs while anyone
-            // watches, and a little longer (kScreenIdleUs).
-            want_screen_key.store(waiting, std::memory_order_relaxed);
-            const uint64_t now = get_time_us();
-            if (viewers.load() > 0) {
-                idle_since = 0;
-                if (!screen_on) {
-                    screen_on = true;
-                    screen_since = now;
-                    DvrRecorder::instance().set_web_watching(true);
-                } else {
-                    // Nothing from the encoder for 3 s: it could not start (the
-                    // screen not known yet, no encoder) - ask again, every 3 s.
-                    const uint64_t last = std::max(last_screen_us.load(std::memory_order_relaxed), screen_since);
-                    if (now - last > 3000000 && now - retry_us > 3000000) {
-                        retry_us = now;
-                        DvrRecorder::instance().web_retry();
-                    }
-                }
-            } else if (screen_on) {
-                if (!idle_since) idle_since = now;
-                else if (now - idle_since > kScreenIdleUs) {
-                    screen_on = false;
-                    DvrRecorder::instance().set_web_watching(false);
-                }
+    }
+    bool waiting = false;
+    // Only once it can take one: a keyframe that comes while it is still
+    // behind is skipped like the rest, and costs the radio link for nothing.
+    for (httpd::Conn* c : clients)
+        if (Viewer* v = viewer(c)) waiting |= v->need_key && c->pending() <= skip_bytes;
+    // The screen encoder makes a keyframe every 2 s by itself; one is
+    // forced only for a viewer waiting to start. It runs while anyone
+    // watches, and a little longer (kScreenIdleUs).
+    want_screen_key.store(waiting, std::memory_order_relaxed);
+    const uint64_t now = get_time_us();
+    if (viewers.load() > 0) {
+        idle_since = 0;
+        if (!screen_on) {
+            screen_on = true;
+            screen_since = now;
+            DvrRecorder::instance().set_web_watching(true);
+        } else {
+            // Nothing from the encoder for 3 s: it could not start (the
+            // screen not known yet, no encoder) - ask again, every 3 s.
+            const uint64_t last = std::max(last_screen_us.load(std::memory_order_relaxed), screen_since);
+            if (now - last > 3000000 && now - retry_us > 3000000) {
+                retry_us = now;
+                DvrRecorder::instance().web_retry();
             }
         }
-
-        if (pf[0].revents & POLLIN) accept_one();
+    } else if (screen_on) {
+        if (!idle_since) idle_since = now;
+        else if (now - idle_since > kScreenIdleUs) {
+            screen_on = false;
+            DvrRecorder::instance().set_web_watching(false);
+        }
     }
 }
 
-void WebStream::Impl::accept_one() {
-    int fd = accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-    if (fd < 0) return;
-    if ((int)clients.size() >= kMaxClients) { close(fd); return; }
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    Client* c = new Client();
-    c->fd = fd;
-    c->id = ++next_id;
-    c->since_us = c->moved_us = get_time_us();
-    clients.push_back(c);
+void WebStream::Impl::on_drop(httpd::Conn& c) {
+    if (!viewer(&c)) return;
+    viewers--;
+    printf("webstream: viewer disconnected (%d watching)\n", viewers.load());
 }
 
-void WebStream::Impl::on_readable(Client* c) {
-    char buf[2048];
-    ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
-    if (n <= 0) {
-        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) { close(c->fd); c->fd = -1; }
-        return;
-    }
-    if (c->streaming || c->close_after || c->waiting) return;   // already answered (or being); ignore
-    c->in.append(buf, (size_t)n);
-    if (c->in.size() > 8192) { close(c->fd); c->fd = -1; return; }
-    const size_t eoh = c->in.find("\r\n\r\n");
-    if (eoh == std::string::npos) return;
-    // "GET /path HTTP/1.1"
-    std::string path = "/";
-    const size_t sp1 = c->in.find(' ');
-    const size_t sp2 = sp1 == std::string::npos ? std::string::npos : c->in.find(' ', sp1 + 1);
-    if (sp1 != std::string::npos && sp2 != std::string::npos) path = c->in.substr(sp1 + 1, sp2 - sp1 - 1);
-    std::string query;
-    const size_t qm = path.find('?');
-    if (qm != std::string::npos) { query = path.substr(qm + 1); path.resize(qm); }
-    on_request(c, c->in.substr(0, sp1 == std::string::npos ? 0 : sp1), path, query, c->in);
-}
-
-void WebStream::Impl::on_request(Client* c, const std::string& method, const std::string& path,
-                                 const std::string& query, const std::string& req) {
-    // The recordings' replies, errors too, carry web_cors's headers: the
-    // fpvOS Companion reads them from its own origin (web/cors.hpp).
-    const bool dvr_path = path == "/api/recordings" || path.compare(0, 5, "/dvr/") == 0;
-    const std::string cors = dvr_path ? web_cors::reply_headers(req) : std::string();
-    auto reply = [c, &cors](const char* status, const char* type, const std::string& body) {
-        const std::string r = http_reply(status, type, body, cors);
-        c->out.insert(c->out.end(), r.begin(), r.end());
-        c->close_after = true;
+bool WebStream::Impl::on_request(httpd::Conn& conn, const httpd::Request& rq) {
+    httpd::Conn* c = &conn;
+    const std::string& method = rq.method;
+    const std::string& path = rq.path;
+    const std::string& query = rq.query;
+    auto reply = [c](const char* status, const char* type, const std::string& body) {
+        httpd::send_reply(*c, status, type, body);
     };
 
-    if (dvr_path && method == "OPTIONS") {
-        const std::string r = web_cors::preflight(req, path == "/api/recordings" ? "GET, HEAD" : "GET, HEAD, DELETE");
-        c->out.insert(c->out.end(), r.begin(), r.end());
-        c->close_after = true;
-    } else if (path == "/" || path == "/index.html") {
+    if (path == "/" || path == "/index.html") {
         // The codec string MSE is given: H.264 Main as the VEPU encodes it,
         // level 4.2 (1080p60), covering both the web view's encoder and a
         // screen recording's.
@@ -992,6 +803,8 @@ void WebStream::Impl::on_request(Client* c, const std::string& method, const std
             "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\n"
             "Connection: close\r\n\r\n";
         c->out.insert(c->out.end(), hdr, hdr + sizeof(hdr) - 1);
+        c->held = true;                         // its Extension's from now on: this one's
+        c->state.reset(new Viewer(c));
         // Small, so a backlog shows up here within a fraction of a second.
         // Left to autotune it grew to 8 MB - five seconds of a 13 Mbit/s
         // stream queued unseen while the page froze, waiting for it to drain
@@ -1010,8 +823,6 @@ void WebStream::Impl::on_request(Client* c, const std::string& method, const std
         // count, and with it the screen encoder, follow.
         const unsigned user_timeout_ms = 20000;
         setsockopt(c->fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
-        c->streaming = true;
-        c->need_key = true;
         viewers++;
         printf("webstream: viewer %d connected (%d watching)\n", c->fd, viewers.load());
     } else if (path == "/api/plog") {
@@ -1079,7 +890,7 @@ void WebStream::Impl::on_request(Client* c, const std::string& method, const std
             const int z = zones::find(arg("zone"));
             if (z < 0) {
                 reply("404 Not Found", "application/json", "{\"error\":\"no such time zone\"}");
-                return;
+                return true;
             }
             zones::select(z);
             if (gnd::Radio* r = WebStream::instance().radio_) r->region_changed();   // AUTO's channels
@@ -1097,280 +908,47 @@ void WebStream::Impl::on_request(Client* c, const std::string& method, const std
         }
         j += "\",\"phone\":\"" + std::string(pz >= 0 ? zones::zone(pz).name : "") + "\"}";
         reply("200 OK", "application/json", j);
-    } else if (path == "/api/recordings") {
-        submit(c, false, "", cors);            // the worker's: it reads every recording's length
-    } else if (path.compare(0, 5, "/dvr/") == 0) {
-        const std::string name = path.substr(5);
-        const std::string dir = dvr_lib::dir();
-        // Recordings only, the names the gallery lists - all the page asks
-        // /dvr/ for (PLAY, SAVE, DELETE; thumbnails are /thumb/) - and each
-        // one's HUD sidecar, <recording>.telemetry.jsonl (GET and HEAD: the
-        // fpvOS Companion burns the HUD in from it). The folder also holds
-        // the SD logs and the radio's frame logs.
-        static const char kSidecar[] = ".telemetry.jsonl";
-        const bool sidecar = ends_with(name, kSidecar);
-        const std::string video = sidecar ? name.substr(0, name.size() - (sizeof(kSidecar) - 1)) : name;
-        if (!safe_name(name) || !(ends_with(video, ".mp4") || ends_with(video, ".h265")) ||
-            (sidecar && method != "GET" && method != "HEAD")) {
-            reply("404 Not Found", "text/plain", "not found\n");
-            return;
-        }
-        // A recording still being written has no moov yet: not playable, and
-        // not something to hand out half-done - its sidecar neither.
-        if (video == DvrRecorder::instance().current_file()) {
-            reply("409 Conflict", "text/plain", "still recording\n");
-            return;
-        }
-        if (method == "DELETE") {
-            // The goggle's own page, or the fpvOS Companion (web/cors.hpp).
-            if (!web_cors::may_delete(req)) {
-                reply("403 Forbidden", "text/plain", "not from this page\n");
-                return;
-            }
-            // In the DVR folder, as the goggle's gallery deletes - on the
-            // worker: the card is synced after it. The one being written was
-            // refused just above, and is again on the worker.
-            submit(c, true, name, cors);
-            return;
-        }
-        std::string extra;
-        if (query.find("dl=1") != std::string::npos)
-            extra = "Content-Disposition: attachment; filename=\"" + name + "\"\r\n";
-        serve_file(c, method, dir + "/" + name,
-                   sidecar ? "application/x-ndjson"
-                           : ends_with(name, ".mp4") ? "video/mp4" : "application/octet-stream",
-                   req, extra.c_str(), cors);
-    } else if (path.compare(0, 7, "/thumb/") == 0) {
-        const std::string name = path.substr(7);
-        struct stat rs, ts;
-        if (!safe_name(name) || !ends_with(name, ".mp4") ||
-            name == DvrRecorder::instance().current_file() ||
-            stat((dvr_dir() + "/" + name).c_str(), &rs) != 0) {
-            reply("404 Not Found", "text/plain", "no thumbnail\n");
-        } else if (stat(thumb_path(name).c_str(), &ts) == 0 && ts.st_mtime >= rs.st_mtime) {
-            serve_file(c, method, thumb_path(name), "image/jpeg", req, "Cache-Control: max-age=3600\r\n");
-        } else {
-            // Not made yet: ask for it, and tell the page to come back.
-            dvr_lib::request_thumbnail(name);
-            std::string r = "HTTP/1.1 202 Accepted\r\nRetry-After: 1\r\nContent-Length: 0\r\n"
-                            "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
-            c->out.insert(c->out.end(), r.begin(), r.end());
-            c->close_after = true;
-        }
     } else if (path == "/font/ChakraPetch-SemiBold.ttf" || path == "/font/ChakraPetch-Medium.ttf") {
         // The app's own face (SIL OFL), shipped in the image.
-        serve_file(c, method, "/usr/share/fonts/truetype/chakra-petch/" + path.substr(6), "font/ttf",
-                   req, "Cache-Control: max-age=86400\r\n");
+        httpd::serve_file(*c, rq, "/usr/share/fonts/truetype/chakra-petch/" + path.substr(6), "font/ttf",
+                          "Cache-Control: max-age=86400\r\n");
     } else {
-        reply("404 Not Found", "text/plain", "not found\n");
+        return false;
     }
+    return true;
 }
 
-// A file, with byte ranges: Safari will not play a video without them. The
-// body is read in chunks as the socket drains (see loop()), never whole.
-void WebStream::Impl::serve_file(Client* c, const std::string& method, const std::string& path,
-                                 const char* type, const std::string& req, const char* extra,
-                                 const std::string& cors) {
-    auto fail = [c, &cors](const char* status) {
-        std::string r = std::string("HTTP/1.1 ") + status +
-                        "\r\n" + cors + "Content-Length: 0\r\nConnection: close\r\n\r\n";
-        c->out.insert(c->out.end(), r.begin(), r.end());
-        c->close_after = true;
-    };
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        if (fd >= 0) close(fd);
-        fail("404 Not Found");
-        return;
-    }
-    const uint64_t size = (uint64_t)st.st_size;
-    uint64_t first = 0, last = size ? size - 1 : 0;
-    bool partial = false;
-    // Header names are case-insensitive; find "range: bytes=" on a lowered copy.
-    static const char kRange[] = "\r\nrange: bytes=";
-    std::string low = req;
-    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char ch) { return (char)tolower(ch); });
-    const size_t rh = low.find(kRange);
-    if (rh != std::string::npos && size) {
-        const char* p = req.c_str() + rh + sizeof(kRange) - 1;
-        char* e;
-        if (*p == '-') {                                  // bytes=-N: the last N
-            const uint64_t n = strtoull(p + 1, &e, 10);
-            first = n >= size ? 0 : size - n;
-        } else {
-            first = strtoull(p, &e, 10);
-            if (*e == '-' && isdigit((unsigned char)e[1])) last = std::min<uint64_t>(strtoull(e + 1, nullptr, 10), size - 1);
-        }
-        if (first > last || first >= size) {
-            close(fd);
-            std::string r = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" +
-                            std::to_string(size) + "\r\n" + cors +
-                            "Content-Length: 0\r\nConnection: close\r\n\r\n";
-            c->out.insert(c->out.end(), r.begin(), r.end());
-            c->close_after = true;
-            return;
-        }
-        partial = true;
-    }
-    const uint64_t len = size ? last - first + 1 : 0;
-    std::string h = partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n";
-    h += std::string("Content-Type: ") + type + "\r\nContent-Length: " + std::to_string(len) +
-         "\r\nAccept-Ranges: bytes\r\n";
-    if (partial)
-        h += "Content-Range: bytes " + std::to_string(first) + "-" + std::to_string(last) + "/" +
-             std::to_string(size) + "\r\n";
-    h += std::string(extra) + cors + "Connection: close\r\n\r\n";
-    c->out.insert(c->out.end(), h.begin(), h.end());
-    c->close_after = true;
-    if (method == "HEAD" || len == 0) { close(fd); return; }
-    lseek(fd, (off_t)first, SEEK_SET);
-    c->file_fd = fd;
-    c->file_left = len;
-}
-
-void WebStream::Impl::submit(Client* c, bool del, const std::string& name, const std::string& cors) {
-    c->waiting = true;
-    {
-        std::lock_guard<std::mutex> lk(jm);
-        jobs.push_back({c->id, del, name, cors});
-    }
-    jcv.notify_one();
-}
-
-// The worker: one job at a time (a client has one at most), its reply handed
-// back with a wake.
-void WebStream::Impl::work() {
-    pthread_setname_np(pthread_self(), "webstream-io");
-    for (;;) {
-        Job j;
-        {
-            std::unique_lock<std::mutex> lk(jm);
-            jcv.wait(lk, [this] { return jstop || !jobs.empty(); });
-            if (jstop) return;
-            j = std::move(jobs.front());
-            jobs.pop_front();
-        }
-        std::string r;
-        if (!j.del) {
-            r = http_reply("200 OK", "application/json", recordings_json(), j.cors);
-        } else {
-            // dvr_lib's delete, the goggle gallery's: the recording and its
-            // thumbnail, then the recordings' partition synced - not the
-            // whole system (sync(), the live recording's backlog with it).
-            const int e = dvr_lib::delete_recording(j.name, DvrRecorder::instance().current_file());
-            if (e == 0) {
-                printf("webstream: deleted recording %s\n", j.name.c_str());
-                r = http_reply("200 OK", "application/json", "{\"deleted\":\"" + j.name + "\"}", j.cors);
-            } else if (e == EBUSY) {
-                r = http_reply("409 Conflict", "text/plain", "still recording\n", j.cors);
-            } else if (e == EINVAL || e == ENOENT) {
-                r = http_reply("404 Not Found", "text/plain", "not found\n", j.cors);
-            } else {
-                r = http_reply("500 Internal Server Error", "text/plain", std::string(strerror(e)) + "\n", j.cors);
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lk(jm);
-            done.push_back({j.client, std::move(r)});
-        }
-        uint64_t one = 1;
-        if (write(wake_fd, &one, sizeof(one)) < 0) {}
-    }
-}
-
-// The DVR folder, newest first. Only names the server would also serve. On
-// the worker (it reads every recording's length).
-std::string WebStream::Impl::recordings_json() {
-    using Rec = dvr_lib::Recording;
-    std::vector<Rec> recs = dvr_lib::list_recordings();
-    const std::string dir = dvr_dir();
-    // Thumbnails of recordings that are gone (deleted on the goggle, or by the
-    // DVR's own low-space purge) go with them.
-    if (DIR* d = opendir(thumb_dir().c_str())) {
-        while (dirent* e = readdir(d)) {
-            std::string t = e->d_name;
-            if (!ends_with(t, ".jpg")) continue;
-            // One being made (<name>.jpg.tmp.jpg) is ffmpeg's until renamed:
-            // it goes only with its recording - it was deleted mid-write.
-            const std::string rec = ends_with(t, ".jpg.tmp.jpg") ? t.substr(0, t.size() - 12)
-                                                                 : t.substr(0, t.size() - 4);
-            if (!std::any_of(recs.begin(), recs.end(), [&](const Rec& r) { return r.name == rec; }))
-                unlink((thumb_dir() + "/" + t).c_str());
-        }
-        closedir(d);
-    }
-    const std::string active = DvrRecorder::instance().current_file();
-    // The card's room, bytes: free (what recordings can still take) and total.
-    // "card": false, both 0, where the DVR folder is not a mount of its own -
-    // no card in, and statvfs would give the system's own partition.
-    struct stat ds, ps;
-    struct statvfs vs;
-    const bool card = stat(dir.c_str(), &ds) == 0 && stat((dir + "/..").c_str(), &ps) == 0 &&
-                      ds.st_dev != ps.st_dev && statvfs(dir.c_str(), &vs) == 0;
-    char room[128];
-    snprintf(room, sizeof(room), "{\"card\":%s,\"free\":%llu,\"total\":%llu,",
-             card ? "true" : "false",
-             card ? (unsigned long long)vs.f_bavail * vs.f_frsize : 0ULL,
-             card ? (unsigned long long)vs.f_blocks * vs.f_frsize : 0ULL);
-    std::string j = std::string(room) + "\"recordings\":[";
-    for (size_t i = 0; i < recs.size(); i++) {
-        const Rec& r = recs[i];
-        const bool rec = (r.name == active);
-        const bool mp4 = ends_with(r.name, ".mp4");
-        const double dur = (mp4 && !rec) ? mp4_duration(dir + "/" + r.name) : -1;
-        // Missing thumbnails are queued now, while the page is still laying
-        // out, not one by one as each image asks.
-        struct stat ts;
-        if (mp4 && !rec && dur > 0 &&
-            (stat(thumb_path(r.name).c_str(), &ts) != 0 || ts.st_mtime < r.mtime))
-            dvr_lib::request_thumbnail(r.name);
-        // Its HUD sidecar's size (0: none, or still being written with it),
-        // fetched as /dvr/<name>.telemetry.jsonl.
-        struct stat ss;
-        const uint64_t tel = (!rec && stat(dvr_lib::telemetry_path(dir + "/" + r.name).c_str(), &ss) == 0 &&
-                              S_ISREG(ss.st_mode)) ? (uint64_t)ss.st_size : 0;
-        char num[128];
-        snprintf(num, sizeof(num), ",\"size\":%llu,\"mtime\":%lld,\"duration\":%.1f,\"telemetry\":%llu",
-                 (unsigned long long)r.size, (long long)r.mtime, dur, (unsigned long long)tel);
-        j += std::string(i ? "," : "") + "{\"name\":\"" + r.name + "\"" + num +
-             ",\"recording\":" + (rec ? "true" : "false") +
-             ",\"playable\":" + ((mp4 && !rec && dur > 0) ? "true" : "false") + "}";
-    }
-    return j + "]}";
-}
-
-void WebStream::Impl::mux_item(Client* c, const Item& it,
+void WebStream::Impl::mux_item(httpd::Conn* c, Viewer* v, const Item& it,
                                const std::vector<std::vector<uint8_t>>& ps_now,
                                int w_now, int h_now, int dur_now) {
     if (c->fd < 0) return;
     // Behind: stop adding until the backlog drains, then pick up at a keyframe
     // so the phone never decodes a picture whose references it skipped.
     if (c->pending() > skip_bytes) {
-        if (!c->need_key)
+        if (!v->need_key)
             printf("webstream: viewer %d behind (%zu KB unsent), skipping to the next keyframe\n",
                    c->fd, c->pending() / 1024);
-        c->need_key = true;
+        v->need_key = true;
         return;
     }
-    if (c->need_key) {
+    if (v->need_key) {
         if (!it.key) return;
-        if (!c->mux) {
+        if (!v->mux) {
             if (ps_now.empty()) return;          // nothing to build hvcC/avcC from yet
-            c->dur = dur_now > 0 ? dur_now : 750;
-            c->gen = cur_gen;
-            c->mux = MP4E_open(0, 1 /*fragmented*/, c, mux_write);
-            if (!c->mux || MP4E_STATUS_OK != mp4_h26x_write_init(&c->wr, c->mux, w_now, h_now, 0 /* H.264 */)) {
+            v->dur = dur_now > 0 ? dur_now : 750;
+            v->gen = cur_gen;
+            v->mux = MP4E_open(0, 1 /*fragmented*/, v, mux_write);
+            if (!v->mux || MP4E_STATUS_OK != mp4_h26x_write_init(&v->wr, v->mux, w_now, h_now, 0 /* H.264 */)) {
                 printf("webstream: muxer init failed\n");
-                close(c->fd); c->fd = -1;
+                c->close_now();
                 return;
             }
             // Each parameter set exactly once: minimp4 appends a repeated one
             // to hvcC as a second, malformed entry (see Ar8030Link::emit_nal).
             for (const auto& p : ps_now)
-                mp4_h26x_write_nal(&c->wr, p.data(), (int)p.size(), c->dur);
+                mp4_h26x_write_nal(&v->wr, p.data(), (int)p.size(), v->dur);
         }
-        c->need_key = false;
+        v->need_key = false;
     }
     // The picture as ONE sample, built here rather than by
     // mp4_h26x_write_nal(): that hands every slice after the first to the
@@ -1382,40 +960,11 @@ void WebStream::Impl::mux_item(Client* c, const Item& it,
     static thread_local std::vector<uint8_t> smp;
     annexb_to_sample(*it.au, smp, true);
     if (!smp.empty()) {
-        MP4E_put_sample(c->mux, c->wr.mux_track_id, smp.data(), (int)smp.size(), c->dur,
+        MP4E_put_sample(v->mux, v->wr.mux_track_id, smp.data(), (int)smp.size(), v->dur,
                         it.key ? MP4E_SAMPLE_RANDOM_ACCESS : MP4E_SAMPLE_DEFAULT);
         // Out now: minimp4 holds a sample until the next one starts (for a
         // picture's continuations, which this one has none of) - one
         // picture of latency in the web view.
-        MP4E_flush(c->mux);
+        MP4E_flush(v->mux);
     }
-}
-
-void WebStream::Impl::flush(Client* c) {
-    while (c->pending()) {
-        ssize_t n = send(c->fd, c->out.data() + c->out_off, c->pending(), MSG_NOSIGNAL);
-        if (n > 0) { c->out_off += (size_t)n; c->moved_us = get_time_us(); continue; }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        close(c->fd); c->fd = -1;
-        return;
-    }
-    // Reclaim the sent prefix now and then instead of on every send.
-    if (c->out_off && (c->out_off == c->out.size() || c->out_off > (1u << 20))) {
-        c->out.erase(c->out.begin(), c->out.begin() + (long)c->out_off);
-        c->out_off = 0;
-    }
-}
-
-void WebStream::Impl::drop(Client* c) {
-    if (c->streaming) {
-        viewers--;
-        printf("webstream: viewer disconnected (%d watching)\n", viewers.load());
-    }
-    if (c->mux) {                   // same order as the DVR
-        MP4E_close(c->mux);
-        mp4_h26x_write_close(&c->wr);
-    }
-    if (c->file_fd >= 0) close(c->file_fd);
-    if (c->fd >= 0) close(c->fd);
-    delete c;
 }

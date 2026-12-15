@@ -1,10 +1,13 @@
-// Host test of the DVR recordings as the web server hands them out
-// (web/webstream.cpp, web/cors.hpp): to the fpvOS Companion, a page on another
+// Host test of the DVR recordings as every receiver's web server hands them
+// out (httpd/server.cpp, httpd/cors.hpp; the VRX Pro's and the AR9311s' builds
+// both run it): to the fpvOS Companion, a page on another
 // origin that copies a recording and its HUD sidecar over the VRX Pro's USB
 // network. web_cors's rules on their own, then the server itself on a
 // loopback port with a DVR folder of its own: the sidecar with a range, the
 // list's "telemetry" and the card's room, CORS for the Companion's origins
-// only, the preflight, and DELETE from the Companion but no other origin.
+// only, the preflight, DELETE from the Companion but no other origin, the
+// recording being written refused, and thumbnails both ways (made on asking,
+// the VRX Pro's; only as found, the AR9311s').
 //   ctest -R web_dvr_test (cmake -DKESTREL_TESTS=ON)
 // WEB_DVR_TEST_DIR: an empty folder that is a mount of its own (a tmpfs) to
 // check "free" and "total" too; otherwise a folder in /tmp, "card": false.
@@ -12,16 +15,19 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <utime.h>
 #include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
+#include <vector>
 #include <string>
 
 #include "dvr/dvr_library.hpp"
-#include "web/cors.hpp"
-#include "web/webstream.hpp"
+#include "httpd/cors.hpp"
+#include "httpd/server.hpp"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fails++; std::printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
@@ -30,16 +36,21 @@ namespace {
 
 const int kPort = 18931;
 
+// The thumbnails the second server (the VRX Pro's way) was asked to make.
+std::mutex made_m;
+std::vector<std::string> made;
+
 // One request, the whole reply (the server closes after each).
-std::string ask(const std::string& method, const std::string& path, const std::string& headers = "") {
+std::string ask(const std::string& method, const std::string& path, const std::string& headers = "",
+                int port = kPort) {
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
     a.sin_family = AF_INET;
-    a.sin_port = htons(kPort);
+    a.sin_port = htons((uint16_t)port);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (sockaddr*)&a, sizeof(a)) != 0) { close(fd); return ""; }
     const std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" +
-                            std::to_string(kPort) + "\r\n" + headers + "\r\n";
+                            std::to_string(port) + "\r\n" + headers + "\r\n";
     if (send(fd, req.data(), req.size(), 0) < 0) {}
     std::string r;
     char buf[4096];
@@ -165,8 +176,24 @@ void server(const std::string& dir, bool mounted) {
     CHECK(has(r, "Access-Control-Allow-Methods: GET, HEAD\r\n"));   // nothing to delete there
     r = ask("OPTIONS", "/dvr/rec_b.mp4", kEvil + "Access-Control-Request-Method: GET\r\n");
     CHECK(has(r, "HTTP/1.1 204") && !has(r, "Access-Control-Allow-"));
-    r = ask("GET", "/api/theme", kOk);                                     // not the recordings
-    CHECK(has(r, "HTTP/1.1 200") && !has(r, "Access-Control-") && !has(r, "Vary: Origin"));
+    r = ask("GET", "/", kOk);                                              // not the recordings (no Extension)
+    CHECK(has(r, "HTTP/1.1 404") && !has(r, "Access-Control-") && !has(r, "Vary: Origin"));
+
+    // The recording being written: listed, never handed out or deleted.
+    r = ask("GET", "/api/recordings", kOk);
+    {
+        const size_t a = r.find("\"name\":\"rec_c.mp4\"");
+        CHECK(a != std::string::npos && r.find("\"telemetry\":0,\"recording\":true,\"playable\":false}", a) != std::string::npos);
+    }
+    for (const char* m : {"GET", "HEAD", "DELETE"}) {
+        r = ask(m, "/dvr/rec_c.mp4", kOk);
+        CHECK(has(r, "HTTP/1.1 409") && has(r, "Access-Control-Allow-Origin: http://localhost:5173\r\n"));
+    }
+    r = ask("GET", "/dvr/rec_c.mp4.telemetry.jsonl", kOk + "Range: bytes=0-3\r\n");
+    CHECK(has(r, "HTTP/1.1 409"));
+    r = ask("GET", "/thumb/rec_c.mp4");
+    CHECK(has(r, "HTTP/1.1 404"));
+    CHECK(stat((dir + "/rec_c.mp4").c_str(), &st) == 0);
 
     // DELETE: from a foreign origin refused; the Companion's and the goggle's
     // own page's done, their replies (errors too) with the CORS headers.
@@ -191,6 +218,41 @@ void server(const std::string& dir, bool mounted) {
     CHECK(stat((dir + "/rec_a.mp4").c_str(), &st) != 0);
 }
 
+// /thumb/: as found when the box makes them itself (the AR9311s', port kPort),
+// made on asking otherwise (the VRX Pro's, kPort + 1).
+void thumbs(const std::string& dir) {
+    const std::string td = dir + "/.thumbs";
+    mkdir(td.c_str(), 0755);
+    std::ofstream(td + "/rec_a.mp4.jpg") << "JPEGA";
+    utimbuf old{1000, 1000};                       // older than its recording
+    utime((td + "/rec_a.mp4.jpg").c_str(), &old);
+
+    std::string r = ask("GET", "/thumb/rec_a.mp4");
+    CHECK(has(r, "HTTP/1.1 200") && has(r, "Content-Type: image/jpeg") && body(r) == "JPEGA");
+    r = ask("GET", "/thumb/rec_b.mp4");                                   // none: no 202
+    CHECK(has(r, "HTTP/1.1 404"));
+    r = ask("GET", "/thumb/sd.log");
+    CHECK(has(r, "HTTP/1.1 404"));
+    {
+        std::lock_guard<std::mutex> lk(made_m);
+        CHECK(made.empty());
+    }
+
+    r = ask("GET", "/thumb/rec_b.mp4", "", kPort + 1);                    // none yet: made, come back
+    CHECK(has(r, "HTTP/1.1 202") && has(r, "Retry-After: 1\r\n"));
+    r = ask("GET", "/thumb/rec_a.mp4", "", kPort + 1);                    // older than its recording
+    CHECK(has(r, "HTTP/1.1 202"));
+    {
+        std::lock_guard<std::mutex> lk(made_m);
+        CHECK(made.size() == 2 && made[0] == "rec_b.mp4" && made[1] == "rec_a.mp4");
+    }
+    utime((td + "/rec_a.mp4.jpg").c_str(), nullptr);                       // remade
+    r = ask("GET", "/thumb/rec_a.mp4", "", kPort + 1);
+    CHECK(has(r, "HTTP/1.1 200") && body(r) == "JPEGA" && has(r, "Cache-Control: max-age=3600"));
+    r = ask("GET", "/api/recordings", "", kPort + 1);                      // the same list on both
+    CHECK(has(r, "HTTP/1.1 200") && has(r, "\"name\":\"rec_b.mp4\","));
+}
+
 } // namespace
 
 int main() {
@@ -205,9 +267,36 @@ int main() {
     std::ofstream(dir + "/rec_b.mp4") << "0123456789";
     std::ofstream(dir + "/rec_b.mp4.telemetry.jsonl") << "{\"t\":0}\n{\"t\":1}\n{\"t\":2,\"x\":3}\n";
     std::ofstream(dir + "/sd.log") << "log";
-    if (!WebStream::instance().start(kPort)) { std::printf("FAIL: cannot listen on %d\n", kPort); return 1; }
+    std::ofstream(dir + "/rec_c.mp4") << "being written";
+    std::ofstream(dir + "/rec_c.mp4.telemetry.jsonl") << "{\"t\":0}\n";
+    httpd::Dvr found;                                  // an AR9311's: thumbnails as found
+    found.active = [] { return std::string("rec_c.mp4"); };
+    httpd::Dvr asked = found;                          // the VRX Pro's: made on asking
+    asked.make_thumbnail = [](const std::string& n) { std::lock_guard<std::mutex> lk(made_m); made.push_back(n); };
+    httpd::Options small;                              // the AR9311s' sizes
+    small.max_clients = 8;
+    small.file_chunk = 64u << 10;
+    small.sndbuf = 128 << 10;
+    httpd::Server s1, s2;
+    if (!s1.start(kPort, found, nullptr, small) || !s2.start(kPort + 1, asked)) {
+        std::printf("FAIL: cannot listen on %d, %d\n", kPort, kPort + 1);
+        return 1;
+    }
+    {
+        // Bigger than the AR9311s' chunks (64 KiB): whole, and a range across them.
+        std::string big(300000, '\0');
+        for (size_t i = 0; i < big.size(); i++) big[i] = (char)(i * 7 + i / 251);
+        std::ofstream(dir + "/big.mp4", std::ios::binary) << big;
+        std::string r = ask("GET", "/dvr/big.mp4");
+        CHECK(has(r, "HTTP/1.1 200") && has(r, "Content-Length: 300000\r\n") && body(r) == big);
+        r = ask("GET", "/dvr/big.mp4", "Range: bytes=60000-200000\r\n");
+        CHECK(has(r, "HTTP/1.1 206") && body(r) == big.substr(60000, 140001));
+        unlink((dir + "/big.mp4").c_str());
+    }
+    thumbs(dir);
     server(dir, mounted);
-    WebStream::instance().stop();
+    s1.stop();
+    s2.stop();
     if (!mounted && std::system(("rm -rf " + dir).c_str()) != 0) {}
 
     if (fails) { std::printf("web_dvr_test: %d failed\n", fails); return 1; }

@@ -3,7 +3,8 @@
 
 // Live FPV video in a web browser.
 //
-// A small HTTP server inside kestrel. GET / serves a page that plays the feed;
+// The VRX Pro's own on every receiver's web server (httpd/server.hpp, which
+// also serves the DVR recordings). GET / serves a page that plays the feed;
 // GET /stream.mp4 is the feed itself: the screen as the goggle shows it, HUD
 // included, re-encoded to H.264 by a DVR screen encoder at a rate a phone's
 // WiFi carries, wrapped in fragmented MP4 (one fragment per picture) and

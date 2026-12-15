@@ -13,7 +13,7 @@
 //
 // GET and HEAD, and on /dvr/ DELETE too (the Companion's gallery deletes
 // recordings); a page on any other origin is refused all of them.
-// Header only, so tools/test/web_cors_test.cpp checks it without the server.
+// Header only; tools/test/web_dvr_test.cpp checks it.
 
 #include <algorithm>
 #include <cctype>

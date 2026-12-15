@@ -31,7 +31,7 @@
 #include "radio/model.hpp"
 #include "radio/settings.hpp"
 #include "render/gl_context.hpp"   // g_disable_gl
-#include "web/settings.hpp"
+#include "httpd/settings.hpp"
 #include "web/webstream.hpp"
 
 // The settings file: loaded first thing in main(), and handed to each part
@@ -232,9 +232,9 @@ int main(int argc, char **argv)
 
     // Live video in a browser: http://<goggle>/ on the USB link or WiFi.
     WebStream::instance().set_radio(&radio_model.radio());
-    wifi_ap_set_page_port(g_settings.get(web::setting::web_port));
-    if (g_settings.get(web::setting::web_stream))
-        WebStream::instance().start(g_settings.get(web::setting::web_port));
+    wifi_ap_set_page_port(g_settings.get(httpd::setting::web_port));
+    if (g_settings.get(httpd::setting::web_stream))
+        WebStream::instance().start(g_settings.get(httpd::setting::web_port));
 
 
     if (osd) {

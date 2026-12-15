@@ -212,7 +212,13 @@ kestrel_module(hud FOLDERS hud icons DEPS ui screen bsp render msp display platf
             hud/hud_menu.cpp hud/vec_icons.cpp hud/bg_video.cpp hud/link_view.cpp
     LIBS kg_version ${GFX_LIBRARIES} ${CAIRO_LIBRARIES} ${DRM_LIBRARIES} ${FFMPEG_LIBRARIES})
 kestrel_module(ui_lvgl FOLDERS ui_lvgl DEPS ui)
-kestrel_module(web FOLDERS web DEPS hud
+# Every receiver's web server: the DVR recordings over HTTP, for the fpvOS
+# Companion (httpd/server.hpp); the AR9311s' build (cmake/ascent.cmake) uses
+# it as it is.
+kestrel_module(httpd FOLDERS httpd DEPS dvr
+    SOURCES httpd/server.cpp)
+# The VRX Pro's own on it: the page and its live view.
+kestrel_module(web FOLDERS web DEPS hud httpd
     SOURCES web/webstream.cpp)
 # app/ holds both mains: main.cpp on the VRX Pro's engine (through web),
 # ascent_main.cpp on the AR9311s' LVGL one.
@@ -328,7 +334,7 @@ if(KESTREL_TESTS)
     kestrel_test(gallery_stats_test ui)
     kestrel_test(link_view_test hud)
     # The DVR recordings over HTTP: the HUD sidecar, CORS for the fpvOS Companion.
-    kestrel_test(web_dvr_test web)
+    kestrel_test(web_dvr_test httpd)
     kestrel_test(power_test)   # system/air/power.hpp: header only
     kestrel_test(uplink_power_test)   # system/gnd/uplink_power.hpp: header only
     kestrel_test(ar8030_policy_test base)   # the saved RF policy both launchers load
