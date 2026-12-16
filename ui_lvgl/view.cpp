@@ -98,7 +98,7 @@ void rect(lv_layer_t* layer, int x, int y, int w, int h, const float* rgb, float
 }
 }
 View::View(const Controller& controller, int w, int h, const std::string& assets, HudSource* hud)
-    : controller_(controller), model_(controller.model()), hud_(hud), width_(w), height_(h), text_(assets + "/canopy-font.kuf", w, h, 1024 * 1024, 160), idle_(assets, w, h), bf_atlas_(assets+"/betaflight.kui") {
+    : controller_(controller), model_(controller.model()), hud_(hud), width_(w), height_(h), text_(assets + "/canopy-font.kuf", w, h, 1024 * 1024, 160), idle_(assets, w, h), bf_(assets+"/betaflight.kui", w, h) {
     if (!hud_) { owned_hud_ = std::make_unique<InlineHud>(w, h, assets); hud_ = owned_hud_.get(); }
     screen_ = lv_screen_active();
     lv_obj_remove_style_all(screen_);
@@ -438,7 +438,7 @@ void View::draw_event(lv_event_t* e) {
         self->text_.canvas(layer,self->clock_text_,x,36.0f*u,size,false,hud_theme_at(self->model_.theme).text,.9f);
     }
     else if (target == self->prompt_object_) self->draw_prompt(layer);
-    else if(target==self->bf_object_ && self->bf_visible_) self->bf_atlas_.draw(layer,self->bf_grid_,self->width_,self->height_,color(hud_theme_at(self->model_.theme).text));
+    else if(target==self->bf_object_) self->bf_.draw(layer);
     else if(target==self->gallery_) self->draw_gallery(layer);
     else if(target==self->tricks_obj_) self->draw_tricks(layer);
     else if(target==self->library_obj_) self->draw_library(layer);
@@ -457,7 +457,7 @@ void View::plan_solid_ground() {
     // Only the live, moving blade (a settled one is its snapshot image), and
     // nothing drawn below it there.
     if (menu_progress_ <= 0 || menu_progress_ >= 1 || model_.channel_open || lv_obj_has_flag(menu_, LV_OBJ_FLAG_HIDDEN) ||
-        edge_opacity_ || LV_USE_OS != LV_OS_NONE || idle_.paints(model_, now_) || bf_visible_) return;
+        edge_opacity_ || LV_USE_OS != LV_OS_NONE || idle_.paints(model_, now_) || bf_.visible()) return;
     const lv_opa_t ground = opacity(0.94f * std::min(1.0f, menu_progress_ * 1.6f));
     if (ground <= LV_OPA_MIN || ground >= LV_OPA_MAX) return;
     const auto reveal = menu_reveal(menu_progress_);
@@ -1285,21 +1285,7 @@ void View::update(uint64_t now) {
     const bool replay=model_.scene==SceneMode::GalleryPlayback;
     const auto& grid=replay?model_.backend.playback_grid:model_.backend.bf_grid;
     const bool bf=model_.bf_osd && model_.hud_visible() && (replay?model_.backend.playback_osd_fresh:model_.backend.serial.fresh(now));
-    if(bf && bf_visible_ && old_theme_!=model_.theme) lv_obj_invalidate(bf_object_);   // its colour
-    if(bf!=bf_visible_ || (bf && bf_grid_!=grid)) {
-        bf_visible_=bf;
-        for(int row=0;row<20;++row) for(int col=0;col<53;++col) {
-            const int i=row*53+col;
-            const auto glyph=bf?grid[i]:0;
-            if(glyph==bf_grid_[i])continue;
-            bf_grid_[i]=glyph;
-            // A letter is as wide as itself: a change moves the rest of its
-            // row's run, so the row is drawn again.
-            int y1,y2;BetaflightAtlas::row_span(row,height_,y1,y2);
-            lv_area_t area{0,y1,width_-1,std::min(y2,height_-1)};
-            lv_obj_invalidate_area(bf_object_,&area);
-        }
-    }
+    bf_.update(bf_object_,grid,bf,color(hud_theme_at(model_.theme).text));
     const auto rate=model_.fps_counter?model_.backend.frame_rate:std::string();
     if(rate!=fps_text_ || old_theme_!=model_.theme) {fps_text_=rate;lv_obj_invalidate(fps_object_);}
     auto clock=replay?(model_.hud_visible() && model_.clock?model_.backend.playback_clock:std::string()):model_.clock_text(std::time(nullptr),now);

@@ -34,7 +34,7 @@ int main(int argc,char** argv) {
         cairo_surface_flush(surface);const auto* pixels=reinterpret_cast<const uint32_t*>(cairo_image_surface_get_data(surface));
         const int stride=cairo_image_surface_get_stride(surface)/4;
         // White ink, its coverage in alpha: the AR9311 draws its shadow and
-        // colour from it as the VRX Pro does (BetaflightAtlas::draw).
+        // colour from it as the VRX Pro does (BetaflightAtlas::baked).
         for(int y=0;y<h;++y) for(int x=0;x<cw;++x) {
             const uint32_t alpha=pixels[y*stride+x]>>24;
             word(out,alpha?alpha<<24|0xffffffu:0u);

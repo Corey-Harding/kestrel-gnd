@@ -22,7 +22,7 @@ public:
     uint64_t text_rasterizations() const { return text_.rasterizations() + hud_->rasters(); }
     bool animating() const { return animating_; }
     uint64_t menu_snapshots() const { return menu_snapshot_count_; }
-    bool betaflight_available() const { return bf_atlas_.available(); }
+    bool betaflight_available() const { return bf_.available(); }
     // DISPLAY > UI Scaling, as the VRX Pro's draw_canopy_ui takes it: one
     // unit, a 1080p pixel times the scale, that every flat size is drawn in.
     float unit() const { return height_ / 1080.0f * ui_scale_; }
@@ -45,7 +45,7 @@ private:
     int width_, height_;
     PerspectiveText text_;
     IdleScene idle_;
-    BetaflightAtlas bf_atlas_;
+    BetaflightOsd bf_;
     lv_obj_t* bf_object_=nullptr;
     lv_obj_t* fps_object_=nullptr;
     // A question in the middle of the screen (ui/prompt.hpp), over everything.
@@ -53,8 +53,6 @@ private:
     Prompt prompt_shown_;
     int prompt_theme_=-1;
     std::string fps_text_;
-    std::array<uint16_t,1060> bf_grid_{};
-    bool bf_visible_=false;
     std::array<int,2> motion_offset_{};
     // The canopy awake and a side being picked (canopy::ease_to): the picker's
     // names fade in with wake_, and each blade lifts or sinks by lift_ (its
