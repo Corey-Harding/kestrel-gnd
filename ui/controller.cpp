@@ -47,6 +47,12 @@ void Controller::tick(uint64_t now) {
         const bool hold = armed && now >= armed_since_ && now - armed_since_ < 1800000;
         warn_since_ = pack_warning_since(warn_since_, alert, hold, now);
     }
+    {
+        // The VTX heat warning's turns, from when it began (ui/canopy.hpp).
+        const auto& link = model_.backend.link;
+        heat_since_ = canopy::vtx_heat_since(heat_since_, canopy::vtx_heat_on(model_.backend.vrx.link_valid(now),
+            link.vtx_temperature_valid, link.vtx_temperature_c, link.vtx_camera_hot), now);
+    }
     // Only arming or disarming runs the arm wipe: a state going stale keeps
     // what was heard (shown_arm_state), and the link coming back with the
     // same state is no change either.

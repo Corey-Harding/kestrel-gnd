@@ -383,6 +383,11 @@ int main() {
                       said(vtx_heat_warning(true, 92.0f, false, false, 1200000)) == "VTX HOT" &&
                       !vtx_heat_warning(true, 89.0f, false, false, 1200000),
                       "VTX heat: stock or armed, VTX HOT alone - no CAM OFF SOON it will not do");
+                check(canopy::vtx_heat_since(0, true, 4500000) == 4500000 && canopy::vtx_heat_since(4500000, true, 9000000) == 4500000 &&
+                      !canopy::vtx_heat_since(4500000, false, 9000000) && !canopy::vtx_heat_on(false, true, 99.0f, true) &&
+                      said(vtx_heat_warning(true, 92.0f, false, true, 5000000, 4500000)) == "VTX HOT" &&
+                      said(vtx_heat_warning(true, 92.0f, false, true, 5800000, 4500000)) == "CAM OFF SOON",
+                      "VTX heat: turns from its start, VTX HOT first; nothing unlinked");
             }
             check(supply_alert(0, 0, false) == -1 && supply_alert(16800, 0, false) == 0 && supply_alert(13600, 4, false) == 1 &&
                   supply_alert(13600, 4, true) == 0 && supply_alert(9600, 0, false) == 2, "the receiver's supply");

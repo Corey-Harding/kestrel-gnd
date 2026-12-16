@@ -60,12 +60,17 @@ void OSD::draw_idle_title(Frame& f) {
     // It stays with the canopy awake: a blade unfolding up its side moves the
     // wordmark into the part of the picture it leaves free, and back as it
     // folds (draw_canopy_ui: an unfolded blade is 0.34 of the width).
-    // "Ready" sits where the channel band unfolds, so it goes while that is up.
+    // "Ready" sits where the channel band unfolds, so it goes while that is up;
+    // and while linked, as on the AR9311s (ui_lvgl/view.cpp show_status): it
+    // waits for the link, and a link with no picture (the air unit's camera
+    // off for heat, or failed) is not the receiver ready for it.
     if (idle_title_tex_) {
         const HudTheme& TT = hud_theme_current();
         auto ease = [](float t) { return t * t * (3.0f - 2.0f * t); };
         const float open_l = ease(ui_open_[0]), open_r = ease(ui_open_[1]);
-        const float ready_a = 1.0f - ease(ui_band_);
+        // The radio's own link state (as the AR9311s' link_valid), not the HUD's
+        // debounced hud_connected_, which holds through a loss already idle.
+        const float ready_a = osd_vars.radio_link.state == 2 ? 0.0f : 1.0f - ease(ui_band_);
         const float kPanel = 0.34f;
         const float title_dx = (open_l - open_r) * kPanel * frustum_w;
         float base_h = frustum_h * 0.663f;

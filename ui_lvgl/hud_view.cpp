@@ -276,11 +276,14 @@ void HudView::panel(lv_layer_t* layer, bool left) {
     }
     const float* red = canopy::kAlertRed;
     auto alert_color = [&](int alert, const float* normal) { return canopy::alert_rgb(alert, normal); };
-    // The right blade's words, STANDBY and IDLE: their inboard end where
-    // DISARMED's sits on the left blade (from its resting x, 60, not the
-    // live one), as the VRX Pro places them (hud/hud_canopy.cpp).
-    if (!left && (p.state == "STANDBY" || p.state == "IDLE"))
-        state_x = 60 + text_.design_advance("DISARMED", canopy::kTextState) - text_.design_advance(p.state, canopy::kTextState);
+    // The right blade's words, STANDBY, IDLE and the VTX heat warning's:
+    // their inboard end where DISARMED's sits on the left blade (from its
+    // resting x, 60, not the live one), but not past the edge's margin (14,
+    // where the figures start) - CAM OFF SOON is longer than DISARMED - as
+    // the VRX Pro places them (hud/hud_canopy.cpp).
+    if (!left)
+        state_x = std::max(14.0f, 60 + text_.design_advance("DISARMED", canopy::kTextState) -
+                                      text_.design_advance(p.state, canopy::kTextState));
     const float state_width = text_.design_advance(p.state, canopy::kTextState);
     // REC, on the same line as the state (the flight timer, once armed), in a
     // gap of its own before it, towards the screen edge - as the VRX Pro draws it (hud/hud_canopy.cpp).

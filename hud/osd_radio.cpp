@@ -51,6 +51,8 @@ void OSD::sync_radio() {
     air_max_bw_ = as.max_bw;
     vtx_low_power = as.low_power;
     vtx_temp_valid = as.vtx_temp_valid;
+    vtx_camera_hot = as.vtx_camera_hot;
+    vtx_fpvos = as.info.kestrel;
     vtx_cpu_c = as.vtx_cpu_c;
     handshake_sent_us_ = as.handshake_sent_us;
     follow_air(parts_.camera.state());

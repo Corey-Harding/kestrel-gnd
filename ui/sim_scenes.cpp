@@ -172,6 +172,27 @@ std::vector<Scene> make() {
         s.standby = true;
         v.push_back(s);
     }
+    {
+        // The air unit's heat protection (ui/canopy.hpp vtx_heat_warning):
+        // the words turn every 1.2 s from the warning's start, VTX HOT first.
+        Scene s = linked("vtx_hot", "Scenario: VTX at 92 C, disarmed: VTX HOT, then CAM OFF SOON");
+        s.arm = 0; s.vtx_c = 92.0f;
+        s.shots_ms = {600, 1800};
+        v.push_back(s);
+    }
+    {
+        Scene s = linked("vtx_hot_armed", "VTX at 92 C, armed: VTX HOT alone (no camera cut while armed)");
+        s.arm = 1; s.timer_s = 75; s.vtx_c = 92.0f;
+        v.push_back(s);
+    }
+    {
+        // Past the idle screen's coming in (no picture from the start): CAM
+        // OFF's turn at 3 s, VTX HOT's at 4.2 s.
+        Scene s = linked("vtx_camera_off", "Scenario: the camera off for heat, no picture: CAM OFF, then VTX HOT");
+        s.arm = 0; s.vtx_c = 96.0f; s.camera_hot = true;
+        s.shots_ms = {3000, 4200};
+        v.push_back(s);
+    }
     // Every theme over the armed HUD.
     for (int th = 1; th < hud_theme_count(); th++) {
         static char names[8][24], titles[8][48];

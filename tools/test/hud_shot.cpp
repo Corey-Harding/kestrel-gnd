@@ -412,7 +412,8 @@ int main(int argc, char** argv) {
                 // The picture's size as the decoder last gave it
                 // (display/renderer.cpp): none before a picture, kept through
                 // a loss - as the AR9311 sim's backend.video.
-                if (up) osd.set_video_resolution(1920, 1080);
+                const bool pictures = up && !s.camera_hot;   // the camera off for heat: none
+                if (pictures) osd.set_video_resolution(1920, 1080);
                 else if (!was) osd.set_video_resolution(0, 0);
                 r.st.link.state = up ? gnd::kLinkUp : 0;
                 // The radio reporting (active, stamped each frame: video()),
@@ -427,20 +428,21 @@ int main(int argc, char** argv) {
                 r.st.link.air_pwr_mw = s.air_mw;
                 r.st.link.gains_cur = s.gains_cur; r.st.link.gains_max = s.gains_max;
                 r.st.link.fec_error = s.fec_error;
-                r.st.video_mbps = up ? s.video_mbps : 0.0f;
+                r.st.video_mbps = pictures ? s.video_mbps : 0.0f;
                 r.st.dist_m = up ? s.dist_m : -1;
                 r.st.rf_caps = gnd::RF_CAP_POWER | gnd::RF_CAP_MCS | gnd::RF_CAP_BW | gnd::RF_CAP_CHAN;
                 r.st.max_bw_mhz = 40;   // a receiver's own default (bsp.hpp), as the AR9311 sim's
                 const bool known = s.link != Link::None;
                 r.air.info.version = r.air.info.kestrel = known;
                 r.air.vtx_temp_valid = known;
-                r.air.vtx_cpu_c = 55.0f;
+                r.air.vtx_cpu_c = s.vtx_c;
+                r.air.vtx_camera_hot = known && s.camera_hot;
                 r.air.low_power = s.standby;
                 if (!was || was->p1_fov != s.p1_fov) {
                     sim_p1_fov(r.camera.s, r.air, s.p1_fov);
                     r.camera.publish();
                 }
-                r.video_on = up;
+                r.video_on = pictures;
                 r.lat_ms = s.latency_ms;
                 r.strips = s.strips;
                 for (int i = 0; i < kLatSlices; i++) r.strip_ms[i] = s.strip_ms[i];

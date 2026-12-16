@@ -277,14 +277,25 @@ inline int temperature_alert(float c) { return c >= kTempHotC ? 2 : c >= kTempWa
 // The air unit's heat protection (fpvOS kestrel-air: its camera off from 95 C
 // while not armed, back below 87 C): from kVtxHeatWarnC a warning that it is
 // near, and once it is off, why the picture went. The two words turn about
-// every 1.2 s, as the battery warning's do. nullptr: nothing to say.
+// every 1.2 s from the warning's start (since_us, kept by the caller with
+// vtx_heat_since), VTX HOT first, as the battery warning's do; since_us 0:
+// on the clock alone. nullptr: nothing to say.
 // cuts_camera: the air unit would turn its camera off, an fpvOS one not
 // armed; else (stock, or armed, when kestrel-air only caps its power) VTX HOT
 // alone, steady. kVtxHeatWarnC sits below kestrel-air's sys_thermal_camera_c
 // default (95); a lower setting there comes before this warning.
 constexpr float kVtxHeatWarnC = 90.0f;
-inline const char* vtx_heat_warning(bool have_temp, float c, bool camera_off, bool cuts_camera, uint64_t now_us) {
-    const bool second = (now_us / 1200000ULL) % 2ULL == 1ULL;
+inline bool vtx_heat_on(bool linked, bool have_temp, float c, bool camera_off) {
+    return linked && (camera_off || (have_temp && c >= kVtxHeatWarnC));
+}
+// When the warning began: 0 while there is none.
+inline uint64_t vtx_heat_since(uint64_t since_us, bool on, uint64_t now_us) {
+    return !on ? 0 : since_us ? since_us : now_us;
+}
+inline const char* vtx_heat_warning(bool have_temp, float c, bool camera_off, bool cuts_camera, uint64_t now_us,
+                                    uint64_t since_us = 0) {
+    const uint64_t t = since_us && now_us >= since_us ? now_us - since_us : now_us;
+    const bool second = (t / 1200000ULL) % 2ULL == 1ULL;
     if (camera_off) return second ? "CAM OFF" : "VTX HOT";
     if (!have_temp || c < kVtxHeatWarnC) return nullptr;
     if (!cuts_camera) return "VTX HOT";

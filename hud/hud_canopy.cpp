@@ -932,6 +932,14 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
         standby_reveal = fmaxf(0.0f, fminf(1.0f, standby_reveal));
         if (p < 1.0f) signal_render(prof::kWakeAnim);
     }
+    // The air unit near its heat protection, or its camera off for it, takes
+    // that slot over, red (ui/canopy.hpp, as the AR9311s' ui/hud_data.cpp):
+    // turning from its start; armed, an fpvOS air unit keeps its camera on.
+    const bool heat_on = canopy::vtx_heat_on(in.link_up, in.vtx_temp_valid, in.vtx_temp_c, in.vtx_camera_hot);
+    canopy_heat_since_ = canopy::vtx_heat_since(canopy_heat_since_, heat_on, now_us);
+    const char* heat = heat_on ? canopy::vtx_heat_warning(in.vtx_temp_valid, in.vtx_temp_c, in.vtx_camera_hot,
+                                                          in.vtx_fpvos && !armed, now_us, canopy_heat_since_) : nullptr;
+    if (heat) signal_render(prof::kWakeAnim);   // the turns run on their own
     // Top rule, interrupted by IDLE exactly the way the left one is broken
     // around DISARMED. Same slot, same weight, same centring on the rail - the
     // two panels are one instrument and a state word should look the same on
@@ -939,7 +947,20 @@ void OSD::draw_canopy_hud(const CanopyIn& in) {
     // do: DISARMED is a thing the aircraft is, IDLE is a thing that is missing.
     {
         float y = MY(456.0f);
-        if (mark > 0.0f) {
+        if (heat) {
+            // IDLE's slot and gap, held open (no wipe: a warning is read at
+            // once); not past the edge's margin, CAM OFF SOON being longer
+            // than DISARMED. The rail reaches out as IDLE's does.
+            const float tw_px = canvas_->text_width(heat, T_STATE) / UX;
+            const float lx = fmaxf(kEdge, sb_disarmed_end - tw_px);
+            const float gap_a = lx - 8.0f, gap_b = lx + tw_px + 10.0f;
+            const float end = mark > 0.0f ? 200.0f + (kFrameEnd - 200.0f) * mark : kFrameEnd;
+            rule(false, -kBleed, gap_a, y, 2.2f * U, kRailAlpha);
+            if (gap_b < end)
+                rule(false, gap_b, end, y, 2.2f * U, kRailAlpha);
+            float half_px = (T_STATE / U) * 0.5f;
+            canvas_->text(heat, RXo(lx), MY(456.0f + half_px), T_STATE, true, TH.crit[0], TH.crit[1], TH.crit[2]);
+        } else if (mark > 0.0f) {
             const char* tag = "IDLE";
             // Fixed, in STANDBY's slot: its inboard end where DISARMED's sits
             // on the left blade (sb_lx, above), so the right blade's words
@@ -1084,6 +1105,8 @@ void OSD::draw_canopy(Frame& f) {
         canopy.video_active   = video_active;
         canopy.vtx_temp_valid = vtx_temp_valid;
         canopy.vtx_temp_c     = vtx_cpu_c;
+        canopy.vtx_camera_hot = vtx_camera_hot;
+        canopy.vtx_fpvos      = vtx_fpvos;
         canopy.vtx_low_power  = vtx_low_power;
         canopy.vrx_temp_c     = vrx_temp_cached_;
         canopy.vrx_volts      = kestrel_ui::supply_calibrated_mv((int)lroundf(vrx_volts_cached_ * 1000.0f),

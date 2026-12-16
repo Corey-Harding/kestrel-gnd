@@ -114,15 +114,17 @@ int main(int argc, char** argv) {
             // Linked: the radio, the pictures and the flight controller (its
             // telemetry comes over the link) all heard; lost, the radio alone
             // still reports (that it is not linked).
+            // The air unit's camera off for heat: linked, no pictures.
+            const bool pictures = cur && state.link == Link::Up && !state.camera_hot;
             if (cur && state.link == Link::Up) {
-                model.backend.vrx.stamp_us = now; model.backend.video.stamp_us = now;
-                model.backend.media.video_stamp_us = now;
+                model.backend.vrx.stamp_us = now;
                 model.backend.flight.stamp_us = now;
             }
+            if (pictures) { model.backend.video.stamp_us = now; model.backend.media.video_stamp_us = now; }
             if (cur && state.link == Link::Lost) model.backend.vrx.stamp_us = now;
             // The idle screen and the picture (ui/video_reveal.hpp), as
             // app/ascent_main.cpp: each picture, then No Signal's IDLE SCREEN.
-            if (cur && state.link == Link::Up) model.reveal.picture(now, true, state.video_mbps, 0);
+            if (pictures) model.reveal.picture(now, true, state.video_mbps, 0);
             model.reveal.tick(now, true);
             model.backend.vrx.local_stamp_us = now;
             if (cur && state.bf_osd) model.backend.serial.stamp_us = now;
@@ -163,11 +165,13 @@ int main(int argc, char** argv) {
             g.link.air_pwr_mw = sc.air_mw;
             g.link.gains_cur = sc.gains_cur; g.link.gains_max = sc.gains_max;
             g.link.fec_error = sc.fec_error;
-            g.video_mbps = up ? sc.video_mbps : 0.0f;
+            const bool pictures = up && !sc.camera_hot;   // the camera off for heat: none
+            g.video_mbps = pictures ? sc.video_mbps : 0.0f;
             g.dist_m = up ? sc.dist_m : -1;
             unit.s.info.version = unit.s.info.kestrel = known;
             unit.s.vtx_temp_valid = known;
-            unit.s.vtx_cpu_c = 55.0f;
+            unit.s.vtx_cpu_c = sc.vtx_c;
+            unit.s.vtx_camera_hot = known && sc.camera_hot;
             unit.s.low_power = sc.standby;
             if (!was || was->p1_fov != sc.p1_fov) {
                 fake_parts::sim_p1_fov(camera.s, unit.s, sc.p1_fov);
@@ -180,7 +184,7 @@ int main(int argc, char** argv) {
             // sim, whose radio reports the scene's width throughout.
             if (!was && sc.link == Link::Lost)
                 b.link.held = {sc.bw_step(), sc.air_mw, 0, sc.standby, true, 55.0f};
-            if (up) {
+            if (pictures) {
                 if (!was || was->link != Link::Up || was->latency_ms != sc.latency_ms) {
                     b.video = {now, 1920, 1080, 60, sc.latency_ms};
                     // Each strip's, as the screen's medians (VideoStats).

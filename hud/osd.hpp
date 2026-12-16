@@ -495,6 +495,7 @@ class OSD : public display::VideoListener {
         int      canopy_arm_prev_   = -2;
         uint64_t canopy_arm_change_ = 0;
         uint64_t canopy_warn_since_ = 0;   // the pack warning's start (kestrel_ui::pack_warning_since)
+        uint64_t canopy_heat_since_ = 0;   // the VTX heat warning's start (canopy::vtx_heat_since)
         // The left blade's state word as last drawn at rest, and as it was when
         // the arm state last changed: the word the wipe takes over.
         char     canopy_tag_shown_[24] = {0};
@@ -558,6 +559,8 @@ class OSD : public display::VideoListener {
         std::atomic<float> air_delay_ms{0.0f};    // air capture -> ground arrival
         std::atomic<bool>  air_delay_valid{false};
         std::atomic<bool>  vtx_temp_valid{false};
+        std::atomic<bool>  vtx_camera_hot{false};   // its camera off for heat (cmd 0x05 byte 29 bit 3)
+        std::atomic<bool>  vtx_fpvos{false};        // an fpvOS air unit: its heat protection (canopy::vtx_heat_warning)
         uint64_t serial_tab_us_ = 0;   // the SERIAL tab's last redraw
         uint64_t serial_rate_us_ = 0;  // its rates: the last counts, a second apart
         uint32_t serial_prev_ = 0;
@@ -839,6 +842,8 @@ class OSD : public display::VideoListener {
             float lat_slice_ms[kLatSlices] = {0, 0, 0, 0};
             bool  vtx_temp_valid = false;
             float vtx_temp_c = 0.0f;
+            bool  vtx_camera_hot = false;   // its camera off for heat
+            bool  vtx_fpvos = false;        // an fpvOS air unit (kestrel-air)
             // Live standby, not the TLV enable/disable setting - see
             // OSD::vtx_low_power and ar8030-power-and-standby-verified.md.
             bool  vtx_low_power = false;

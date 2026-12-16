@@ -127,8 +127,10 @@ row_serial_*    *  0.93,0.2,1,0.29    Simulator: SERIAL's rates and Receiving fo
 # before, run on each sim's own frame clock.
 theme_1          *  0.06,0.79,0.18,0.88  the SAG average carries the scenes before, which last differently in the two sims
 battery_warning  *  0.2,0.8,0.27,0.85    the SAG average carries the scenes before, which last differently in the two sims
+vtx_camera_off_* *  0.12,0.8,0.18,0.84   the SAG average carries the scenes before, which last differently in the two sims
 # The red edge's pulse (ui/canopy.hpp edge_fade) at a random point, as above.
 arena_full_lost  *  0.3,0.97,0.8,1       Simulator: the VRX Pro sim's real-time shot lands at a random point of the screen edge's red pulse
+vtx_camera_off_* *  0.3,0.97,0.8,1       Simulator: the VRX Pro sim's real-time shot lands at a random point of the screen edge's red pulse
 # Scenes with no picture since their start, which each sim seeds from what it
 # has: the VRX Pro sim's radio reports the scene's own range throughout, the AR9311 sim holds only what a link gave it (LinkDetails::
 # Held, the arena reading), and its earlier scenes' temperature.

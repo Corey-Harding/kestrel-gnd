@@ -80,6 +80,7 @@ private:
     int wipe_arm_ = -2;
     uint64_t wipe_since_ = 0;
     uint64_t warn_since_ = 0;   // the pack warning's start (pack_warning_since)
+    uint64_t heat_since_ = 0;   // the VTX heat warning's start (canopy::vtx_heat_since)
     std::string state_shown_, state_old_;
     std::string left_state(uint64_t now) const;   // DISARMED, ARMED or the flight timer, "" unknown
     std::string recording_id_;
