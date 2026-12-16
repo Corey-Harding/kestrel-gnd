@@ -195,6 +195,12 @@ HudData Controller::hud_data(uint64_t now,bool recording_snapshot) const {
     r.rc_label = rc.label(); r.have_rc = rc.source != RcSource::Unavailable; r.rc_level = rc.level();
     if (linked && link.standby) { right.state = "STANDBY"; right.state_opacity = 1; }
     if (visual.mark > 0) { right.state = "IDLE"; right.state_opacity = visual.mark; }
+    // The air unit near its heat protection, or its camera off for it (no
+    // picture, so IDLE too): in that slot, red (ui/canopy.hpp).
+    if (const char* heat = linked ? canopy::vtx_heat_warning(link.vtx_temperature_valid, link.vtx_temperature_c,
+                                                             link.vtx_camera_hot, now) : nullptr) {
+        right.state = heat; right.state_opacity = 1; right.state_alert = 2;
+    }
     r.link_warn = warning_.level();
     // The VIDEO track is the range left, the warning's own blocks (as on the
     // VRX Pro), not the MCS rung; through a loss, the last reading until the

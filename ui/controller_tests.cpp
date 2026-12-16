@@ -370,6 +370,16 @@ int main() {
             check(pack_warning_since(0, 1, false, 7) == 7 && pack_warning_since(7, 1, false, 9) == 7 &&
                   pack_warning_since(7, 1, true, 9) == 0 && pack_warning_since(7, 0, false, 9) == 0,
                   "the warning's start: kept, and none through ARMED's hold");
+            {
+                using canopy::vtx_heat_warning;
+                const auto said = [](const char* s) { return std::string(s ? s : ""); };
+                check(!vtx_heat_warning(true, 89.9f, false, 0) && !vtx_heat_warning(false, 95.0f, false, 0) &&
+                      said(vtx_heat_warning(true, 90.0f, false, 0)) == "VTX HOT" &&
+                      said(vtx_heat_warning(true, 90.0f, false, 1200000)) == "CAM OFF SOON" &&
+                      said(vtx_heat_warning(true, 88.0f, true, 0)) == "VTX HOT" &&
+                      said(vtx_heat_warning(false, 0.0f, true, 1200000)) == "CAM OFF",
+                      "VTX heat: a warning from 90 C, then why the camera is off");
+            }
             check(supply_alert(0, 0, false) == -1 && supply_alert(16800, 0, false) == 0 && supply_alert(13600, 4, false) == 1 &&
                   supply_alert(13600, 4, true) == 0 && supply_alert(9600, 0, false) == 2, "the receiver's supply");
             check(supply_calibrated_mv(0, 500) == 0 && supply_calibrated_mv(12000, -250) == 11750 &&

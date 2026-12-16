@@ -29,6 +29,7 @@ void ReceiverControls::update(BackendState& state, uint64_t now) {
     details.gains_max = linked ? g.link.gains_max : 0;
     details.vtx_temperature_valid = linked && unit.vtx_temp_valid;
     details.vtx_temperature_c = unit.vtx_cpu_c;
+    details.vtx_camera_hot = linked && unit.vtx_camera_hot;
     if (linked) {
         auto& h = details.held;
         h.bw_step = details.bandwidth_step; h.air_power_mw = details.air_power_mw;
