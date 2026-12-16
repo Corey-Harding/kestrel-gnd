@@ -278,12 +278,17 @@ inline int temperature_alert(float c) { return c >= kTempHotC ? 2 : c >= kTempWa
 // while not armed, back below 87 C): from kVtxHeatWarnC a warning that it is
 // near, and once it is off, why the picture went. The two words turn about
 // every 1.2 s, as the battery warning's do. nullptr: nothing to say.
+// cuts_camera: the air unit would turn its camera off, an fpvOS one not
+// armed; else (stock, or armed, when kestrel-air only caps its power) VTX HOT
+// alone, steady. kVtxHeatWarnC sits below kestrel-air's sys_thermal_camera_c
+// default (95); a lower setting there comes before this warning.
 constexpr float kVtxHeatWarnC = 90.0f;
-inline const char* vtx_heat_warning(bool have_temp, float c, bool camera_off, uint64_t now_us) {
+inline const char* vtx_heat_warning(bool have_temp, float c, bool camera_off, bool cuts_camera, uint64_t now_us) {
     const bool second = (now_us / 1200000ULL) % 2ULL == 1ULL;
     if (camera_off) return second ? "CAM OFF" : "VTX HOT";
-    if (have_temp && c >= kVtxHeatWarnC) return second ? "CAM OFF SOON" : "VTX HOT";
-    return nullptr;
+    if (!have_temp || c < kVtxHeatWarnC) return nullptr;
+    if (!cuts_camera) return "VTX HOT";
+    return second ? "CAM OFF SOON" : "VTX HOT";
 }
 // The receiver's own supply. Per-cell so it reads the same on any pack: the
 // ADC gives a raw pack voltage and the cell count is inferred from it (3S/4S/6S

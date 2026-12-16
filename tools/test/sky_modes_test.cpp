@@ -76,6 +76,21 @@ int main() {
     CHECK(!air::video_mode_offered(false, 0, 0, m90, need90));   // stock, the Lites
     CHECK(air::video_mode_offered(false, 0, need90, m90, need90));
 
+    // cmd 0x05 byte 29 (sky::period_status): fpvOS flags, bit 3 the camera off
+    // for heat (kestrel-air ground/reports.c); stock's byte 29 is the standby
+    // field's high byte, whose bit 3 says nothing of the camera.
+    {
+        uint8_t p[34] = {};
+        p[0] = 0x05; p[1] = 96; p[29] = 0x08 | 0x01;
+        const auto f = sky::period_status(p, true);
+        CHECK(f.camera_hot && f.low_power && f.temperature_valid && f.temperature_c == 96);
+        p[29] = 0x01;
+        CHECK(!sky::period_status(p, true).camera_hot);
+        p[29] = 0x08; p[30] = 0;   // stock: 0x0800 = 2048, standby by the field, not the camera
+        const auto s = sky::period_status(p, false);
+        CHECK(!s.camera_hot && s.low_power);
+    }
+
     std::printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

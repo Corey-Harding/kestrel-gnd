@@ -373,12 +373,16 @@ int main() {
             {
                 using canopy::vtx_heat_warning;
                 const auto said = [](const char* s) { return std::string(s ? s : ""); };
-                check(!vtx_heat_warning(true, 89.9f, false, 0) && !vtx_heat_warning(false, 95.0f, false, 0) &&
-                      said(vtx_heat_warning(true, 90.0f, false, 0)) == "VTX HOT" &&
-                      said(vtx_heat_warning(true, 90.0f, false, 1200000)) == "CAM OFF SOON" &&
-                      said(vtx_heat_warning(true, 88.0f, true, 0)) == "VTX HOT" &&
-                      said(vtx_heat_warning(false, 0.0f, true, 1200000)) == "CAM OFF",
+                check(!vtx_heat_warning(true, 89.9f, false, true, 0) && !vtx_heat_warning(false, 95.0f, false, true, 0) &&
+                      said(vtx_heat_warning(true, 90.0f, false, true, 0)) == "VTX HOT" &&
+                      said(vtx_heat_warning(true, 90.0f, false, true, 1200000)) == "CAM OFF SOON" &&
+                      said(vtx_heat_warning(true, 88.0f, true, true, 0)) == "VTX HOT" &&
+                      said(vtx_heat_warning(false, 0.0f, true, true, 1200000)) == "CAM OFF",
                       "VTX heat: a warning from 90 C, then why the camera is off");
+                check(said(vtx_heat_warning(true, 92.0f, false, false, 0)) == "VTX HOT" &&
+                      said(vtx_heat_warning(true, 92.0f, false, false, 1200000)) == "VTX HOT" &&
+                      !vtx_heat_warning(true, 89.0f, false, false, 1200000),
+                      "VTX heat: stock or armed, VTX HOT alone - no CAM OFF SOON it will not do");
             }
             check(supply_alert(0, 0, false) == -1 && supply_alert(16800, 0, false) == 0 && supply_alert(13600, 4, false) == 1 &&
                   supply_alert(13600, 4, true) == 0 && supply_alert(9600, 0, false) == 2, "the receiver's supply");

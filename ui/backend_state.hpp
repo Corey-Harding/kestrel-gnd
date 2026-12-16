@@ -86,6 +86,7 @@ struct LinkDetails {
     bool standby = false, vtx_temperature_valid = false;
     float vtx_temperature_c = 0;
     bool vtx_camera_hot = false;   // its camera off for heat (air::UnitState::vtx_camera_hot)
+    bool vtx_fpvos = false;        // an fpvOS air unit (kestrel-air: its heat protection, canopy::vtx_heat_warning)
     int air_live_dbm = 0;   // the air unit's power now (air::RadioState::live_dbm); 0: not known
     int gnd_live_dbm = 0;   // our radio's own (uplink) power now (gnd::RadioState::live_dbm); 0: not known
     // The radio's own readings of the video it receives (gnd::LinkStats),

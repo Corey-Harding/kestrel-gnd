@@ -196,9 +196,11 @@ HudData Controller::hud_data(uint64_t now,bool recording_snapshot) const {
     if (linked && link.standby) { right.state = "STANDBY"; right.state_opacity = 1; }
     if (visual.mark > 0) { right.state = "IDLE"; right.state_opacity = visual.mark; }
     // The air unit near its heat protection, or its camera off for it (no
-    // picture, so IDLE too): in that slot, red (ui/canopy.hpp).
+    // picture, so IDLE too): in that slot, red (ui/canopy.hpp). Armed, an
+    // fpvOS air unit keeps its camera on: VTX HOT alone, as for a stock one.
+    const bool cuts_camera = link.vtx_fpvos && !right.armed;
     if (const char* heat = linked ? canopy::vtx_heat_warning(link.vtx_temperature_valid, link.vtx_temperature_c,
-                                                             link.vtx_camera_hot, now) : nullptr) {
+                                                             link.vtx_camera_hot, cuts_camera, now) : nullptr) {
         right.state = heat; right.state_opacity = 1; right.state_alert = 2;
     }
     r.link_warn = warning_.level();
