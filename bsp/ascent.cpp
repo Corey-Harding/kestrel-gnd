@@ -8,9 +8,10 @@ namespace bsp {
 // ar9311_temp gives as in0_input; its beeper is the first PWM controller,
 // channel 0, a 1 kHz tone at a fifth duty. The SteadyDigital has neither (its
 // stock tree disables both PWM controllers and reads no supply): nothing is
-// found there.
+// found there. Its name is the SoC's, "ar9311": it reaches each recording's
+// header (receiver.board), and one product's name would be wrong for the rest.
 static const Board kAscent = {
-    "ascent", {{"", 0, 1}, 0, 0, nullptr, 0}, {{"", 0, 1}, 0}, {{"", 0, 1}, 1, 0, 1},
+    "ar9311", {{"", 0, 1}, 0, 0, nullptr, 0}, {{"", 0, 1}, 0}, {{"", 0, 1}, 1, 0, 1},
     {"", "ar9311_temp", "temp1_input"}, {""},
     {{"ar9311_temp", "in0_input", 0}, {"", "", 0}},
     {{"1000000.pwm", 0, 1000000, 20, 0}, {"", 0, 1}, 0, 0, {"", 0, 0, 0, 0}}};
