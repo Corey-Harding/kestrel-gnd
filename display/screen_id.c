@@ -9,7 +9,29 @@ static int name_cmp(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-int screen_id(char *out, size_t n) {
+// The EDID's bytes, 0 if the connector holds none.
+static size_t read_edid(const char *name, unsigned char *edid, size_t len) {
+    char path[256];
+    snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t got = fread(edid, 1, len, f);
+    fclose(f);
+    return got;
+}
+
+// The connector's status line ("connected", "disconnected", "unknown").
+static int read_status(const char *name, char *status, size_t len) {
+    char path[256];
+    snprintf(path, sizeof(path), "/sys/class/drm/%s/status", name);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    if (!fgets(status, (int)len, f)) status[0] = '\0';
+    fclose(f);
+    return 1;
+}
+
+static int find_screen_id(char *out, size_t n, int probe) {
     static const unsigned char hdr[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
     char *names[32];
     int count = 0, found = 0;
@@ -29,23 +51,30 @@ int screen_id(char *out, size_t n) {
     qsort(names, count, sizeof(names[0]), name_cmp);
 
     for (int i = 0; i < count && !found; i++) {
-        char path[256], status[32] = "";
-        snprintf(path, sizeof(path), "/sys/class/drm/%s/status", names[i]);
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        if (!fgets(status, sizeof(status), f)) status[0] = '\0';
-        fclose(f);
+        char status[32];
+        unsigned char edid[128];
+        if (!read_status(names[i], status, sizeof(status))) continue;
+        size_t got = read_edid(names[i], edid, sizeof(edid));
+        if (probe && (strncmp(status, "connected", 9) != 0 || !got)) {
+            // Not known to be connected, or no EDID held yet: a connector is
+            // "unknown" until something probes it, and some (a DRM bridge's,
+            // as the P1 Nano VRX's LT9611) keep the EDID only once their
+            // modes are probed. "detect" makes the kernel probe it.
+            char path[256];
+            snprintf(path, sizeof(path), "/sys/class/drm/%s/status", names[i]);
+            FILE *f = fopen(path, "w");
+            if (f) {
+                fputs("detect", f);
+                fclose(f);
+            }
+            if (!read_status(names[i], status, sizeof(status))) continue;
+            got = read_edid(names[i], edid, sizeof(edid));
+        }
         if (strncmp(status, "connected", 9) != 0) continue;
 
         // The first connected display is the one: its ID, or none at all if
         // its EDID is missing - never a later connector's.
         found = -1;
-        unsigned char edid[128];
-        snprintf(path, sizeof(path), "/sys/class/drm/%s/edid", names[i]);
-        f = fopen(path, "rb");
-        if (!f) continue;
-        size_t got = fread(edid, 1, sizeof(edid), f);
-        fclose(f);
         if (got < sizeof(edid) || memcmp(edid, hdr, sizeof(hdr)) != 0) continue;
 
         // Bytes 8-9: three 5-bit letters, 'A' = 1. Bytes 10-11: product, LE.
@@ -60,3 +89,7 @@ int screen_id(char *out, size_t n) {
     for (int i = 0; i < count; i++) free(names[i]);
     return found == 1;
 }
+
+int screen_id(char *out, size_t n) { return find_screen_id(out, n, 0); }
+
+int screen_id_probe(char *out, size_t n) { return find_screen_id(out, n, 1); }

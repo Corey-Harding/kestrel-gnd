@@ -156,7 +156,7 @@ int read_start_options(int argc, char** argv, Settings& settings, StartOptions& 
 	// here, so a mode that leaves the screen black is gone at the next start
 	// even if nobody could see the prompt to reject it (see OSD, confirm).
 	char screen_id_buf[16] = "";
-	const bool have_screen_id = screen_id(screen_id_buf, sizeof(screen_id_buf));
+	const bool have_screen_id = screen_id_probe(screen_id_buf, sizeof(screen_id_buf));
 	screen_id_str = have_screen_id ? screen_id_buf : "";
 	std::string screen_mode_str = settings.get(display::setting::screen_mode(screen_id_str));
 	// DISPLAY > Refresh Sync is the screen's too, AUTO unless set: FOLLOW

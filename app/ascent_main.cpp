@@ -296,8 +296,11 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         // that it showed may be set, as may the one calibration is trying.
         std::string screen;
         {
+            // Probed: the P1 Nano VRX's HDMI bridge holds no EDID until the
+            // display is opened, below.
             char id[64];
-            if (::screen_id(id, sizeof(id))) screen = id;
+            if (::screen_id_probe(id, sizeof(id))) screen = id;
+            printf("display: screen %s\n", screen.empty() ? "(no EDID ID)" : screen.c_str());
         }
         display::ScreenProfile screen_profile = display::ScreenProfile::load(settings, screen);
         o.platform.extra_modes.clear();
