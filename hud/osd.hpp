@@ -445,6 +445,7 @@ class OSD : public display::VideoListener {
         void calibration_tick();
         kestrel_ui::Prompt calibration_prompt();
         void end_calibration(bool save);
+        void end_calibration_stuck();          // the check after a no not passed: nothing saved
         // Before it runs, what it does, in the middle of the screen with the
         // menu shut (cal_intro_): from the row, from Refresh Sync with no mode
         // in step with the camera (once a screen), or by itself on a new
@@ -457,10 +458,13 @@ class OSD : public display::VideoListener {
         static constexpr uint64_t kCalIntroGuardMs = 1000;   // Enter taken after
         void open_cal_intro(const std::string& reason, uint64_t deadline_ms);
         std::unique_ptr<display::CalibrationRun> cal_plan_;   // the steps the intro lists, run on its Enter
+        std::vector<std::string> cal_skipped_;  // the intro: modes a past run left this screen stuck at
+        bool cal_retry_ = false;                // ... tried this time too (RIGHT)
         // What it found, or that it stopped: a panel until a key or 30 s.
         kestrel_ui::Prompt cal_result_;
         uint64_t           cal_result_until_ms_ = 0;
         void close_cal_panel();
+        void toggle_cal_retry();
         // The panel in the middle of the screen (hud/osd_prompt.cpp): the one
         // asking now, its keys (true: taken), and drawn over everything.
         kestrel_ui::Prompt prompt_now();

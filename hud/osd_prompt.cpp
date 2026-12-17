@@ -33,7 +33,7 @@ kestrel_ui::Prompt OSD::prompt_now() {
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             left = (int)((cal_intro_deadline_ms_ > now ? cal_intro_deadline_ms_ - now : 0) + 999) / 1000;
         }
-        return screen::cal_intro(cal_plan_.get(), cal_intro_reason_, left);
+        return screen::cal_intro(cal_plan_.get(), cal_intro_reason_, left, cal_skipped_, cal_retry_);
     }
     if (!cal_result_.empty()) return cal_result_;
     if (screen_confirm_) {
@@ -64,7 +64,7 @@ bool OSD::prompt_key(int key) {
         else if (back) {
             printf("menu: screen calibration - not now\n");
             close_cal_panel();
-        }
+        } else if (key == 'd' || key == 'D' || key == KEY_RIGHT) toggle_cal_retry();
         return true;
     }
     if (!cal_result_.empty()) {

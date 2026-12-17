@@ -35,7 +35,8 @@ on every engine that draws the menu. Each mode goes on the screen in turn
 with a beep, and the row asks about it: seeing the question is seeing the
 mode. Enter: seen. Back: not. No answer in 15 s: not (a black screen cannot
 be answered from). An arrow stops it, nothing saved; so does arming.
-Once a FAST timing is seen at a rate, the rest at that rate are skipped.
+The modes the EDID lists come first, then the others. Once a FAST timing
+is seen at a rate, the rest at that rate are skipped.
 Then Refresh Sync FOLLOW, in the fastest listed mode: to the pictures, or
 with none coming (no air unit) to made-up ones at the camera's rate (100 fps
 if not known), a little uneven as a link's are (DisplayLock's
@@ -43,6 +44,27 @@ g_display_lock_sim_mhz). "Preparing...": its mode held 5 s on its own timing
 for the screen to lock on, then FOLLOW on and Enter if the picture
 stayed steady. One panel in the middle of the screen throughout, listing
 every step and how it went (PASS, FAIL), the list again at the end.
+
+### A screen that gets stuck
+
+Some screens, given a mode they do not take, stop showing anything until
+they are turned off and on - every later mode black too, the EDID sometimes
+gone. So after every no the screen goes back to the mode it was in before
+calibration and is asked again: "Is the picture back?". Yes: on to the next
+mode, that one a no. No, or no answer: the screen is stuck - the run ends,
+nothing saved (not even the answers so far, which a stuck screen may have
+made wrong), the mode put back as it was, and a SCREEN STUCK panel says
+which mode did it and to turn the screen off and on. That mode goes on the
+screen's skip list (`screen_cal_skip_<ID>`; never the mode it was in before)
+and later runs pass over it, the intro saying so; RIGHT on the intro tries
+the skipped modes too, and a run through saves the list anew.
+
+The screen's ID is read again as the run goes. On the AR9311s, at every
+step's session: another screen there, or none, ends the run, nothing
+saved; none is a stuck screen, but one read is not enough to skip a mode.
+On the VRX Pro another screen restarts the receiver (its hot-plug check),
+which ends the run the same way; an EDID that goes with the screen still
+plugged is left to the question after the no.
 
 The steps are plain logic (`display/calibration.hpp`, host-tested), the
 answers one per-screen record (`display/screen_profile.hpp`), and the display

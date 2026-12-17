@@ -491,6 +491,13 @@ bool DrmDevice::calibration_step() {
         key = cal_key_;
         cal_show_ = cal_end_ = false;
     }
+    // The mode before the first step: home, for the check after a no.
+    if (on && !cal_home_set_ && output_list) {
+        cal_home_ = output_list->mode;
+        cal_home_unlisted_ = output_list->mode_unlisted;
+        cal_home_set_ = true;
+    }
+    if (!on) cal_home_set_ = false;
     if (show && !show_key(key) && on) {
         std::lock_guard<std::mutex> lk(cal_m_);
         cal_refused_ = key;
@@ -504,6 +511,15 @@ bool DrmDevice::calibration_step() {
 }
 
 bool DrmDevice::show_key(const std::string& key) {
+    if (key == kCalHomeKey) {
+        if (!cal_home_set_) return false;
+        const bool ok = set_crtc_mode(cal_home_);
+        if (ok) output_list->mode_unlisted = cal_home_unlisted_;
+        printf("display: back to %ux%u (%.3f Hz) %s\n", cal_home_.hdisplay, cal_home_.vdisplay,
+               modeset_mode_hz(&cal_home_), ok ? "on" : "refused");
+        fflush(stdout);
+        return ok;
+    }
     struct kms_mode_key k;
     if (!kms_parse_mode_key(key.c_str(), &k)) return false;
     drmModeConnector *conn = drmModeGetConnectorCurrent(drm_fd, output_list->connector.id);

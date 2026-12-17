@@ -117,7 +117,9 @@ public:
     virtual std::string fastest_listed_key() const { return {}; }
     // The mode of a Screen Mode key on the screen now - Auto's following the
     // camera held while calibrating; calibrate_end: Auto again (""), or that
-    // mode, kept.
+    // mode, kept. kCalHomeKey: the mode the screen was in when calibrating
+    // began (the check after a no).
+    static constexpr const char* kCalHomeKey = "home";
     virtual void calibrate_show(const std::string& key) { (void)key; }
     virtual void calibrate_end(const std::string& key) { (void)key; }
     // The step's mode, if the display would not set it ("" if it did, or

@@ -39,6 +39,12 @@ inline MadeSetting<std::string> screen_cal_no(const std::string& screen_id) {
 inline MadeSetting<std::string> screen_cal_conv(const std::string& screen_id) {
     return {"screen_cal_conv_" + (screen_id.empty() ? std::string("-") : screen_id), ""};
 }
+// The modes calibration left the screen stuck at - black, and still black
+// back in the mode it was in until the screen was turned off and on: not
+// tried again unless asked to (display/calibration.hpp).
+inline MadeSetting<std::string> screen_cal_skip(const std::string& screen_id) {
+    return {"screen_cal_skip_" + (screen_id.empty() ? std::string("-") : screen_id), ""};
+}
 // Which of Refresh Sync's timing changes calibration tried on the screen and
 // it kept its picture through (display/sync_verified.hpp's bits).
 inline MadeSetting<int> screen_cal_sync(const std::string& screen_id) {

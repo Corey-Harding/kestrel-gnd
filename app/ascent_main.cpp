@@ -83,13 +83,15 @@ volatile sig_atomic_t interrupted = 0, menu_requested = 0;
 kestrel_ui::Prompt cal_prompt(const display::AscentCalibration& cal, uint64_t now) {
     using Phase = display::AscentCalibration::Phase;
     const uint64_t t = now > cal.since_us ? now - cal.since_us : 0;
-    if (cal.phase == Phase::Intro) return screen::cal_intro(cal.run.get(), "", -1);
+    if (cal.phase == Phase::Intro) return screen::cal_intro(cal.run.get(), "", -1, cal.skipped, cal.retry);
     if (cal.phase == Phase::Run && cal.run) {
         const uint64_t window = uint64_t(cal.run->answer_ms()) * 1000;
         const int left = int((window - std::min(t, window) + 999999) / 1000000);
         if (cal.in_follow()) return screen::cal_follow(*cal.run, cal.follow_on, 0, cal.follow_on, left, true);
+        if (cal.run->stage() == display::CalibrationRun::Stage::Check) return screen::cal_check(*cal.run, left);
         return screen::cal_step(*cal.run, left);
     }
+    if (cal.stuck) return screen::cal_stuck(cal.run.get(), cal.stuck_after, cal.stuck_skipped);
     if (cal.stopped) return screen::cal_stopped(cal.run.get());
     const size_t seen = cal.run ? cal.run->seen().size() : 0, all = cal.run ? cal.run->count() : 0;
     const int run = cal.run ? display::sync_verified::effective(display::sync_verified::kAuto, cal.run->sync())
@@ -570,8 +572,12 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                     ?display::ascent_cal_key(mode.current,receiver.screen->lists_mode(mode.current)):std::string();
                 printf("menu: screen calibration of %s: %zu modes%s, its intro\n",screen.c_str(),modes.size(),
                        follow.empty()?"":" and FOLLOW");
-                cal.open(std::make_unique<display::CalibrationRun>(std::move(modes),follow),screen,mode.current,
-                         kestrel_ui::monotonic_us());
+                // After a no, back to the mode it is in now - seen working -
+                // and asked about: a screen that stays black there is stuck.
+                auto run=std::make_unique<display::CalibrationRun>(std::move(modes),follow);
+                run->set_home(display::ascent_cal_key(mode.current,receiver.screen->lists_mode(mode.current)),
+                              mode.current.label());
+                cal.open(std::move(run),screen,mode.current,kestrel_ui::monotonic_us(),screen_profile.skip);
                 cal.menu_was_open=model.menu_open;
                 model.menu_open=false;
                 return std::string();
@@ -704,10 +710,15 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         const auto start = kestrel_ui::monotonic_us();
         mode.started(start);
         // A calibration step's answer window opens with the session that shows it.
+        // A step's session with the screen's EDID ID gone or another's: the
+        // screen stuck (or swapped) - the run ends, nothing saved.
+        if(cal.screen_now(screen,mode,settings,start) && mode.restart) model.quit=true;
         if(cal.phase==display::AscentCalibration::Phase::Run) {
             cal.since_us=start;
             cal.follow_on=false;
             if(cal.in_follow()) printf("calibrate: %s, its own mode first\n",cal.run->follow_label().c_str());
+            else if(cal.run && cal.run->stage()==display::CalibrationRun::Stage::Check)
+                printf("calibrate: back to %s - is the picture back?\n",cal.run->home_label().c_str());
             else if(cal.run) printf("calibrate: %zu of %zu - %s\n",cal.run->index()+1,cal.run->count(),cal.run->mode().label.c_str());
             if(panel->has_buzzer()) panel->beep(platform::PanelTone::Click);   // for a screen gone black
         }
@@ -1112,7 +1123,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                     } else if(back) {
                         cal.close();
                         if(cal.menu_was_open) controller.open_menu();
-                    }
+                    } else if(key==kestrel_ui::Key::Right) cal.toggle_retry();
                 } else if(cal.phase==Phase::Run) {
                     // FOLLOW's step: answered once it has run a while.
                     if(enter || back) {if(!cal.in_follow() || cal.follow_on) cal.answer(enter,mode,settings,now);}

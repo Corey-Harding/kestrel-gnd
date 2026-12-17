@@ -3,12 +3,15 @@
 // in a panel in the middle of the screen - seeing it is seeing the mode. Enter: seen,
 // Back: not, no answer in time: not (a black screen cannot be answered from);
 // an arrow stops it, nothing saved. A beep marks each new step, for a
-// screen gone black. Then Refresh Sync FOLLOW, live, where the display can
+// screen gone black. After a no, the mode it was in before (home) and the
+// question again: not seen there, the screen is stuck - nothing saved, and
+// that mode skipped from then on. Then Refresh Sync FOLLOW, live, where the display can
 // hold it and pictures are coming. What it found is the screen's profile
 // (display/screen_profile.hpp); Screen Mode Auto and Refresh Sync AUTO use it
 // at once - no restart. docs/screen-calibration.md.
 #include "hud/osd_detail.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 
@@ -64,6 +67,11 @@ void OSD::open_cal_intro(const std::string& reason, uint64_t deadline_ms) {
     const std::string follow = platform::caps().phase_lock ? dev->fastest_listed_key() : std::string();
     if (modes.empty() && follow.empty()) return cannot("This screen has no mode to try.");
     cal_plan_ = std::make_unique<display::CalibrationRun>(std::move(modes), follow);
+    cal_plan_->set_home(display::Display::kCalHomeKey,
+                        text("%dx%d @ %d Hz", dev->mode().w, dev->mode().h, dev->mode().hz));
+    cal_plan_->set_skip(profile().skip);
+    cal_skipped_ = cal_plan_->skipping();
+    cal_retry_ = false;
     cal_camera_fps_ = fps;
     cal_size_ = text("%dx%d", dev->mode().w, dev->mode().h);
     cal_plan_->set_follow_fps(fps > 0 ? fps : 100);   // made-up pictures, with none coming: 100 fps
@@ -72,6 +80,16 @@ void OSD::open_cal_intro(const std::string& reason, uint64_t deadline_ms) {
     cal_intro_deadline_ms_ = deadline_ms;
     cal_intro_ms_ = steady_ms();
     printf("menu: screen calibration - its intro, Enter starts it\n");
+}
+
+// The intro's RIGHT: the modes a past run left the screen stuck at tried
+// too, or skipped again.
+void OSD::toggle_cal_retry() {
+    if (!cal_intro_ || !cal_plan_ || cal_skipped_.empty()) return;
+    cal_retry_ = !cal_retry_;
+    cal_plan_->set_skip(cal_retry_ ? std::vector<std::string>() : cal_skipped_);
+    printf("menu: screen calibration - skipped modes %s\n", cal_retry_ ? "tried too" : "skipped");
+    render_requested = true;
 }
 
 // The intro or the result gone: the menu back as it was before.
@@ -115,6 +133,8 @@ void OSD::calibration_begin_step() {
         cal_follow_on_ = false;
         dev->set_sync_mode(0);
         printf("calibrate: Refresh Sync FOLLOW in %s - its mode first\n", key.c_str());
+    } else if (cal_run_->stage() == display::CalibrationRun::Stage::Check) {
+        printf("calibrate: back to %s - is the picture back?\n", cal_run_->home_label().c_str());
     } else {
         printf("calibrate: %zu of %zu - %s\n", cal_run_->index() + 1, cal_run_->count(), cal_run_->mode().label.c_str());
     }
@@ -125,13 +145,21 @@ void OSD::calibration_begin_step() {
 
 void OSD::calibration_answer(bool yes, const char* how) {
     const bool follow = cal_run_->stage() == display::CalibrationRun::Stage::Follow;
-    printf("calibrate: %s - %s\n", follow ? "FOLLOW" : cal_run_->mode().key.c_str(), how);
+    const bool check = cal_run_->stage() == display::CalibrationRun::Stage::Check;
+    if (check)
+        printf("calibrate: back in %s - %s\n", cal_run_->home_label().c_str(), yes ? "the picture is back" : "still nothing");
+    else
+        printf("calibrate: %s - %s\n", follow ? "FOLLOW" : cal_run_->mode().key.c_str(), how);
     if (follow) {
         dev->set_sync_mode(0);
         dev->simulate_pictures(0);
     }
     cal_tone_ = yes ? kCalToneCue : kCalToneNo;
     cal_run_->answer(yes);
+    if (cal_run_->stage() == display::CalibrationRun::Stage::Stuck) {
+        end_calibration_stuck();
+        return;
+    }
     calibration_begin_step();
 }
 
@@ -215,6 +243,7 @@ kestrel_ui::Prompt OSD::calibration_prompt() {
     if (cal_run_->stage() == display::CalibrationRun::Stage::Follow)
         return screen::cal_follow(*cal_run_, cal_follow_on_, cal_follow_sim_ ? (cal_camera_fps_ > 0 ? cal_camera_fps_ : 100) : 0,
                                   t >= (uint64_t)display::CalibrationRun::kFollowSettleMs, left);
+    if (cal_run_->stage() == display::CalibrationRun::Stage::Check) return screen::cal_check(*cal_run_, left);
     return screen::cal_step(*cal_run_, left);
 }
 
@@ -258,6 +287,36 @@ void OSD::end_calibration(bool save) {
         cal_result_ = screen::cal_stopped(cal_run_.get());
         cal_tone_ = kCalToneStop;
     }
+    cal_result_until_ms_ = steady_ms() + 60000;
+    cal_run_.reset();
+    screen_modes_stale_ = true;
+    render_requested = true;
+}
+
+// Under osd_mutex: the screen showed nothing even back in the mode it was in
+// - stuck in the last one tried. Nothing saved but that mode, skipped from
+// now on; everything else as it was, and a panel saying to turn the screen
+// off and on.
+void OSD::end_calibration_stuck() {
+    if (!cal_run_) return;
+    if (dev) dev->simulate_pictures(0);
+    const std::string after = cal_run_->label(cal_run_->stuck_key());
+    const std::string skip = cal_run_->skip_after_stuck();
+    if (!skip.empty()) {
+        display::ScreenProfile p = profile();
+        if (std::find(p.skip.begin(), p.skip.end(), skip) == p.skip.end()) p.skip.push_back(skip);
+        p.save(settings_);
+        settings_.flush();
+    }
+    printf("calibrate: screen stuck after %s, nothing saved%s%s\n", cal_run_->stuck_key().c_str(),
+           skip.empty() ? "" : "; skipped from now on: ", skip.c_str());
+    const std::string kept = settings_.get(display::setting::screen_mode(screen_id_));
+    dev->calibrate_end(profile().usable(kept) ? kept : std::string());
+    dev->set_sync_mode(cal_sync_was_);
+    dev->refollow();
+    cal_summary_ = "Calibration stopped: the screen stuck after " + after + ". Nothing saved.";
+    cal_result_ = screen::cal_stuck(cal_run_.get(), after, !skip.empty());
+    cal_tone_ = kCalToneStop;
     cal_result_until_ms_ = steady_ms() + 60000;
     cal_run_.reset();
     screen_modes_stale_ = true;

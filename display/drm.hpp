@@ -139,6 +139,9 @@ private:
     std::mutex cal_m_;
     bool cal_on_ = false, cal_show_ = false, cal_end_ = false;
     std::string cal_key_, cal_refused_;
+    // The mode before calibration (kCalHomeKey), on the event thread only.
+    bool cal_home_set_ = false, cal_home_unlisted_ = false;
+    drmModeModeInfo cal_home_{};
     bool calibration_step();             // on the event thread: true while calibrating
     bool show_key(const std::string& key);
     // A Screen Mode key as a timing on this connector: listed, standard, FAST.

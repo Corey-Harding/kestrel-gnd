@@ -48,15 +48,36 @@ inline std::string cal_upper(std::string s) {
     return s;
 }
 
+// "1280x720 @ 120 Hz, 1280x720 @ 100 Hz": the modes' words, without how
+// each is made.
+inline std::string cal_modes_text(const display::CalibrationRun& run, const std::vector<std::string>& keys) {
+    std::string s;
+    for (const std::string& k : keys) {
+        std::string l = run.label(k);
+        const size_t comma = l.find(',');
+        if (comma != std::string::npos) l.resize(comma);
+        s += (s.empty() ? "" : ", ") + l;
+    }
+    return s;
+}
+
 // Before it runs: what it does and the modes it will try. reason: why it is
 // offered ("New screen"; "" from the menu). left_s >= 0: it closes by itself
-// in that many seconds.
-inline kestrel_ui::Prompt cal_intro(const display::CalibrationRun* run, const std::string& reason, int left_s) {
+// in that many seconds. skipped: modes an earlier run left this screen
+// stuck at, and retry whether they are tried this time (RIGHT turns it).
+inline kestrel_ui::Prompt cal_intro(const display::CalibrationRun* run, const std::string& reason, int left_s,
+                                    const std::vector<std::string>& skipped = {}, bool retry = false) {
     kestrel_ui::Prompt p = cal_panel(reason.empty() ? "CALIBRATE SCREEN" : "CALIBRATE SCREEN  -  " + cal_upper(reason),
                                      {"Each mode below is tried in turn, with a beep.",
                                       "The screen can go black for a few seconds while it switches.",
                                       "Then: ENTER if the picture is stable, BACK if not, an arrow stops."},
                                      {{"ENTER", "Start"}, {"BACK", "Not now"}}, run);
+    if (run && !skipped.empty()) {
+        const std::string modes = cal_modes_text(*run, skipped);
+        p.lines.push_back(retry ? "Tried again this time: " + modes + "."
+                                : "Skipped: " + modes + " - it left this screen stuck before.");
+        p.keys.push_back({"RIGHT", retry ? "Skip them" : "Try them too"});
+    }
     if (left_s >= 0) {
         p.countdown = sync_text("%d s", left_s);
         p.footer = "Then it closes by itself";
@@ -70,6 +91,18 @@ inline kestrel_ui::Prompt cal_intro(const display::CalibrationRun* run, const st
 inline kestrel_ui::Prompt cal_step(const display::CalibrationRun& run, int left_s) {
     kestrel_ui::Prompt p = cal_panel(sync_text("CALIBRATE SCREEN  -  TEST %zu OF %zu", run.index() + 1, run.count()),
                                      {"Is the picture stable?", "The screen can take a few seconds to show a new mode."},
+                                     {{"ENTER", "Yes"}, {"BACK", "No"}, {"ARROW", "Stop"}}, &run);
+    p.countdown = sync_text("%d s", left_s);
+    p.footer = "No answer counts as no";
+    return p;
+}
+
+// After a no: back in the mode it was in before, which it showed - is the
+// picture back? left_s to answer.
+inline kestrel_ui::Prompt cal_check(const display::CalibrationRun& run, int left_s) {
+    kestrel_ui::Prompt p = cal_panel("CALIBRATE SCREEN  -  BACK TO " + cal_upper(run.home_label()),
+                                     {"Is the picture back?",
+                                      "If not, the screen is stuck in the last mode: the run stops."},
                                      {{"ENTER", "Yes"}, {"BACK", "No"}, {"ARROW", "Stop"}}, &run);
     p.countdown = sync_text("%d s", left_s);
     p.footer = "No answer counts as no";
@@ -115,6 +148,15 @@ inline kestrel_ui::Prompt cal_done(const display::CalibrationRun* run, size_t se
 // Stopped (an arrow, M): nothing saved.
 inline kestrel_ui::Prompt cal_stopped(const display::CalibrationRun* run) {
     return cal_panel("CALIBRATION STOPPED", {"Nothing saved: the screen is back as it was."}, {{"ENTER", "Close"}}, run);
+}
+
+// The screen stopped showing anything after `after` (its words), even back in
+// the mode it was in: nothing saved. skipped: that mode is not tried again.
+inline kestrel_ui::Prompt cal_stuck(const display::CalibrationRun* run, const std::string& after, bool skipped) {
+    std::vector<std::string> lines = {"The screen stopped showing a picture after " + after + ".",
+                                      "Turn the screen off and on (or unplug it), then calibrate again."};
+    lines.push_back(skipped ? "Nothing saved. That mode is skipped from now on." : "Nothing saved.");
+    return cal_panel("SCREEN STUCK", std::move(lines), {{"ENTER", "Close"}}, run);
 }
 
 // Where it cannot run, why.

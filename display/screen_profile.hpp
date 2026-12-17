@@ -5,7 +5,8 @@
 // picture through FOLLOW - and the questions it answers for Screen Mode,
 // Refresh Sync and their help. Stored as before: screen_cal_ok_/no_/conv_
 // <ID> (comma lists of Screen Mode's keys), screen_cal_sync_<ID> (bits),
-// screen_cal_offered_<ID> (bits).
+// screen_cal_offered_<ID> (bits), screen_cal_skip_<ID> (the modes a run
+// left the screen stuck at).
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +35,7 @@ inline bool key_unlisted(const std::string& key) {
 struct ScreenProfile {
     std::string id;                        // "" for a screen with no EDID ID: nothing kept
     std::vector<std::string> ok, no, conv; // Screen Mode's keys
+    std::vector<std::string> skip;         // left the screen stuck: not tried again
     int sync = 0;                          // sync_verified's bits
     int offered = 0;                       // a bit a camera rate (offered_bit)
 
@@ -46,6 +48,7 @@ struct ScreenProfile {
         p.conv = split(s.get(setting::screen_cal_conv(id)));
         p.sync = s.get(setting::screen_cal_sync(id));
         p.offered = s.get(setting::screen_cal_offered(id));
+        p.skip = split(s.get(setting::screen_cal_skip(id)));
         return p;
     }
     void save(Settings& s) const {
@@ -55,6 +58,7 @@ struct ScreenProfile {
         s.set(setting::screen_cal_conv(id), join(conv));
         s.set(setting::screen_cal_sync(id), sync);
         s.set(setting::screen_cal_offered(id), offered);
+        s.set(setting::screen_cal_skip(id), join(skip));
     }
 
     bool calibrated() const { return !ok.empty() || !no.empty(); }
