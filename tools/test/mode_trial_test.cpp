@@ -4,6 +4,10 @@
 #include <cstdio>
 static void check(bool ok,const char* message) {if(!ok)throw std::runtime_error(message);}
 int main() {try {
+        check(display::AscentMode{720,60}.scales_down() && display::AscentMode{1080,60}.scales_down() &&
+              display::AscentMode{720,50}.scales_down(), "720p50/60 and 1080p: the screen shrinks");
+        check(!display::AscentMode{720,100}.scales_down() && !display::AscentMode{720,120}.scales_down(),
+              "720p100/120: the decoder shrinks");
         display::ModeTrial trial(1080);
         trial.select(720); trial.restart=false; trial.started(100);
         check(trial.pending && trial.current==720 && trial.confirmed==1080, "Trial does not replace saved mode");

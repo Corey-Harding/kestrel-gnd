@@ -291,6 +291,7 @@ void VdecV4l2::decode() {
     std::array<bool, max_buffers> busy{}, held{};
     std::unordered_map<uint64_t, timing_stats> stamps;
     unsigned ncap = 0, stride = 0, coded_height = 0, width = 0, height = 0, left = 0, top = 0;
+    unsigned shown_w = 0, shown_h = 0;   // what each picture is handed on as
     uint64_t last_progress = now_us(), last_report = last_progress, last_submit = 0;
     while (!*stop_ && !quit_) {
         // Only this thread dequeues and requeues buffers. frame_ref pins each
@@ -439,9 +440,16 @@ void VdecV4l2::decode() {
                 // Picture Size: the decoder's scaler writes the picture
                 // smaller, centred; the rest of each buffer stays black.
                 const int pct = picture_scale_.load();
-                const Place at = fit(width, height, screen_w_.load(), screen_h_.load(), pct);
-                bool scaled = at.w != width && !left && !top;
-                if (pct < 100 && !scaled)
+                const unsigned screen_w = screen_w_.load(), screen_h = screen_h_.load();
+                // A screen that cannot shrink: the decoder writes the picture
+                // at the screen's size, the rest of the buffer unseen.
+                const bool shrink = must_shrink(width, height, screen_w, screen_h, screen_scales_down_.load());
+                const Place at = shrink ? place(screen_w, screen_h, pct) : fit(width, height, screen_w, screen_h, pct);
+                bool scaled = (shrink || at.w != width) && !left && !top;
+                if (shrink && !scaled)
+                    printf("v4l2: a %ux%u picture (cropped) is larger than this %ux%u screen, which cannot shrink it - not shown\n",
+                           width, height, screen_w, screen_h);
+                else if (pct < 100 && !scaled)
                     printf("v4l2: Picture Size %d%%: a %ux%u picture%s cannot sit where the UI is on this screen - full size\n",
                            pct, width, height, left || top ? " (cropped)" : "");
                 if (scaled) {
@@ -464,9 +472,11 @@ void VdecV4l2::decode() {
                         fprintf(stderr, "v4l2: no decoder scaler (%s); Picture Size needs newer fpvOS\n", strerror(errno));
                         scaled = false;
                     } else
-                        printf("v4l2: picture %ux%u at %u,%u (Picture Size %d%%)\n", at.w, at.h, at.x, at.y,
-                               picture_scale_.load());
+                        printf("v4l2: picture %ux%u at %u,%u (Picture Size %d%%%s)\n", at.w, at.h, at.x, at.y,
+                               picture_scale_.load(), shrink ? ", shrunk for the screen" : "");
                 }
+                shown_w = shrink && scaled ? screen_w : width;
+                shown_h = shrink && scaled ? screen_h : height;
                 picture_state_ = pct >= 100 ? 0 : scaled ? 1 : 2;
                 ncap = allocate(dev.fd, capture_type, c.value + (offline_ ? 1 : 3), cap);
                 for (unsigned i = 0; i < ncap; ++i) {
@@ -519,8 +529,8 @@ void VdecV4l2::decode() {
                 auto frame = std::make_shared<DecodedUnit>();
                 const uint64_t stamp = uint64_t(b.timestamp.tv_sec) * 1000000 + b.timestamp.tv_usec;
                 frame->pts = stamp ? stamp - 1 : 0;
-                frame->width = width;
-                frame->height = height;
+                frame->width = shown_w;
+                frame->height = shown_h;
                 frame->frame_ref = cap[b.index];
                 frame->has_prime_fd = true;
                 frame->prime_fd = cap[b.index]->prime_fd;

@@ -256,6 +256,9 @@ class Ar9311Screen final : public PlaneScreen {
     // dropped and said, not committed (a refused commit ends the session).
     bool any_scale_ = false;
     bool scannable(int w, int h) const {
+        // Shrinking garbles at this mode (AscentMode::scales_down).
+        if (!AscentMode{height_, kms_hz_}.scales_down() && (w > width_ || h > height_))
+            return false;
         if (!any_scale_)
             return (w == 1920 && h == 1080) || (w == width_ && h == height_);
         return w > 0 && h > 0 && !(w & 1) && !(h & 1) && w <= 1920 && h <= 1080 &&
@@ -1069,7 +1072,11 @@ class Ar9311Screen final : public PlaneScreen {
                 probe.data=uintptr_t(&candidate); probe.length=sizeof(candidate);
                 ctl(fd_,DRM_IOCTL_MODE_CREATEPROPBLOB,&probe,"HDMI capability probe");
                 Atomic test;
-                test.plane(primary_,crtc_.id,black_.fb,1920,1080,mode.width(),mode.height);
+                // Where the VO cannot shrink, the video stays the screen's size.
+                if(mode.scales_down())
+                    test.plane(primary_,crtc_.id,black_.fb,1920,1080,mode.width(),mode.height);
+                else
+                    test.plane(primary_,crtc_.id,blank_fb(mode.width(),mode.height),mode.width(),mode.height,mode.width(),mode.height);
                 test.plane(overlay_,crtc_.id,0,mode.width(),mode.height,mode.width(),mode.height);
                 test.add(connector_,{{"CRTC_ID",crtc_.id}});
                 test.add(crtc_,{{"MODE_ID",probe.blob_id},{"ACTIVE",1}});
@@ -1268,7 +1275,9 @@ class Ar9311Screen final : public PlaneScreen {
             initial.add(crtc_, {{"MODE_ID", mode_}, {"ACTIVE", 1}});
             initial.commit(fd_, DRM_MODE_ATOMIC_ALLOW_MODESET);
             active_ = true;
-            if(height_==720) {
+            // Not where the VO cannot shrink (720p100/120): the video
+            // stays at 720p there, the decoder shrinking (scales_down).
+            if(height_==720 && AscentMode{height_, kms_hz_}.scales_down()) {
                 Atomic prepare;
                 prepare.plane(primary_,crtc_.id,black_.fb,1920,1080,width_,height_);
                 prepare.plane(overlay_,crtc_.id,ui_[0].fb,width_,height_,width_,height_);

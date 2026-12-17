@@ -36,6 +36,16 @@ int main() {
         check(!whole(VdecV4l2::fit(1280, 720, 1920, 1080, 80), 1280, 720), "720p on a 1080p screen at 80%: scaled");
         check(!whole(VdecV4l2::fit(1920, 1080, 1280, 720, 60), 1920, 1080), "1080p on a 720p screen at 60%: scaled");
         check(whole(VdecV4l2::fit(1280, 720, 1920, 1080, 65), 1280, 720), "720p on a 1080p screen at 65%: no exact place, full size");
+        // A screen that cannot shrink (720p100/120): larger pictures are
+        // written at its size, Picture Size's place within it.
+        check(VdecV4l2::must_shrink(1920, 1080, 1280, 720, false), "1080p on a 720p screen that cannot shrink: the decoder shrinks");
+        check(!VdecV4l2::must_shrink(1920, 1080, 1280, 720, true), "1080p on a 720p screen that can: the screen shrinks");
+        check(!VdecV4l2::must_shrink(1280, 720, 1280, 720, false), "720p on a 720p screen: as it is");
+        check(!VdecV4l2::must_shrink(960, 720, 1280, 720, false), "A smaller picture: as it is (the screen enlarges)");
+        check(!VdecV4l2::must_shrink(1920, 1080, 0, 0, false), "No screen size: as it is");
+        const auto in = VdecV4l2::place(1280, 720, 80);
+        check(in.x % 64 == 0 && in.w % 16 == 0 && in.x + in.w <= 1280 && in.y + in.h <= 720,
+              "Picture Size 80% on 720p: a place the decoder can write");
         puts("PASS: picture place");
         return 0;
     } catch (const std::exception& e) {

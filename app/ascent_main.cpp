@@ -424,7 +424,13 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         // its own straight into its rows of the whole picture (fpvOS kernel
         // patch 0037), the live decoder letting go of the hardware meanwhile.
         // Not offered (VIDEO > Strips not listed) without the patch.
-        if (hal::Wave5Strips::available(o.platform.decoder_device)) {
+        // Nor where the screen cannot shrink (720p100/120): the strips'
+        // decoders write the whole picture at its own size.
+        const display::AscentMode screen_mode{o.platform.display_height,o.platform.display_hz};
+        if (!screen_mode.scales_down())
+            printf("strips: not offered at %s (whole pictures, the decoder shrinking them to the screen)\n",
+                   screen_mode.name().c_str());
+        else if (hal::Wave5Strips::available(o.platform.decoder_device)) {
             const std::string device=o.platform.decoder_device;
             link.set_strips(
                 // Unused: the strips' decoders are the joiner's own.
