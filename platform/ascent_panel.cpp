@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -65,14 +66,15 @@ bool key_down(const unsigned long *bits, unsigned code) {
     const unsigned width = 8 * sizeof(unsigned long);
     return (bits[code / width] >> (code % width)) & 1;
 }
-// The SteadyDigital's keys, one at a time as the Gnd485's ADC reports its
-// own: the first held in the board's order wins.
-PanelKey steadydigital_key(int fd, bool &ok) {
-    unsigned long bits[(KEY_MAX + 8 * sizeof(unsigned long)) / (8 * sizeof(unsigned long))]{};
+// A board's keys, one at a time as the Gnd485's ADC reports its own: the
+// first held in the board's order wins.
+template <typename ButtonT, size_t N>
+PanelKey evdev_keys(int fd, const ButtonT (&buttons)[N], bool &ok) {
+    unsigned long bits[(KEY_MAX + 8 * sizeof(unsigned long)) / (8 * sizeof(unsigned long)) ]{};
     ok = ioctl(fd, EVIOCGKEY(sizeof(bits)), bits) >= 0;
     if (!ok)
         return PanelKey::None;
-    for (const auto &button : board::steadydigital::buttons)
+    for (const auto &button : buttons)
         if (key_down(bits, button.code))
             return button.key;
     return PanelKey::None;
@@ -89,10 +91,20 @@ struct AscentPanel::Impl {
     std::mutex mutex;
     std::condition_variable wake;
     bool stop = false;
+    bool keys_draco = false; // the keys device is the Draco's, not the SteadyDigital's
     std::vector<PanelEvent> events;
     std::thread inputs;
     Impl() {
-        if (board_is(board::steadydigital::compatible)) {
+        if (board_is(board::draco::compatible)) {
+            keys_draco = true;
+            keys.value = open_evdev(board::draco::keys_device);
+            // Another kestrel-gnd holding the keys gets them, as with the ADC.
+            if (keys.value >= 0 && flock(keys.value, LOCK_EX | LOCK_NB) != 0) {
+                close(keys.value);
+                keys.value = -1;
+            }
+            printf("panel: Draco keys=%s\n", keys.value >= 0 ? "ready" : "unavailable");
+        } else if (board_is(board::steadydigital::compatible)) {
             keys.value = open_evdev(board::steadydigital::keys_device);
             // Another kestrel-gnd holding the keys gets them, as with the ADC.
             if (keys.value >= 0 && flock(keys.value, LOCK_EX | LOCK_NB) != 0) {
@@ -221,7 +233,8 @@ struct AscentPanel::Impl {
             }
             if (keys.value >= 0) {
                 bool ok = false;
-                const PanelKey key = steadydigital_key(keys.value, ok);
+                const PanelKey key = keys_draco ? evdev_keys(keys.value, board::draco::buttons, ok)
+                                                : evdev_keys(keys.value, board::steadydigital::buttons, ok);
                 report(ok, keys_failed, "keys");
                 push(gpio_keys.sample(key, ok, now_ms()));
             }

@@ -107,6 +107,25 @@ constexpr Button buttons[] = {{KEY_WPS_BUTTON, Key::Link}, {KEY_ENTER, Key::Rec}
                               {KEY_ESC, Key::OkBack}};
 } // namespace steadydigital
 
+// HGLRC Draco VRX: eight GPIO keys as one polled evdev device (fpvOS DT
+// label "draco-keys"), the SteadyDigital's layout plus its own RECORD key
+// and CONNECT pair key. OK and Back are their own keys, as on the Gnd485,
+// and the d-pad centre is OK - no tilt onto a direction to guard against.
+// No beeper.
+namespace draco {
+constexpr const char *compatible = "hglrc,draco-vrx";
+constexpr const char *keys_device = "draco-keys";
+struct Button {
+    unsigned code; // evdev key code
+    Key key;
+};
+// One key at a time: the first held in this order wins. PAIR comes first,
+// as on the SteadyDigital, then the dedicated RECORD key.
+constexpr Button buttons[] = {{KEY_CONNECT, Key::Link}, {KEY_RECORD, Key::Rec}, {KEY_UP, Key::Up},
+                              {KEY_DOWN, Key::Down},    {KEY_LEFT, Key::Left},  {KEY_RIGHT, Key::Right},
+                              {KEY_ENTER, Key::Ok},     {KEY_BACK, Key::Back}};
+} // namespace draco
+
 inline bool direction(Key key) {
     return key == Key::Up || key == Key::Down || key == Key::Left || key == Key::Right;
 }
