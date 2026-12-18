@@ -48,7 +48,8 @@ int display_choice(const UiPreferences& p, const std::string& id);
 //               Battery Type, Battery Cells, Voltage Offset
 //  OTHER        Link, the edge warning (link_edge_warning); Recording, BEEP
 //               and SCREEN (REC on the HUD, rec_indicator); with a beeper,
-//               Key Press and Pairing Tones, OFF or BEEP
+//               Key Press, Pairing Tones and Startup Tone (startup_beep),
+//               OFF or BEEP
 // A row that can warn both ways reads OFF, BEEP, SCREEN or BOTH; one way
 // only, OFF or that way.
 std::vector<MenuRow> alerts_rows(const UiPreferences& p, const HudCaps& caps, bool beeper);

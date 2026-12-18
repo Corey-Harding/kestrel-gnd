@@ -45,7 +45,7 @@ int main() {
         p.theme = 2; p.fps = 30; p.repeat = false; p.per_cell = false; p.clock = 3;
         p.bf_osd = true; p.debug = true; p.dynamic = 3; p.ui_scale = 13; p.link_edge_warning = false;
         p.fps_counter = true; p.battery = 1; p.battery_cells = 4; p.voltage_offset_mv = 850; p.hud_warnings = true;
-        p.beeps = kBeepKeys | kBeepPairing; p.supply_warning = false; p.rec_on_arm = true;
+        p.beeps = kBeepKeys | kBeepPairing; p.supply_warning = false; p.rec_on_arm = true; p.startup_beep = false;
         p.canopy_layout.at(0, canopy::Slot::Small2) = canopy::Field::Altitude;
         p.canopy_layout.at(1, canopy::Slot::Big) = canopy::Field::None;
         p.canopy_layout.at(1, canopy::Slot::Row2) = canopy::Field::FlightRow;
@@ -60,10 +60,17 @@ int main() {
                   "ON 12H is clock_show ALWAYS, clock_mode 12H, as the VRX Pro keeps them");
             check(back.get(hud::setting::volt_mode) == 1, "PACK is the VRX Pro's volt_mode 1");
             check(back.get(hud::setting::beeps) == 10, "ALERTS: Key Press and Pairing Tones on, as beeps 10");
+            check(back.text(hud::setting::startup_beep) == "false", "Startup Tone OFF is startup_beep false");
             check(back.get(hud::setting::canopy_slot(0, canopy::Slot::Small2)) == "altitude" &&
                   back.get(hud::setting::canopy_slot(1, canopy::Slot::Big)) == "none" &&
                   back.text(hud::setting::canopy_slot(0, canopy::Slot::Big)).empty(),
                   "The canopy's spots: canopy_<side>_<spot>, a field's id, defaults left out");
+        }
+        {   // A file saved before Startup Tone existed (beeps but no startup_beep): the tone on.
+            write(conf, "beeps: 10\n");
+            Settings s; s.load(conf);
+            const UiPreferences old_file = load_preferences(s);
+            check(old_file.beeps == 10 && old_file.startup_beep, "An older beeps leaves the start-up tone on");
         }
         {   // Only what is in the file or not the receiver's default: no keys of the other receiver's rows.
             write(conf, "");

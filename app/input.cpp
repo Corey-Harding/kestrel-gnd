@@ -90,6 +90,8 @@ void* vrx_button_thread_func(void* arg) {
 	SchedulingHelper::set_thread_params_max_realtime("VRX_BTN", 10);
 	const std::unique_ptr<platform::NativePanel> panel = platform::make_native_panel();
 	if (osd) osd->set_has_beeper(panel->has_buzzer());   // ALERTS' sounds
+	// The start-up tone, where ALERTS > Startup Tone has it (on with no OSD).
+	if (!osd || osd->startup_beep()) panel->beep(platform::PanelTone::Startup);
 	const bsp::RemotePort& rp = bsp::board().remote;
 	platform::RcButtonSource rc_buttons(
 	    {rp.uart, rp.uart_device, rp.uart_driver, rp.gpiochip, rp.gpio_line, rp.gpio_tx_line}, g_rc_buttons_channel);

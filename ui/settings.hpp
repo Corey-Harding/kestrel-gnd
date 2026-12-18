@@ -46,6 +46,9 @@ inline constexpr Setting<bool> fps_counter{"fps_counter", false};
 // ALERTS' sounds on, as ui/beeps.hpp's bits (1 craft battery, 2 key press,
 // 4 recording, 8 pairing tones, 16 receiver battery); 29, all but the clicks.
 inline constexpr Setting<int> beeps{"beeps", 29};
+// ALERTS > Startup Tone: the beep as the receiver comes up. A key of its own,
+// not a bit of beeps, so a beeps saved before it existed leaves it on.
+inline constexpr Setting<bool> startup_beep{"startup_beep", true};
 inline constexpr Setting<int> ui_fps{"ui_fps", 60};
 inline constexpr Setting<bool> key_repeat{"key_repeat", true};
 // The receiver's own pack, for its low-supply warning: 0 LiPo, 1 Li-ion;

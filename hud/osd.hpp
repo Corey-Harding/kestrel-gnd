@@ -1085,6 +1085,8 @@ class OSD : public display::VideoListener {
         // Calibrate Screen's beep to play now (platform::PanelTone's value), -1 none.
         int take_cal_tone();
         bool beep_on(int kind);
+        // ALERTS > Startup Tone (UiPreferences::startup_beep).
+        bool startup_beep();
         // DVR > Record on Arm's ask of the recorder, taken by the front
         // panel's thread (app/input.cpp), which records and beeps as REC does:
         // 0 nothing, 1 start, 2 stop `file` (only if it is still the one open).

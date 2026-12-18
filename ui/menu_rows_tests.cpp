@@ -114,7 +114,7 @@ int main() {
             UiPreferences b;
             auto all = alerts_rows(b, ar, true);
             check(names(all) == "AIR UNIT, Battery, GROUND UNIT, Battery, Battery Type, Battery Cells, Voltage Offset, "
-                                "OTHER, Link, Recording, Key Press, Pairing Tones",
+                                "OTHER, Link, Recording, Key Press, Pairing Tones, Startup Tone",
                   "ALERTS with a beeper, in its order: " + names(all));
             check(find(all, "voltage_offset")->value == "0.00 (12.00V)", "Voltage Offset shows the reading it gives");
             check(find(all, "alert_craft_battery")->options == std::vector<std::string>{"OFF", "BEEP", "SCREEN", "BOTH"} &&
@@ -122,7 +122,11 @@ int main() {
             check(find(all, "alert_receiver_battery")->value == "BOTH", "Receiver Battery by default: the alarm and its colour");
             check(find(all, "link_edge_warning")->value == "SCREEN" && find(all, "AIR UNIT")->heading && find(all, "GROUND UNIT")->heading && find(all, "OTHER")->heading, "Link on, three headings");
             check(find(all, "beep_keys")->value == "OFF" && find(all, "alert_recording")->value == "BOTH" &&
-                  find(all, "beep_link")->value == "BEEP", "The clicks off by default, the rest on");
+                  find(all, "beep_link")->value == "BEEP" && find(all, "startup_beep")->value == "BEEP",
+                  "The clicks off by default, the rest on (the start-up tone too)");
+            check(set_alerts_choice(b, "startup_beep", 0, ar, true) && !b.startup_beep && b.beeps == UiPreferences{}.beeps,
+                  "Startup Tone OFF: its own preference, no beeps bit");
+            b.startup_beep = true;
             check(find(all, "alert_recording")->options == std::vector<std::string>{"OFF", "BEEP", "SCREEN", "BOTH"} &&
                   find(all, "beep_keys")->options == std::vector<std::string>{"OFF", "BEEP"}, "Recording both ways, the clicks a beep");
             check(set_alerts_choice(b, "alert_recording", 1, ar, true) && !b.rec_indicator && beep_on(b.beeps, kBeepRecording),

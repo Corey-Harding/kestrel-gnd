@@ -55,16 +55,9 @@ class P1Panel final : public NativePanel {
         }
         printf("panel: P1 evdev=%s\n", fd_ >= 0 ? path_.c_str() : "unavailable");
         // Only the run that owns the keypad drives the beeper: a second
-        // instance stays quiet. The stock goggles beep once as they come up;
-        // so do these - once per process: a session recreated in place (a new
-        // Picture Size, a screen mode trial) builds a new panel but is no new
-        // start, so it plays nothing.
-        if (fd_ >= 0) {
-            beeper_ = std::make_unique<BoxBeeper>(bsp::board().beeper);
-            static bool started = false;
-            if (!started) beeper_->play(BoxBeeper::Tone::Startup);
-            started = true;
-        }
+        // instance stays quiet. The start-up tone is the app's to play
+        // (ALERTS > Startup Tone).
+        if (fd_ >= 0) beeper_ = std::make_unique<BoxBeeper>(bsp::board().beeper);
     }
     ~P1Panel() override { if (fd_ >= 0) close(fd_); }
     std::vector<PanelEvent> take() override {

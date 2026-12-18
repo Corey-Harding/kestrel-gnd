@@ -108,6 +108,7 @@ UiPreferences load_preferences(Settings& s, const UiPreferences& defaults) {
     if (has(s, fps_counter)) p.fps_counter = s.get(fps_counter);
     static_assert(beeps.def == kBeepDefault, "ALERTS' sounds by default, in the settings as in the model");
     if (has(s, beeps)) { const int v = s.get(beeps); if (v >= 0 && v <= kBeepAll) p.beeps = v; }
+    if (has(s, startup_beep)) p.startup_beep = s.get(startup_beep);
     if (has(s, ui_fps)) { const int v = s.get(ui_fps); if (v >= 1 && v <= 60) p.fps = v; }
     if (has(s, key_repeat)) p.repeat = s.get(key_repeat);
     if (has(s, rx_battery)) { const int v = s.get(rx_battery); if (v == 0 || v == 1) p.battery = v; }
@@ -160,6 +161,7 @@ void store_preferences(Settings& s, const UiPreferences& p, const UiPreferences&
     put(ui_scale, p.ui_scale / 10.0f, p.ui_scale != d.ui_scale);
     put(fps_counter, p.fps_counter, p.fps_counter != d.fps_counter);
     put(beeps, p.beeps, p.beeps != d.beeps);
+    put(startup_beep, p.startup_beep, p.startup_beep != d.startup_beep);
     put(ui_fps, p.fps, p.fps != d.fps);
     put(key_repeat, p.repeat, p.repeat != d.repeat);
     put(rx_battery, p.battery, p.battery != d.battery);

@@ -17,6 +17,7 @@ inline PwmBeeper::Tone beeper_tone(PanelTone tone) {
     case PanelTone::Critical: return PwmBeeper::Tone::CriticalBattery;
     case PanelTone::RecordStart: return PwmBeeper::Tone::RecordStart;
     case PanelTone::RecordStop: return PwmBeeper::Tone::RecordStop;
+    case PanelTone::Startup: return PwmBeeper::Tone::Startup;
     }
     return PwmBeeper::Tone::Click;
 }

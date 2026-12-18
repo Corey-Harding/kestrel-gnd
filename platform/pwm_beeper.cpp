@@ -1,6 +1,7 @@
 #include "platform/pwm_beeper.hpp"
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -164,17 +165,15 @@ std::vector<PwmBeeper::Step> PwmBeeper::pattern(Tone tone) const {
     case Tone::RecordStop: return repeat(2, 150, 120);
     case Tone::Startup:
         if (startup_stock_) return repeat(1, 1500, 0);
-        {
-            // The "Let's Go" opening claps (The Routers, 1962) at 141 bpm, as
-            // timed from the record: q q e e q | e e e (e rest) e q.
-            constexpr int q = 425, e = 212, clap = 70;
-            std::vector<Step> p;
-            for (int gap : {q, q, e, e, q, e, e, e, q, e}) p.push_back({clap, gap - clap});
-            p.push_back({clap, 0});
-            return p;
-        }
+        // "Lock-on": two pings searching, then a rising chirp as the link
+        // locks, landing on the box's own pitch (its transducer's loudest).
+        return {{40, 70, -12}, {40, 180, -12}, {55, 20, -9}, {55, 20, -5}, {55, 40, -2}, {300, 0, 0}};
     }
     return repeat(1, 100, 0);
+}
+
+unsigned PwmBeeper::step_period(unsigned base_ns, int semitones) {
+    return semitones ? unsigned(std::lround(base_ns / std::exp2(semitones / 12.0))) : base_ns;
 }
 
 void PwmBeeper::run() {
@@ -187,9 +186,11 @@ void PwmBeeper::run() {
         cancel_ = false;
         const auto steps = pattern(*tone_);
         tone_.reset();
-        if (!set_period(*playing_ == Tone::CriticalBattery ? alert_period_ns_ : period_ns_)) { fail(); return; }
+        const unsigned base = *playing_ == Tone::CriticalBattery ? alert_period_ns_ : period_ns_;
+        if (!set_period(base)) { fail(); return; }
         for (const auto &step : steps) {
             if (stop_) break;
+            if (!set_period(step_period(base, step.semitones))) { fail(); return; }
             if (!write_value(channel_path_ + "/enable", 1)) { fail(); return; }
             const bool interrupted = wake_.wait_for(lock, std::chrono::milliseconds(step.on_ms), preempted);
             if (!off()) { fail(); return; }

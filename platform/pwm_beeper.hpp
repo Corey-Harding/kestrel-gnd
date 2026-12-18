@@ -39,9 +39,13 @@ class PwmBeeper {
     void play(Tone tone);
     // Ends the binding pattern; a success beep already sounding plays out.
     void quiet();
+    // The PWM period of a note `semitones` from base_ns (a step's pitch).
+    static unsigned step_period(unsigned base_ns, int semitones);
 
   private:
-    struct Step { int on_ms, off_ms; };
+    // A step's pitch: semitones from the tone's own (the box's pitch, or the
+    // critical alarm's), 0 for that pitch itself.
+    struct Step { int on_ms, off_ms, semitones = 0; };
     bool start(const bsp::BeeperPwm &pwm, bool reclaim);
     bool off();
     bool set_period(unsigned period_ns);

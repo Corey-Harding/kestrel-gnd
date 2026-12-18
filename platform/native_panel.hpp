@@ -6,7 +6,7 @@
 
 namespace platform {
 // RecordStart and RecordStop: one beep when a recording starts, two when it ends.
-enum class PanelTone { Click, Failure, Warning, Critical, RecordStart, RecordStop };
+enum class PanelTone { Click, Failure, Warning, Critical, RecordStart, RecordStop, Startup };
 // Board-selected native controls. Generic evdev/control-socket input remains
 // in the UI; a board without a validated hardware backend returns no events.
 class NativePanel {

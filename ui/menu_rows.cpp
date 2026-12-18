@@ -203,6 +203,7 @@ int alerts_choice(const UiPreferences& p, const std::string& id, const HudCaps& 
     if (id == "battery_cells") return p.battery_cells;
     if (id == "voltage_offset") return (p.voltage_offset_mv + 1000) / 50;
     if (id == "link_edge_warning") return p.link_edge_warning;
+    if (id == "startup_beep") return p.startup_beep ? 1 : 0;
     for (const BeepRow& r : kBeepRows) if (id == r.id) return beep_on(p.beeps, r.bit) ? 1 : 0;
     return -1;
 }
@@ -221,6 +222,7 @@ bool set_alerts_choice(UiPreferences& p, const std::string& id, int v, const Hud
     else if (id == "battery_cells" && in(7)) p.battery_cells = v;
     else if (id == "voltage_offset" && in(51)) p.voltage_offset_mv = v * 50 - 1000;
     else if (id == "link_edge_warning" && in(2)) p.link_edge_warning = v;
+    else if (id == "startup_beep" && in(2)) p.startup_beep = v != 0;
     else {
         for (const BeepRow& r : kBeepRows)
             if (id == r.id && in(2)) { set_bit(p.beeps, r.bit, v != 0); return true; }
@@ -274,8 +276,11 @@ std::vector<MenuRow> alerts_rows(const UiPreferences& p, const HudCaps& caps, bo
     rows.push_back(choice("alert_recording", "Recording", at("alert_recording"), way_names(recording_ways(beeper)),
         "BEEP: one beep when a recording starts, two when it ends, three when one would not start. SCREEN: REC "
         "and its running time, small, at the bottom centre while recording."));
-    if (beeper)
+    if (beeper) {
         for (const BeepRow& r : kBeepRows) rows.push_back(choice(r.id, r.name, at(r.id), {"OFF", "BEEP"}, r.help));
+        rows.push_back(choice("startup_beep", "Startup Tone", at("startup_beep"), {"OFF", "BEEP"},
+            "A short chirp as the receiver comes up, ready to link."));
+    }
     return rows;
 }
 

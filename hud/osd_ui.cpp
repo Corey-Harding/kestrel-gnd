@@ -238,6 +238,13 @@ bool OSD::beep_on(int kind) {
     return kestrel_ui::beep_on(beeps, kind);
 }
 
+bool OSD::startup_beep() {
+    pthread_mutex_lock(&osd_mutex);
+    const bool on = prefs_.startup_beep;
+    pthread_mutex_unlock(&osd_mutex);
+    return on;
+}
+
 int OSD::battery_alarm(uint64_t now_us) {
     // Its own reading of the supply (the ADC, at most every 400 ms): the HUD's
     // is taken only while it draws.

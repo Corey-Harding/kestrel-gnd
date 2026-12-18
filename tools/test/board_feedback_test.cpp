@@ -176,7 +176,19 @@ static void test_beeper() {
         std::this_thread::sleep_for(std::chrono::milliseconds(900));
         b.play(platform::PwmBeeper::Tone::Click);
         CHECK(settles(ch / "period", "260000", 200));
+        // The start-up "Lock-on": its pings an octave below the box's pitch,
+        // ending on that pitch.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        b.play(platform::PwmBeeper::Tone::Startup);
+        CHECK(settles(ch / "period", "520000", 100));
+        CHECK(settles(ch / "period", "260000", 1500));
+        CHECK(settles(ch / "enable", "0", 800));
     }
+    // A note's period: an octave down is twice the period, up is half.
+    CHECK(platform::PwmBeeper::step_period(260000, 0) == 260000);
+    CHECK(platform::PwmBeeper::step_period(260000, -12) == 520000);
+    CHECK(platform::PwmBeeper::step_period(260000, 12) == 130000);
+    CHECK(platform::PwmBeeper::step_period(250000, -2) == 280616);
     {
         // A unit whose tree lacks the controller (the SteadyDigital) has none.
         Sysfs s;

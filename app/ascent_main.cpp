@@ -820,6 +820,12 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         auto beep = [&](int kind, platform::PanelTone tone = platform::PanelTone::Click) {
             if (kestrel_ui::beep_on(model.beeps, kind)) panel->beep(tone);
         };
+        // The start-up tone, where ALERTS > Startup Tone has it: once per
+        // process - a session recreated in place (a new Picture Size, a
+        // screen mode trial) builds a new panel but is no new start.
+        static bool started = false;
+        if (!started && model.startup_beep) panel->beep(platform::PanelTone::Startup);
+        started = true;
         model.control_path = o.control;
         model.hud_style = o.vector ? "vector" : "canopy";
         // Passive HUD telemetry can rebuild large canopy images. Keep that
