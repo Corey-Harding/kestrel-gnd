@@ -28,7 +28,11 @@ struct SystemState {
 struct SystemPaths {
     std::string bringup = "/ar8030soc/bb_only.sh";
     std::string firmware_dir = "/lib/firmware";                   // where the radio's images are
-    std::string image = "analogascention.img";                    // in firmware_dir
+    std::string image = "analogascention.img";                    // in firmware_dir: the CPU path's
+    // AnalogAscention's DMA stream with antenna diversity (stream mode 59, its
+    // fast decoder: about a fifth of the CPU path's CPU time), in firmware_dir
+    // where installed: preferred to image (radio_image).
+    std::string image_dma = "analogascention-dmadiv.img";
     std::string hd_config = "/lib/firmware/bb_config_gnd_open8030.json";
     std::string state_dir = "/run/kestrel-analog";                // the radio config made for analog
     std::string config_name = "analogascention.json";
@@ -43,7 +47,12 @@ struct SystemPaths {
     std::string irq_dir = "/proc/irq";                                     // <n>/smp_affinity
 };
 
-// The image is installed and the HD config is there: analog can be offered.
+// The analog radio image a session loads: image_dma where it is installed,
+// else image.
+std::string radio_image(const SystemPaths& p = SystemPaths());
+// That image is the DMA stream's: the engine's sample path 1.
+bool dma_stream(const SystemPaths& p = SystemPaths());
+// An analog image is installed and the HD config is there: analog can be offered.
 bool installed(const SystemPaths& p = SystemPaths());
 
 // The radio config for analog: the HD config with its one "freq" list replaced

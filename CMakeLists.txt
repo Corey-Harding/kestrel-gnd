@@ -185,12 +185,20 @@ kestrel_module(display FOLDERS display DEPS hal
 # The analog receiver: AnalogAscention's engine (third_party/analogascention,
 # its demodulator built as its own Makefile builds it) on the radio's client.
 set(_aa_srcs third_party/analogascention/aa_engine.c third_party/analogascention/ardsp.c
-             third_party/analogascention/aa_latdbg.c third_party/analogascention/aa_rxlog.c)
-set(_aa_flags "-O3 -ffast-math -w")
+             third_party/analogascention/dma_tl.c third_party/analogascention/dma_tl4.c
+             third_party/analogascention/aa_latdbg.c third_party/analogascention/aa_rxlog.c
+             third_party/analogascention/aa_fast.c)
+set(_aa_flags "-O3 -ffast-math -w -DAA_FAST")   # (AA_FAST: the fast decoder in, as AnalogAscention builds it)
+# The lean decoder (aaf.c) as AnalogAscention builds it: its reference
+# arithmetic models the CPU's half-precision floats exactly, so no -ffast-math.
+set(_aaf_flags "-O3 -w")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     string(APPEND _aa_flags " -mcpu=cortex-a55")
+    string(APPEND _aaf_flags " -mcpu=cortex-a55")
 endif()
 set_source_files_properties(${_aa_srcs} PROPERTIES COMPILE_FLAGS "${_aa_flags}")
+set_source_files_properties(third_party/analogascention/aaf.c PROPERTIES COMPILE_FLAGS "${_aaf_flags}")
+list(APPEND _aa_srcs third_party/analogascention/aaf.c)
 kestrel_module(analog FOLDERS analog DEPS hal system
     SOURCES analog/analog_system.cpp analog/receiver.cpp ${_aa_srcs}
     LIBS ${_ar8030_libs} pthread m)

@@ -4,12 +4,14 @@
 // pressed as the buttons would, and each screen it draws written to OUTDIR as
 // a PNG, with a digest of its pixels:
 //
-//   hud_shot OUTDIR [canopy | arena | arena_full | off | scenes] [render node]
+//   hud_shot OUTDIR [canopy | arena | arena_full | off | scenes | analog] [render node]
 //
 // canopy (the default) takes the idle screen, the HUD, every tab of the
 // menu and the channel page, and with HUD_SHOT_DVR the gallery; the other
 // HUD styles the idle screen and the HUD. Every style ends with the freestyle
-// tricks: a trick landed, a combo, the flight's card. The render node is
+// tricks: a trick landed, a combo, the flight's card. analog takes the
+// analog receiver's channel page (a search finished, a picture locked) in
+// its SPECTRUM view (the default), the cursor on VIEW, then GRID. The render node is
 // /dev/dri/renderD128 unless given.
 //
 // canopy then draws, and scenes draws alone, the UI simulator's scenes
@@ -63,7 +65,9 @@
 #include "tools/test/fake_parts.hpp"
 #include "motion/tricks.hpp"
 #include "hud/settings.hpp"
+#include "region/settings.hpp"
 #include "region/zones.hpp"
+#include "system/gnd/analog_channels.hpp"
 #include "render/gl_context.hpp"
 #include "hal/wifi_ap.hpp"
 #include "ui/sim_scenes.hpp"
@@ -140,6 +144,19 @@ void write_png(const std::string& path) {
 }
 
 using namespace fake_parts;
+struct FakeAnalog : Fake<gnd::Analog> {
+    void set_analog(bool on) override { s.mode = on ? gnd::ANALOG_ON : gnd::ANALOG_OFF; publish(); }
+    void tune(int mhz) override { s.freq_mhz = mhz; publish(); }
+    void set_antenna(int mode) override { s.ant_mode = mode; publish(); }
+    void set_standard(int mode) override { s.standard = mode; publish(); }
+    void set_sharpness(int level) override { s.sharpness = level; publish(); }
+    void set_noise_reduction(bool on) override { s.noise_reduction = on; publish(); }
+    void set_colour(bool on) override { s.colour = on; publish(); }
+    void set_no_signal(int) override {}
+    void search() override {}
+    void search_cancel() override {}
+    void set_option(int id, int value) override { s.opt[id] = value; publish(); }
+};
 
 struct Rig {
     FakeCamera camera;
@@ -149,6 +166,7 @@ struct Rig {
     FakeFc fc;
     FakeRadio radio;
     FakeTiming timing;
+    FakeAnalog analog;
     hud::Parts parts{camera, encoder, air_radio, unit, fc, radio, timing};
     gnd::RadioState& st = radio.s;
     air::UnitState& air = unit.s;
@@ -283,13 +301,14 @@ int main(int argc, char** argv) {
     // anything asks platform::caps().
     setenv("KESTREL_SIM_REFRESH_SYNC", "1", 1);
     if (argc < 2) {
-        fprintf(stderr, "usage: %s OUTDIR [canopy|arena|arena_full|off|scenes] [render node]\n", argv[0]);
+        fprintf(stderr, "usage: %s OUTDIR [canopy|arena|arena_full|off|scenes|analog] [render node]\n", argv[0]);
         return 2;
     }
     const std::string style = argc > 2 ? argv[2] : "canopy";
     const char* node = argc > 3 ? argv[3] : "/dev/dri/renderD128";
     const bool scenes_only = style == "scenes";
-    const int overlay = style == "off" ? 0 : (style == "canopy" || scenes_only) ? 1 : style == "arena" ? 2 : style == "arena_full" ? 3 : -1;
+    const bool analog = style == "analog";
+    const int overlay = style == "off" ? 0 : (style == "canopy" || scenes_only || analog) ? 1 : style == "arena" ? 2 : style == "arena_full" ? 3 : -1;
     if (overlay < 0) { fprintf(stderr, "unknown style %s\n", style.c_str()); return 2; }
     const char* hs = getenv("HUD_SHOT_HEIGHT");
     const int screen_h = hs && atoi(hs) == 720 ? 720 : 1080, screen_w = screen_h == 720 ? 1280 : 1920;
@@ -309,6 +328,7 @@ int main(int argc, char** argv) {
     settings.set(hud::setting::clock_show, 0);
     settings.set(hud::setting::bg_video_enabled, false);
     settings.set(hud::setting::hud_overlay, overlay);
+    if (analog) settings.set(region::setting::time_zone, std::string("Europe/Paris"));   // rules to hatch
     zones::load(settings);
 
     // A 1080p screen with nothing behind it: the OSD's frames are drawn into
@@ -331,6 +351,27 @@ int main(int argc, char** argv) {
 
     Rig r;
     r.out = argv[1];
+    if (analog) {
+        // The analog receiver on, F4 tuned and locked, a search finished: a level
+        // on every channel near a few transmitters, two pictures found.
+        gnd::AnalogState& a = r.analog.s;
+        a.installed = true;
+        a.mode = gnd::ANALOG_ON;
+        a.freq_mhz = 5800;
+        a.locked = true;
+        a.cn_db = 21.0f;
+        a.quality = 78;
+        a.search_finished = true;
+        const int tx[] = {5800, 5658, 5917}, pw[] = {85, 55, 35};
+        for (int i = 0; i < gnd::kAnalogBandCount * 8; i++) {
+            const int f = gnd::kAnalogBands[i / 8].mhz[i % 8];
+            int lv = 4 + (i * 7) % 9;
+            for (int k = 0; k < 3; k++) lv = std::max(lv, pw[k] - std::abs(f - tx[k]) * 3);
+            a.level[i] = (uint8_t)std::clamp(lv, 0, 100);
+            a.picture[i] = (f == 5800 || f == 5658) ? 1 : 0;
+        }
+        r.parts.analog = &r.analog;
+    }
     std::atomic<bool> stop{false};
     std::unique_ptr<display::HudLayer> layer;
     if (surfaceless) layer.reset(new PbufferLayer(screen_w, screen_h));
@@ -524,6 +565,34 @@ int main(int argc, char** argv) {
             }
         }
         DvrRecorder::instance().test_force_recording(false);
+        stop = true;
+        return 0;
+    }
+    if (analog) {
+        const int kUp = 0x101, kDown = 0x102, kRight = 0x103, kOk = 13;
+        r.publish();
+        r.analog.publish();
+        r.frames(500);
+        r.key(kOk);                    // the canopy
+        r.key(kRight);                 // its right blade, the analog receiver's
+        r.key(kOk);                    // RADIO, its first tab
+        r.key(kDown);                  // Channel
+        r.key(kOk, 800);
+        r.shot("analog_spectrum");            // on F4, the channel tuned
+        for (int i = 0; i < 8; i++) r.key(kDown, 150);
+        r.shot("analog_spectrum_view");       // past band X: VIEW
+        r.key(kOk, 800);
+        r.shot("analog_grid_view");
+        r.key(kUp);
+        r.key(kUp);
+        r.key(kRight);
+        r.shot("analog_grid");
+        for (int i = 0; i < 11; i++) r.key(kUp, 150);
+        r.key(kRight);
+        r.shot("analog_grid_found");          // the SCAN row, the first picture found
+        r.key(OSD::kKeyBack, 200);            // closed, and at once opened again: still GRID
+        r.key(kOk, 800);
+        r.shot("analog_grid_reopened");
         stop = true;
         return 0;
     }

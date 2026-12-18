@@ -1,29 +1,42 @@
 // The analog channel page: RADIO > Channel while the receiver is ANALOG. The
-// canopy's right blade unfolds along the bottom of the picture into it, as
-// for the HD channel page, so the picture stays in view while it is tuned.
+// canopy's right blade unfolds into a dark panel over most of the picture, as
+// dark as the side panels, so its words read against it and not against the
+// picture behind.
 //
-// Everything on one frequency axis, as the HD page shows its channels. Analog
-// channels are named by band (11 bands of 8, system/gnd/analog_channels.hpp)
-// and the bands overlap, so each band gets a lane: a thin row with a dot at
+// Two views of the same 88 channels, VIEW at the bottom right switching them
+// (kept: gnd::kOptChannelView):
+//
+// GRID - AnalogAscention's own layout: a row per band (11 bands
+// of 8, system/gnd/analog_channels.hpp), its eight channels across in a cell
+// each, the frequency written in it. The last SCAN's level is a bar along the
+// cell's foot (the accent where a picture was found), the tuned channel's
+// frequency is in the accent with a mark in its corner, and a channel the
+// country's rules refuse (or keep indoors) is hatched.
+//
+// SPECTRUM (the default) - everything on one frequency axis, as the HD page shows its
+// channels. The bands overlap, so each gets a lane: a thin row with a dot at
 // each of its channels' true frequency. Channels of different bands that sit
-// on top of each other line up vertically, so a clash is plain to see.
+// on top of each other line up vertically, so a clash is plain to see. Above
+// the lanes, the spectrum as the last SCAN measured it: each channel's level
+// drawn as the hump an FM video carrier makes, about 20 MHz wide. The tuned
+// channel adds its own while a picture is locked. Above that, the rule rail of
+// SYSTEM > Time Zone's country, as on the HD page (an indicator only). Band X
+// (4990-5200 MHz) sits on its own short stretch of the axis, left of a break,
+// so the rest keeps a readable scale. A 20 MHz strip follows the cursor
+// through the curve and the lanes, so what a channel would share is in view.
 //
-// Above the lanes, the spectrum as the last SCAN measured it: each channel's
-// level drawn as the hump an FM video carrier makes, about 20 MHz wide. The
-// tuned channel adds its own while a picture is locked. Above that, the rule
-// rail of SYSTEM > Time Zone's country, as on the HD page (an indicator only).
-// Band X (4990-5200 MHz) sits on its own short stretch of the axis, left of a
-// break, so the rest keeps a readable scale.
+// In both, the SCAN row is above band A: SCAN itself, then each picture the
+// last search found, and the header says what the cursor is on, what it would
+// share (other bands' channels within 10 MHz), and what is tuned.
 //
-// The SCAN row is above lane A: SCAN itself, then a marker at each picture the
-// last search found. A 20 MHz strip follows the cursor through the curve and
-// the lanes, so what a channel would share is in view.
-//
-// Keys: left/right along the lane, by frequency (on the SCAN row: SCAN, then
-// the pictures found; LEFT on SCAN itself switches what it measures, ALL 88
-// channels or the COMMON 48 of bands A B E F R L - gnd::kOptSearchBands); up/down between lanes, landing on the channel nearest
-// in frequency (up from lane A: the SCAN row); OK tunes (on SCAN: starts or
-// stops the search; on a picture found: tunes it); Back closes the page.
+// Keys: left/right along the band (GRID: by its channel number; SPECTRUM: by
+// frequency; on the SCAN row: SCAN, then the pictures found; LEFT on SCAN
+// itself switches what it measures, ALL 88 channels or the COMMON 48 of bands
+// A B E F R L - gnd::kOptSearchBands); up/down between bands (GRID: in the same
+// column; SPECTRUM: landing on the channel nearest in frequency; up from band
+// A: the SCAN row; down from the last band: VIEW); OK tunes (on SCAN: starts or
+// stops the search; on a picture found: tunes it; on VIEW: switches the view,
+// as LEFT and RIGHT do there); Back closes the page.
 //
 // Cheap to draw: every shape in one batch, then the words (each px_text ends
 // the batch before it).
@@ -94,14 +107,17 @@ int found_pictures(const gnd::AnalogState& a, int out[kChans]) {
     return n;
 }
 
+bool is_grid(int view) { return view != gnd::kChannelViewSpectrum; }
+
 void chan_name(int i, char* b, size_t n) {
     snprintf(b, n, "%c%d", gnd::kAnalogBands[i / 8].letter, i % 8 + 1);
 }
 
 }  // namespace
 
-// Open the page, on the channel tuned.
+// Open the page, on the channel tuned, in the view last chosen.
 void OSD::achan_open() {
+    static_assert(kAchanViewRow == gnd::kAnalogBandCount, "VIEW is the row below the last band");
     achan_open_ = true;
     achan_band_ = 0;
     achan_ch_ = 0;
@@ -109,6 +125,7 @@ void OSD::achan_open() {
     int b = 0, c = 0;
     if (gnd::find_analog_channel(analog_.freq_mhz, b, c)) { achan_band_ = b; achan_ch_ = c; }
     achan_mhz_ = gnd::analog_channel_mhz(achan_band_, achan_ch_);
+    achan_view_ = analog_.opt[gnd::kOptChannelView];
     achan_x_ = achan_y_ = -1.0f;
     achan_anim_us_ = 0;
 }
@@ -127,24 +144,44 @@ void OSD::achan_key(int key) {
         achan_open_ = false;
         return;
     }
+    const bool grid = is_grid(achan_view_);
+    const int last = gnd::kAnalogBandCount - 1;
+    // The band the cursor moves to: GRID keeps its column, SPECTRUM its frequency.
+    auto land = [&](int band) {
+        achan_band_ = band;
+        if (!grid) achan_ch_ = nearest_in_band(band, achan_mhz_);
+        achan_mhz_ = gnd::analog_channel_mhz(achan_band_, achan_ch_);
+    };
+    if (achan_band_ == kAchanViewRow) {   // VIEW: any of LEFT, RIGHT, OK switches it
+        if (up) land(last);
+        else if (left || right || enter) {
+            // Saved by the receiver (the next start opens on it), and in the
+            // HUD's copy at once: the page reopened before the receiver's
+            // state comes back opens on it too.
+            achan_view_ = grid ? gnd::kChannelViewSpectrum : gnd::kChannelViewGrid;
+            analog_.opt[gnd::kOptChannelView] = achan_view_;
+            parts_.analog->set_option(gnd::kOptChannelView, achan_view_);
+        }
+        return;
+    }
     int found[kChans];
     const int nf = found_pictures(analog_, found);
     if (achan_scan_sel_ > nf) achan_scan_sel_ = nf;
     if (up) {
         if (achan_band_ == 0) { achan_band_ = -1; achan_scan_sel_ = 0; }
-        else if (achan_band_ > 0) {
-            achan_band_--;
-            achan_ch_ = nearest_in_band(achan_band_, achan_mhz_);
-        }
+        else if (achan_band_ > 0) land(achan_band_ - 1);
         return;
     }
     if (down) {
         if (achan_band_ < 0) {
-            if (achan_scan_sel_ > 0) achan_mhz_ = chan_mhz(found[achan_scan_sel_ - 1]);
-            achan_band_ = 0;
-        } else if (achan_band_ < gnd::kAnalogBandCount - 1) achan_band_++;
-        else return;
-        achan_ch_ = nearest_in_band(achan_band_, achan_mhz_);
+            if (achan_scan_sel_ > 0) {   // from a picture found: GRID onto its cell, SPECTRUM band A's nearest
+                const int i = found[achan_scan_sel_ - 1];
+                achan_mhz_ = chan_mhz(i);
+                if (grid) { achan_band_ = i / 8; achan_ch_ = i % 8; return; }
+            }
+            land(0);
+        } else if (achan_band_ < last) land(achan_band_ + 1);
+        else achan_band_ = kAchanViewRow;
         return;
     }
     if (left || right) {
@@ -157,10 +194,13 @@ void OSD::achan_key(int key) {
             achan_scan_sel_ = std::clamp(achan_scan_sel_ + (right ? 1 : -1), 0, nf);
             return;
         }
-        int o[8];
-        band_order(achan_band_, o);
-        const int k = std::clamp(pos_in_band(achan_band_, achan_ch_) + (right ? 1 : -1), 0, 7);
-        achan_ch_ = o[k];
+        if (grid) {
+            achan_ch_ = std::clamp(achan_ch_ + (right ? 1 : -1), 0, 7);
+        } else {
+            int o[8];
+            band_order(achan_band_, o);
+            achan_ch_ = o[std::clamp(pos_in_band(achan_band_, achan_ch_) + (right ? 1 : -1), 0, 7)];
+        }
         achan_mhz_ = gnd::analog_channel_mhz(achan_band_, achan_ch_);
         return;
     }
@@ -187,12 +227,14 @@ bool OSD::draw_analog_band(int W, int H, float band_x, float band_y, float band_
     const HudTheme& T = hud_theme_current();
     pthread_mutex_lock(&osd_mutex);
     const gnd::AnalogState a = analog_;
-    const int cb = achan_band_, cc = achan_ch_;
+    const int cb = achan_band_, cc = achan_ch_, view = achan_view_;
     int ssel = achan_scan_sel_;
     pthread_mutex_unlock(&osd_mutex);
     int found[kChans];
     const int nf = found_pictures(a, found);
     if (ssel > nf) ssel = nf;
+    const bool grid = is_grid(view);
+    const bool on_view = cb == kAchanViewRow, on_lane = cb >= 0 && !on_view;
 
     px_begin(W, H, band_x + band_w * 0.5f, band_y + band_hp * 0.5f, 1.0f, t);
     const float c = band_w / 100.0f;
@@ -215,14 +257,286 @@ bool OSD::draw_analog_band(int W, int H, float band_x, float band_y, float band_
     // the lanes would run into each other.
     const float uis = std::clamp(osd_vars.ui_scale, 0.5f, 2.0f);
 
-    // ---- vertical layout ----
+    // ---- vertical layout, both views ----
     // (The panel is 95 % of the picture each way: sized for a goggle, read at a glance.)
     const float h1 = 2.3f * uis, h1y = 0.8f * uis, h2 = 1.6f * uis, h2y = 1.35f * uis;   // header: line one,
     const float h3 = 1.4f * uis, h3y = h1y + h1 + 0.65f * uis;                            // line two
     const float head_y = h3y + h3 + 0.85f * uis;                // the header's rule
+    const float foot_h = 3.0f * uis;                            // the keys' line and VIEW at the bottom
+    const bool have_levels = a.search_finished || a.search_active;
+    const int cur_mhz = on_lane ? gnd::analog_channel_mhz(cb, cc) : (cb < 0 && ssel > 0 ? chan_mhz(found[ssel - 1]) : 0);
+
+    // The cursor glides; it is placed at once on opening and on a switch of view.
+    const uint64_t now_us = get_time_us();
+    const bool first = achan_anim_us_ == 0 || achan_view_drawn_ != view;
+    float dt = first ? 1.0f / 60.0f : (float)(now_us - achan_anim_us_) / 1e6f;
+    achan_anim_us_ = now_us;
+    achan_view_drawn_ = view;
+    dt = std::clamp(dt, 0.0f, 1.0f / 30.0f);
+    bool moving = a.search_active;
+    auto glide_to = [&](float tx, float ty) {
+        if (first || achan_x_ < 0.0f) { achan_x_ = tx; achan_y_ = ty; }
+        moving |= aglide(achan_x_, tx, dt, 0.05f);
+        moving |= aglide(achan_y_, ty, dt, 0.05f);
+    };
+
+    // The country's rules, for the rail (SPECTRUM) and the cells (GRID).
+    const int cty = zones::selected_country();
+    const bool rules = zones::has_rules(cty);
+    const bool lic = zones::licensed();
+
+    // The header: the cursor's channel (what it would share), and what is tuned.
+    auto header = [&]() {
+        px_fill(X(2.0f), Y(head_y), 96.0f * c, 0.14f * c, T.text, 0.85f);
+        // Header: the channel on the first line (what is tuned on its right), what
+        // it would share, or SCAN's explanation, on the second.
+        {
+            // What is tuned, on the right of line one, first: the left part ends where it starts.
+            int tb = -1, tc = -1;
+            if (gnd::find_analog_channel(a.freq_mhz, tb, tc))
+                snprintf(b, sizeof(b), "TUNED %c%d %d MHz   %s", gnd::kAnalogBands[tb].letter, tc + 1, a.freq_mhz,
+                         a.locked ? (a.pal ? "PAL" : "NTSC") : "NO SIGNAL");
+            else
+                snprintf(b, sizeof(b), "TUNED %d MHz   %s", a.freq_mhz, a.locked ? (a.pal ? "PAL" : "NTSC") : "NO SIGNAL");
+            float rx = 97.8f;
+            if (a.locked) {
+                char q[48];
+                snprintf(q, sizeof(q), "%.0f dB  ANT %c", a.cn_db, a.antenna ? 'B' : 'A');
+                rx -= txt(q, rx, h2y, h2, a.quality < 25 ? kAmber : T.data, 2) + 1.4f * uis;
+            }
+            rx -= txt(b, rx, h2y, h2, a.locked ? T.text : T.quiet, 2) + 1.6f * uis;
+            const float line2_w = 95.6f;
+            auto fits = [&](const char* s_, float x_, float size) { return x_ + tw(s_, size) <= rx; };
+            float x = 2.2f;
+            if (cb < 0 && ssel == 0) {
+                const bool common = a.opt[gnd::kOptSearchBands] == 1;
+                x += txt("SCAN", x, h1y, h1, T.text) + 1.4f * uis;
+                if (!a.search_active) x += txt(common ? "COMMON 48" : "ALL 88", x, h2y, h2, T.data) + 1.4f * uis;
+                if (a.search_active) {
+                    snprintf(b, sizeof(b), "MEASURING %d OF %d", a.search_done, a.search_total);
+                    if (fits(b, x, h2)) txt(b, x, h2y, h2, T.data);
+                    txt_fit("The picture goes while it runs. OK: stop", 2.2f, h3y, h3, T.quiet, line2_w);
+                } else if (a.search_finished) {
+                    snprintf(b, sizeof(b), "%d PICTURE%s FOUND", nf, nf == 1 ? "" : "S");
+                    if (fits(b, x, h2)) txt(b, x, h2y, h2, nf ? T.accent : T.quiet);
+                    txt_fit(nf ? "RIGHT: step through them.  OK: scan again" : "OK: scan again", 2.2f, h3y, h3, T.quiet, line2_w);
+                } else {
+                    txt_fit(common ? "OK: measure bands A B E F R L and find the pictures.  LEFT: all 88"
+                                   : "OK: measure every channel and find the pictures.  LEFT: the common 48",
+                            2.2f, h3y, h3, T.quiet, line2_w);
+                }
+            } else if (on_view) {
+                x += txt("VIEW", x, h1y, h1, T.text) + 1.4f * uis;
+                if (fits(grid ? "GRID" : "SPECTRUM", x, h2)) txt(grid ? "GRID" : "SPECTRUM", x, h2y, h2, T.data);
+                txt_fit(grid ? "A row per band, its channels across.  OK: SPECTRUM, every channel on one frequency axis"
+                             : "Every channel on one frequency axis, a lane per band.  OK: GRID, a row per band",
+                        2.2f, h3y, h3, T.quiet, line2_w);
+            } else {
+                const int i = cb >= 0 ? cb * 8 + cc : found[ssel - 1];
+                char nm[8];
+                chan_name(i, nm, sizeof(nm));
+                snprintf(b, sizeof(b), "%s  %d MHz", nm, cur_mhz);
+                x += txt_fit(b, x, h1y, h1, T.text, rx - x) + 1.4f * uis;
+                // Then as much as fits before what is tuned.
+                if (fits(gnd::kAnalogBands[i / 8].name, x, h2))
+                    x += txt(gnd::kAnalogBands[i / 8].name, x, h2y, h2, T.quiet) + 1.4f * uis;
+                if (a.picture[i]) { if (fits("PICTURE FOUND", x, h2)) x += txt("PICTURE FOUND", x, h2y, h2, T.accent) + 1.4f * uis; }
+                else if (a.search_finished || a.search_active) {
+                    snprintf(b, sizeof(b), "LEVEL %d", a.level[i]);
+                    if (fits(b, x, h2)) x += txt(b, x, h2y, h2, T.quiet) + 1.4f * uis;
+                }
+                // What it would share: other bands' channels within 10 MHz.
+                int len = 0, k = 0;
+                for (int j = 0; j < kChans && k < 3; j++) {
+                    if (j == i || j / 8 == i / 8 || std::abs(chan_mhz(j) - cur_mhz) > 10) continue;
+                    char jn[8];
+                    chan_name(j, jn, sizeof(jn));
+                    len += snprintf(b + len, sizeof(b) - len, "%s%s %d", k ? ", " : "NEAR ", jn, chan_mhz(j));
+                    k++;
+                }
+                if (k) txt_fit(b, 2.2f, h3y, h3, T.quiet, line2_w);
+                else txt("NO OTHER BAND WITHIN 10 MHz", 2.2f, h3y, h3, T.quiet, 0, 0.7f);
+            }
+        }
+    };
+
+    // The keys along the bottom on the left; VIEW on the right, its two
+    // views as pills, the one shown filled.
+    auto footer = [&](const char* keys) {
+        const float fs = 1.3f * uis, ph = fs * 1.7f, pad = 0.5f * fs;
+        const float top = band_h - foot_h + (foot_h - ph) * 0.5f, ttop = top + 0.34f * fs;
+        const float w0 = tw("GRID", fs) + 2.0f * pad, w1 = tw("SPECTRUM", fs) + 2.0f * pad;
+        const float x1 = 97.8f - w1, x0 = x1 - 0.5f * uis - w0;
+        const float lx = x0 - 1.0f * uis - tw("VIEW", fs);
+        txt_fit(on_view ? "LEFT / RIGHT / OK  SWITCH      UP  BANDS      BACK  CLOSE" : keys, 2.2f, ttop, fs, T.quiet,
+                lx - 2.2f - 2.0f * uis);
+        txt("VIEW", lx, ttop, fs, on_view ? T.text : T.quiet);
+        px_pill("GRID", X(x0), Y(top), fs * c, grid ? T.text : T.quiet, T.ground, 1.0f, !grid);
+        px_pill("SPECTRUM", X(x1), Y(top), fs * c, grid ? T.quiet : T.text, T.ground, 1.0f, grid);
+        if (on_view)
+            px_frame(X(x0 - 0.45f * uis), Y(top - 0.45f * uis), (97.8f - x0 + 0.9f * uis) * c, (ph + 0.9f * uis) * c,
+                     0.22f * c, T.text, 1.0f);
+        px_flush();
+    };
+
+    // ================= GRID =================
+    if (grid) {
+        // ---- layout: the SCAN row, the channel numbers, a row per band ----
+        const float top = head_y + 1.3f * uis;
+        const float srh = 3.0f * uis;                               // the SCAN row
+        const float colh = 2.0f * uis;                              // the channel numbers
+        const float rows_top = top + srh + 0.5f * uis + colh;
+        const float rows_bot = band_h - foot_h - 0.5f * uis;
+        const float rh = (rows_bot - rows_top) / (float)gnd::kAnalogBandCount;
+        const float fsL = std::min(2.1f * uis, rh * 0.62f);         // a band's letter
+        const float fsN = std::min(1.25f * uis, rh * 0.38f);        // its name
+        float lw = 0.0f, nw = 0.0f;
+        for (int bnd = 0; bnd < gnd::kAnalogBandCount; bnd++) {
+            const char l[2] = { gnd::kAnalogBands[bnd].letter, 0 };
+            lw = std::max(lw, tw(l, fsL));
+            nw = std::max(nw, tw(gnd::kAnalogBands[bnd].name, fsN));
+        }
+        const float lx0 = 2.2f, nx0 = lx0 + lw + 1.0f * uis;
+        const float gx0 = std::min(nx0 + nw + 1.6f * uis, 34.0f), gx1 = 97.8f;
+        const float cgap = 0.45f * uis, cw = (gx1 - gx0 + cgap) / 8.0f;   // a column, its gap included
+        const float cellw = cw - cgap, cellh = rh - std::min(0.45f * uis, rh * 0.15f);
+        const float fsF = std::min({ 1.9f * uis, cellh * 0.5f, cellw * 0.21f });   // the frequency in a cell
+        const float barh = std::max(0.25f, cellh * 0.1f);           // the level's bar along a cell's foot
+        auto cell_x = [&](float col) { return gx0 + col * cw; };
+        auto row_y  = [&](float row) { return rows_top + row * rh; };
+        const float sbw = gx0 - lx0 - 1.6f * uis;                   // SCAN's button, over the band names
+        const float fsS = std::min(1.6f * uis, srh * 0.5f);
+        const float fsC = 1.2f * uis;                               // the channel numbers and the legend
+
+        // The legend, at the right of the SCAN row; the pictures found stop short of it.
+        const float lg_w = tw("TUNED", fsC) + tw("LEVEL", fsC) + tw("PICTURE", fsC) + 3.0f * 1.4f * uis + 2.0f * 2.0f * uis;
+        const float lg_x = gx1 - lg_w, lg_y = top + srh * 0.5f;
+
+        // ---- the cursor, gliding (column, row) ----
+        glide_to((float)cc, on_lane ? (float)cb : cb < 0 ? -1.0f : (float)gnd::kAnalogBandCount);
+
+        header();
+
+        // ---- shapes, all in one batch ----
+        // SCAN, a button over the band names; its progress along the row while it runs.
+        const bool on_scan = cb < 0 && ssel == 0;
+        px_fill(X(lx0), Y(top), sbw * c, srh * c, T.text, on_scan ? 0.18f : 0.08f);
+        if (a.search_active && a.search_total > 0) {
+            px_fill(X(gx0), Y(top + srh - barh), (lg_x - 1.5f * uis - gx0) * c, barh * c, T.quiet, 0.35f);
+            px_fill(X(gx0), Y(top + srh - barh), (lg_x - 1.5f * uis - gx0) * c * (float)a.search_done / (float)a.search_total,
+                    barh * c, T.data, 0.9f);
+        }
+        if (on_scan) px_frame(X(lx0), Y(top), sbw * c, srh * c, 0.22f * c, T.text, 1.0f);
+        // The legend's marks.
+        {
+            float x = lg_x;
+            const float m = 0.8f * uis;
+            px_fill(X(x), Y(lg_y - m * 0.5f), m * c, m * c, T.accent, 1.0f);
+            x += 1.4f * uis + tw("TUNED", fsC) + 2.0f * uis;
+            px_fill(X(x), Y(lg_y - barh * 0.5f), 1.0f * uis * c, barh * c, T.data, 0.9f);
+            x += 1.4f * uis + tw("LEVEL", fsC) + 2.0f * uis;
+            px_fill(X(x), Y(lg_y - barh * 0.5f), 1.0f * uis * c, barh * c, T.accent, 1.0f);
+        }
+        // The cells: a darker plate each, hatched where the rules refuse or keep it
+        // indoors, the level along its foot, the tuned one's mark in its corner.
+        for (int bnd = 0; bnd < gnd::kAnalogBandCount; bnd++) {
+            const bool common = bnd < gnd::kAnalogCommonBands;
+            for (int ch = 0; ch < 8; ch++) {
+                const int i = bnd * 8 + ch, mhz = gnd::kAnalogBands[bnd].mhz[ch];
+                const float x = cell_x((float)ch), y = row_y((float)bnd);
+                const bool tuned = std::abs(mhz - a.freq_mhz) <= 1;
+                px_fill(X(x), Y(y), cellw * c, cellh * c, T.text, common ? 0.09f : 0.06f);
+                if (rules) {
+                    const zones::Verdict v = zones::judge(cty, mhz, 20, lic);
+                    if (v.state == zones::kNotAllowed || v.state == zones::kIndoor)
+                        px_hatch(X(x), Y(y), cellw * c, cellh * c, v.state == zones::kNotAllowed ? kDanger : kAmber,
+                                 0.30f, 0.55f * c, 0.2f * c);
+                }
+                if (have_levels && a.level[i] > 0) {
+                    const float lv = std::min(100, (int)a.level[i]) / 100.0f;
+                    px_fill(X(x), Y(y + cellh - barh), cellw * lv * c, barh * c, a.picture[i] ? T.accent : T.data,
+                            a.picture[i] ? 1.0f : 0.9f);
+                }
+                if (tuned) {
+                    const float m = std::min(0.8f * uis, cellh * 0.22f);
+                    px_fill(X(x + cellw - m - 0.35f * uis), Y(y + 0.3f * uis), m * c, m * c, T.accent, 1.0f);
+                }
+            }
+        }
+        // The cursor: the cell lit and framed.
+        if (on_lane) {
+            const float x = cell_x(achan_x_), y = row_y(achan_y_);
+            px_fill(X(x), Y(y), cellw * c, cellh * c, T.text, 0.16f);
+            px_frame(X(x - 0.2f * uis), Y(y - 0.2f * uis), (cellw + 0.4f * uis) * c, (cellh + 0.4f * uis) * c, 0.22f * c,
+                     T.text, 1.0f);
+        }
+        px_flush();
+
+        // ---- words ----
+        txt("SCAN", lx0 + sbw * 0.5f, top + (srh - fsS) * 0.5f, fsS, T.text, 1);
+        {
+            // The SCAN row: what it measures and how far it is, or the pictures it found as pills.
+            const float ty = top + (srh - fsS * 0.85f) * 0.5f;
+            float x = gx0;
+            if (a.search_active) {
+                snprintf(b, sizeof(b), "MEASURING %d OF %d", a.search_done, a.search_total);
+                txt(b, x, ty - barh * 0.5f, fsS * 0.85f, T.data);
+            } else if (nf == 0) {
+                txt(a.search_finished ? "NO PICTURE FOUND  -  OK ON SCAN TO SCAN AGAIN"
+                                      : "NOT MEASURED YET  -  OK ON SCAN MEASURES EVERY CHANNEL",
+                    x, ty, fsS * 0.85f, T.quiet);
+            } else {
+                const float ps = fsS * 0.85f, ph = ps * 1.7f;
+                for (int k = 0; k < nf; k++) {
+                    char nm[8];
+                    chan_name(found[k], nm, sizeof(nm));
+                    snprintf(b, sizeof(b), "%s  %d", nm, chan_mhz(found[k]));
+                    const float pw = (px_text_w(b, ps * c) + ps * c) / c;
+                    if (x + pw > lg_x - 1.5f * uis) {   // no room for the rest: how many more
+                        snprintf(b, sizeof(b), "+%d", nf - k);
+                        txt(b, x, ty, ps, T.accent);
+                        break;
+                    }
+                    const bool sel = cb < 0 && ssel == k + 1;
+                    px_pill(b, X(x), Y(top + (srh - ph) * 0.5f), ps * c, sel ? T.text : T.accent, T.ground, 1.0f, !sel);
+                    x += pw + 0.8f * uis;
+                }
+            }
+            float lx = lg_x + 1.4f * uis;
+            lx += txt("TUNED", lx, lg_y - fsC * 0.5f, fsC, T.quiet) + 2.0f * uis + 1.4f * uis;
+            lx += txt("LEVEL", lx, lg_y - fsC * 0.5f, fsC, T.quiet) + 2.0f * uis + 1.4f * uis;
+            txt("PICTURE", lx, lg_y - fsC * 0.5f, fsC, T.quiet);
+        }
+        for (int ch = 0; ch < 8; ch++) {
+            snprintf(b, sizeof(b), "%d", ch + 1);
+            txt(b, cell_x((float)ch) + cellw * 0.5f, rows_top - colh + (colh - fsC) * 0.5f, fsC,
+                on_lane && ch == cc ? T.text : T.quiet, 1);
+        }
+        for (int bnd = 0; bnd < gnd::kAnalogBandCount; bnd++) {
+            const bool common = bnd < gnd::kAnalogCommonBands, cur = on_lane && bnd == cb;
+            const float y = row_y((float)bnd);
+            const char l[2] = { gnd::kAnalogBands[bnd].letter, 0 };
+            txt(l, lx0, y + (cellh - fsL) * 0.5f, fsL, cur ? T.accent : common ? T.text : T.quiet);
+            txt(gnd::kAnalogBands[bnd].name, nx0, y + (cellh - fsN) * 0.5f, fsN, cur ? T.text : T.quiet, 0,
+                cur || common ? 1.0f : 0.75f);
+            for (int ch = 0; ch < 8; ch++) {
+                const int mhz = gnd::kAnalogBands[bnd].mhz[ch];
+                const bool tuned = std::abs(mhz - a.freq_mhz) <= 1;
+                snprintf(b, sizeof(b), "%d", mhz);
+                txt(b, cell_x((float)ch) + cellw * 0.5f, y + (cellh - barh - fsF) * 0.5f, fsF,
+                    tuned ? T.accent : T.text, 1, tuned || common || cur ? 1.0f : 0.8f);
+            }
+        }
+        footer(cb >= 0 ? "LEFT / RIGHT  CHANNEL      UP / DOWN  BAND      OK  TUNE      BACK  CLOSE"
+               : ssel > 0 ? "LEFT / RIGHT  PICTURES FOUND      DOWN  ITS CHANNEL      OK  TUNE      BACK  CLOSE"
+               : "OK  SCAN      LEFT  ALL / COMMON      RIGHT  PICTURES FOUND      DOWN  BANDS      BACK  CLOSE");
+        return moving;
+    }
+
+    // ================= SPECTRUM =================
+    // ---- vertical layout ----
     const float rail_y = head_y + 1.6f * uis, rail_h = 2.0f * uis;
     const float cy0 = rail_y + rail_h + 1.4f * uis;
-    const float foot_h = 3.0f * uis;                            // the keys' line at the bottom
     const float avail = band_h - cy0 - foot_h;
     const float curve_h = avail * 0.20f;
     const int rows = gnd::kAnalogBandCount + 1;                 // SCAN (with the axis numbers), the lanes
@@ -248,92 +562,14 @@ bool OSD::draw_analog_band(int W, int H, float band_x, float band_y, float band_
     const float mhz_w = (px1 - px0 - xw - gap) / (float)(kHi - kLo);   // units per MHz on the main stretch
 
 
-    // ---- the cursor, gliding ----
-    const int cur_mhz = cb >= 0 ? gnd::analog_channel_mhz(cb, cc) : (ssel > 0 ? chan_mhz(found[ssel - 1]) : 0);
-    const uint64_t now_us = get_time_us();
-    const bool first = achan_anim_us_ == 0;
-    float dt = first ? 1.0f / 60.0f : (float)(now_us - achan_anim_us_) / 1e6f;
-    achan_anim_us_ = now_us;
-    dt = std::clamp(dt, 0.0f, 1.0f / 30.0f);
-    const float tx = cur_mhz > 0 ? fx((float)cur_mhz) : (lx0 + px0) * 0.5f, ty = (float)cb;
-    if (first || achan_x_ < 0.0f) { achan_x_ = tx; achan_y_ = ty; }
-    bool moving = aglide(achan_x_, tx, dt, 0.05f);
-    moving |= aglide(achan_y_, ty, dt, 0.05f);
-    moving |= a.search_active;
+    // ---- the cursor, gliding (along the axis, between the lanes) ----
+    if (on_view) glide_to(achan_x_ >= 0.0f ? achan_x_ : fx((float)achan_mhz_), (float)gnd::kAnalogBandCount - 1);
+    else glide_to(cur_mhz > 0 ? fx((float)cur_mhz) : (lx0 + px0) * 0.5f, (float)cb);
 
-    // ---- the header: the cursor's channel, and what is tuned ----
-    px_fill(X(2.0f), Y(head_y), 96.0f * c, 0.14f * c, T.text, 0.85f);
-    // Header: the channel on the first line (what is tuned on its right), what
-    // it would share, or SCAN's explanation, on the second.
-    {
-        // What is tuned, on the right of line one, first: the left part ends where it starts.
-        int tb = -1, tc = -1;
-        if (gnd::find_analog_channel(a.freq_mhz, tb, tc))
-            snprintf(b, sizeof(b), "TUNED %c%d %d MHz   %s", gnd::kAnalogBands[tb].letter, tc + 1, a.freq_mhz,
-                     a.locked ? (a.pal ? "PAL" : "NTSC") : "NO SIGNAL");
-        else
-            snprintf(b, sizeof(b), "TUNED %d MHz   %s", a.freq_mhz, a.locked ? (a.pal ? "PAL" : "NTSC") : "NO SIGNAL");
-        float rx = 97.8f;
-        if (a.locked) {
-            char q[48];
-            snprintf(q, sizeof(q), "%.0f dB  ANT %c", a.cn_db, a.antenna ? 'B' : 'A');
-            rx -= txt(q, rx, h2y, h2, a.quality < 25 ? kAmber : T.data, 2) + 1.4f * uis;
-        }
-        rx -= txt(b, rx, h2y, h2, a.locked ? T.text : T.quiet, 2) + 1.6f * uis;
-        const float line2_w = 95.6f;
-        auto fits = [&](const char* s_, float x_, float size) { return x_ + tw(s_, size) <= rx; };
-        float x = 2.2f;
-        if (cb < 0 && ssel == 0) {
-            const bool common = a.opt[gnd::kOptSearchBands] == 1;
-            x += txt("SCAN", x, h1y, h1, T.text) + 1.4f * uis;
-            if (!a.search_active) x += txt(common ? "COMMON 48" : "ALL 88", x, h2y, h2, T.data) + 1.4f * uis;
-            if (a.search_active) {
-                snprintf(b, sizeof(b), "MEASURING %d OF %d", a.search_done, a.search_total);
-                if (fits(b, x, h2)) txt(b, x, h2y, h2, T.data);
-                txt_fit("The picture goes while it runs. OK: stop", 2.2f, h3y, h3, T.quiet, line2_w);
-            } else if (a.search_finished) {
-                snprintf(b, sizeof(b), "%d PICTURE%s FOUND", nf, nf == 1 ? "" : "S");
-                if (fits(b, x, h2)) txt(b, x, h2y, h2, nf ? T.accent : T.quiet);
-                txt_fit(nf ? "RIGHT: step through them.  OK: scan again" : "OK: scan again", 2.2f, h3y, h3, T.quiet, line2_w);
-            } else {
-                txt_fit(common ? "OK: measure bands A B E F R L and find the pictures.  LEFT: all 88"
-                               : "OK: measure every channel and find the pictures.  LEFT: the common 48",
-                        2.2f, h3y, h3, T.quiet, line2_w);
-            }
-        } else {
-            const int i = cb >= 0 ? cb * 8 + cc : found[ssel - 1];
-            char nm[8];
-            chan_name(i, nm, sizeof(nm));
-            snprintf(b, sizeof(b), "%s  %d MHz", nm, cur_mhz);
-            x += txt_fit(b, x, h1y, h1, T.text, rx - x) + 1.4f * uis;
-            // Then as much as fits before what is tuned.
-            if (fits(gnd::kAnalogBands[i / 8].name, x, h2))
-                x += txt(gnd::kAnalogBands[i / 8].name, x, h2y, h2, T.quiet) + 1.4f * uis;
-            if (a.picture[i]) { if (fits("PICTURE FOUND", x, h2)) x += txt("PICTURE FOUND", x, h2y, h2, T.accent) + 1.4f * uis; }
-            else if (a.search_finished || a.search_active) {
-                snprintf(b, sizeof(b), "LEVEL %d", a.level[i]);
-                if (fits(b, x, h2)) x += txt(b, x, h2y, h2, T.quiet) + 1.4f * uis;
-            }
-            // What it would share: other bands' channels within 10 MHz.
-            int len = 0, k = 0;
-            for (int j = 0; j < kChans && k < 3; j++) {
-                if (j == i || j / 8 == i / 8 || std::abs(chan_mhz(j) - cur_mhz) > 10) continue;
-                char jn[8];
-                chan_name(j, jn, sizeof(jn));
-                len += snprintf(b + len, sizeof(b) - len, "%s%s %d", k ? ", " : "NEAR ", jn, chan_mhz(j));
-                k++;
-            }
-            if (k) txt_fit(b, 2.2f, h3y, h3, T.quiet, line2_w);
-            else txt("NO OTHER BAND WITHIN 10 MHz", 2.2f, h3y, h3, T.quiet, 0, 0.7f);
-        }
-    }
+    header();
 
     // ---- shapes, all in one batch ----
     // The rule rail: runs of 5 MHz steps that share a verdict, at a 20 MHz width.
-    bool rules = false;
-    const int cty = zones::selected_country();
-    rules = zones::has_rules(cty);
-    const bool lic = zones::licensed();
     struct Run { float xa, xb; zones::Verdict v; };
     Run runs[64];
     int nrun = 0;
@@ -378,7 +614,6 @@ bool OSD::draw_analog_band(int W, int H, float band_x, float band_y, float band_
 
     // The spectrum: each measured channel's level as a ~20 MHz hump, the tuned
     // channel's own while locked; the upper envelope, in thin columns.
-    const bool have_levels = a.search_finished || a.search_active;
     {
         const float col_w = 0.32f;
         for (float x = px0; x < px1; x += col_w) {
@@ -443,7 +678,7 @@ bool OSD::draw_analog_band(int W, int H, float band_x, float band_y, float band_
         const float y = lane_y(achan_y_);
         if (cb < 0 && ssel == 0)
             px_frame(X(lx0 - 0.5f), Y(y - rh * 0.5f), (px0 - lx0) * c, rh * c, 0.22f * c, T.text, 1.0f);
-        else {
+        else if (!on_view) {
             const float s = dot * 2.1f;
             px_frame(X(achan_x_ - s * 0.5f), Y(y - s * 0.5f), s * c, s * c, 0.22f * c, T.text, 1.0f);
         }
@@ -479,7 +714,7 @@ bool OSD::draw_analog_band(int W, int H, float band_x, float band_y, float band_
         txt(b, lx0, lane_y((float)bnd) - fs * 0.5f, fs,
             bnd == cb ? T.text : bnd < gnd::kAnalogCommonBands ? T.text : T.quiet, 0, bnd == cb ? 1.0f : 0.7f);
     }
-    if (cb >= 0) {   // the cursor's channel and frequency, beside its frame, on a pill of its own (it sits on other dots)
+    if (on_lane) {   // the cursor's channel and frequency, beside its frame, on a pill of its own (it sits on other dots)
         snprintf(b, sizeof(b), "%c%d  %d", gnd::kAnalogBands[cb].letter, cc + 1, cur_mhz);
         const float ps = fs * 1.05f, pw = (px_text_w(b, ps * c) + ps * c) / c, ph = ps * 1.7f;
         const float gapx = dot * 1.05f + 0.35f;
@@ -493,11 +728,8 @@ bool OSD::draw_analog_band(int W, int H, float band_x, float band_y, float band_
         txt(b, fx((float)f), ay, fs * 0.8f, T.quiet, 1);
     }
     txt("X 4990-5200", px0 + xw * 0.5f, ay, fs * 0.8f, T.quiet, 1);
-    // The keys, along the bottom.
-    const char* keys = cb >= 0 ? "LEFT / RIGHT  CHANNEL      UP / DOWN  BAND      OK  TUNE      BACK  CLOSE"
-                     : ssel > 0 ? "LEFT / RIGHT  PICTURES FOUND      DOWN  BANDS      OK  TUNE      BACK  CLOSE"
-                     : "OK  SCAN      LEFT  ALL / COMMON      RIGHT  PICTURES FOUND      DOWN  BANDS      BACK  CLOSE";
-    txt_fit(keys, 50.0f, band_h - foot_h + 0.7f * uis, 1.3f * uis, T.quiet, 95.6f, 1);
-    px_flush();
+    footer(cb >= 0 ? "LEFT / RIGHT  CHANNEL      UP / DOWN  BAND      OK  TUNE      BACK  CLOSE"
+           : ssel > 0 ? "LEFT / RIGHT  PICTURES FOUND      DOWN  BANDS      OK  TUNE      BACK  CLOSE"
+           : "OK  SCAN      LEFT  ALL / COMMON      RIGHT  PICTURES FOUND      DOWN  BANDS      BACK  CLOSE");
     return moving;
 }

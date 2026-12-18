@@ -441,11 +441,16 @@ class OSD : public display::VideoListener {
         // ---- the analog channel page (osd_analog.cpp): RADIO > Channel while
         // ANALOG (its OK), in the same band the HD page unfolds into ----
         bool     achan_open_ = false;
-        int      achan_band_ = 0, achan_ch_ = 0;   // the cursor; band -1 is the SCAN row
+        int      achan_band_ = 0, achan_ch_ = 0;   // the cursor; band -1 is the SCAN row, kAchanViewRow VIEW
+        static constexpr int kAchanViewRow = 11;   // below the last band (gnd::kAnalogBandCount): the VIEW switch
         int      achan_scan_sel_ = 0;              // on the SCAN row: 0 SCAN itself, k the k-th picture found, by frequency
         int      achan_mhz_ = 0;                   // the cursor's frequency: Up/Down land on the nearest channel to it
         float    achan_x_ = 0.0f, achan_y_ = 0.0f;   // the cursor, gliding (x along the axis, y the lane)
         uint64_t achan_anim_us_ = 0;                  // 0: just opened, the cursor placed at once
+        int      achan_view_drawn_ = -1;              // the view last drawn: on a switch the cursor is placed at once
+        // The view the page shows (gnd::kOptChannelView): the key's switch at
+        // once, then the receiver's as it keeps it.
+        int      achan_view_ = gnd::kChannelViewSpectrum;
         void achan_open();
         void achan_key(int key);
         bool draw_analog_band(int W, int H, float band_x, float band_y, float band_w, float band_hp, float t);

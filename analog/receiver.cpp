@@ -645,6 +645,9 @@ void Receiver::run(const std::atomic<bool>& stop) {
     if (!why.empty()) { fail(why); return; }
     aa_config_t cfg;
     aa_config_default(&cfg);
+    // The DMA stream where its radio image is installed (enter() loaded it):
+    // the engine's fast decoder, as AnalogAscention's own receiver runs.
+    cfg.sample_path = dma_stream(paths_) ? 1 : 0;
     g_rx = this;
     const aa_sink_t sink = {field_cb, lowest_delay_ ? line_cb : nullptr, nullptr};
     if (aa_start(&cfg, &sink) != 0) {
@@ -657,7 +660,8 @@ void Receiver::run(const std::atomic<bool>& stop) {
     running_ = true;
     apply_settings();
     publish([](gnd::AnalogState& s) { s.mode = gnd::ANALOG_ON; });
-    printf("analog: receiving (%s)\n", lowest_delay_ ? "lowest delay: lines as they come" : "whole fields");
+    printf("analog: receiving (%s, %s)\n", lowest_delay_ ? "lowest delay: lines as they come" : "whole fields",
+           cfg.sample_path ? "DMA stream" : "CPU path");
     while (want_ && !stop) {
         usleep(50000);
         poll_engine();

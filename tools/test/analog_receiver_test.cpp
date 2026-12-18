@@ -5,7 +5,8 @@
 // - The radio config made for analog: the HD config with its one "freq" list
 //   replaced by the start frequency, nothing else; refused when the list is
 //   missing, twice there, not numbers, or the result too large.
-// - installed(): the image, the HD config and the bring-up script there.
+// - installed(): the image, the HD config and the bring-up script there;
+//   radio_image(): the DMA stream's image preferred where it is installed.
 // - enter(): the radio brought up with the analog image and that config (the
 //   firmware loader pointed at it), the governors at performance and the busy
 //   interrupts moved off core 0; leave(): all of it as it was and the radio
@@ -129,6 +130,19 @@ int main() {
         CHECK(!analog::installed(p));                 // no HD config
         put(p.hd_config, kHdConfig);
         CHECK(analog::installed(p));
+    }
+
+    // radio_image(): the DMA stream's image where it is installed, alone too.
+    {
+        p.image_dma = "analog-dma.img";
+        CHECK(analog::radio_image(p) == p.image && !analog::dma_stream(p));
+        put(p.firmware_dir + "/analog-dma.img", "image");
+        CHECK(analog::radio_image(p) == p.image_dma && analog::dma_stream(p));
+        unlink((p.firmware_dir + "/analog-test.img").c_str());
+        CHECK(analog::installed(p));
+        put(p.firmware_dir + "/analog-test.img", "image");
+        unlink((p.firmware_dir + "/analog-dma.img").c_str());
+        CHECK(analog::radio_image(p) == p.image);
     }
 
     // The radio: notes each bring-up (the image and config it was given, the

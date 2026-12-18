@@ -367,9 +367,9 @@ void OSD::draw_canopy_ui(int W, int H, const CanopyIn& geo) {
 
     // The right blade unfolded along the bottom, into the channel band. The
     // analog page unfolds the same way into a panel of its own instead: 95 %
-    // of the picture's width and height, centred (its eleven lanes need the
-    // height to be read on a goggle), lighter, so the picture still shows
-    // through it.
+    // of the picture's width and height, centred (its eleven bands need the
+    // height to be read on a goggle), as dark as the side panels: its small
+    // words are read against it, not against the picture.
     if (ui_band_ > 0.003f) {
         const float t = ui_band_, e = ease(t);
         const bool panel = analog_on();
@@ -380,7 +380,7 @@ void OSD::draw_canopy_ui(int W, int H, const CanopyIn& geo) {
         const float by = panel ? py + 0.025f * ph : py + (1.0f - share) * ph, bh = panel ? 0.95f * ph : share * ph;
         const float x = mix(fx, bx, e), y = mix(fy, by, e), w = mix(ow, bw, e), h = mix(fh2, bh, e);
         if (panel) {
-            px_fill(x, y, w, h, T.ground, 0.78f * t);
+            px_fill(x, y, w, h, T.ground, 0.94f * std::min(1.0f, t * 1.6f));
             px_fill(x, y, w, 3 * u0, T.accent, t);      // the accent line the side panels have
         } else {
             // Soft at the top, so the picture runs into it.

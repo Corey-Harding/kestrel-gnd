@@ -30,6 +30,8 @@ enum AnalogOpt {
     kOptHighlights,     // 0 cut at 100 IRE, 1 rolled off, 2 rolled off more
     kOptFlip,           // upside down
     kOptAspect,         // 0 4:3 (the default), 1 16:9 (the whole screen), 2 ZOOM (4:3 filling the width)
+    // THE CHANNEL PAGE (the HUD's alone: the receiver only keeps it)
+    kOptChannelView,    // 0 GRID (every channel, band by band), 1 SPECTRUM (the lanes on one frequency axis, the default)
     kAnalogOptCount
 };
 
@@ -50,6 +52,7 @@ inline constexpr const char* kBands[] = {"ALL 88", "COMMON 48"};
 inline constexpr const char* kBlack[] = {"AUTO", "0 IRE", "7.5 IRE"};
 inline constexpr const char* kHigh[] = {"CUT AT 100", "ROLL OFF", "STRONG"};
 inline constexpr const char* kAspect[] = {"4:3", "16:9", "ZOOM"};
+inline constexpr const char* kChanView[] = {"GRID", "SPECTRUM"};
 }  // namespace detail
 
 inline constexpr AnalogOptInfo kAnalogOpts[kAnalogOptCount] = {
@@ -90,7 +93,13 @@ inline constexpr AnalogOptInfo kAnalogOpts[kAnalogOptCount] = {
     {"analog_aspect", "Aspect Ratio", 0, 0, 2, 1, detail::kAspect, nullptr,
      "The picture's shape on the screen. 4:3: the camera's own, with bars at the sides. 16:9: "
      "stretched to fill the screen. ZOOM: 4:3 filling the screen's width, its top and bottom cut."},
+    {"analog_channel_view", "Channel View", 1, 0, 1, 1, detail::kChanView, nullptr,
+     "How the channel page lays the channels out. SPECTRUM: every channel on one frequency axis, a "
+     "lane per band, so channels that clash line up. GRID: a row per band, its eight channels across, "
+     "each with its frequency. VIEW at the page's bottom right switches."},
 };
+
+inline constexpr int kChannelViewGrid = 0, kChannelViewSpectrum = 1;
 
 // The value as the menu shows it ("< ROLL OFF >", "< +2 MHz >").
 inline void analog_opt_text(int id, int v, char* buf, size_t cap) {
