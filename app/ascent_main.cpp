@@ -306,6 +306,34 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             if (::screen_id_probe(id, sizeof(id))) screen = id;
             printf("display: screen %s\n", screen.empty() ? "(no EDID ID)" : screen.c_str());
         }
+        // DISPLAY > Screen Mode belongs to the screen, as on the VRX Pro:
+        // screen_mode_<ID> ("1280x720@60"), unset for Auto - so a screen not
+        // seen before starts in Auto, a mode it lists. A screen with no ID
+        // cannot be told from another: it keeps the one mode saved for all
+        // (ascent_screen_height/hz). --screen-mode and a calibration step
+        // keep the mode they asked for.
+        if (!o.explicit_mode && cal.phase != display::AscentCalibration::Phase::Run) {
+            std::optional<display::AscentMode> saved;
+            if (screen.empty())
+                saved = display::AscentMode{settings.get(display::setting::ascent_screen_height),
+                                            settings.get(display::setting::ascent_screen_hz)};
+            else if (const std::string s = settings.get(display::setting::screen_mode(screen)); !s.empty()) {
+                try { saved = display::parse_ascent_mode(s); }
+                catch (const std::exception&) { fprintf(stderr, "screen: saved mode %s not one of this receiver's: Auto\n", s.c_str()); }
+            }
+            if (mode.for_screen(screen, saved))
+                printf("screen: mode for this screen %s\n", mode.automatic ? "Auto" : mode.current.label().c_str());
+        }
+        // Kept in DISPLAY > Screen Mode or by arming: the screen's own.
+        auto save_mode = [&] {
+            mode.automatic = false;
+            if (screen.empty()) {
+                settings.set(display::setting::ascent_screen_height, mode.current.height);
+                settings.set(display::setting::ascent_screen_hz, mode.current.hz);
+            } else
+                settings.set(display::setting::screen_mode(screen), mode.current.name());
+            settings.flush();
+        };
         display::ScreenProfile screen_profile = display::ScreenProfile::load(settings, screen);
         o.platform.extra_modes.clear();
         for (const std::string& key : screen_profile.ok)
@@ -377,6 +405,37 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             void request_flush() override {screen->request_flush();decoded_pts=0;}
         };
         auto receiver = platform::make_software_receiver(o.platform, codec, &stop);
+        // The screen opened (its modes read and probed), nothing shown yet.
+        // Auto: the first mode it lists, in the VRX Pro's order
+        // (display::screen_auto_mode). A saved mode it neither lists nor
+        // showed in calibration would leave it black and its menu out of
+        // sight (a goggle that takes only 720p): the first it does take, for
+        // this run (display::screen_start_fallback). Neither for --screen-mode,
+        // a trial, a calibration step, or once a display failure moved the mode.
+        const auto has_assets = [&](display::AscentMode m) {
+            return std::filesystem::is_directory(assets_root / (m.height == 720 ? "1280x720" : "1920x1080"));
+        };
+        const auto auto_listed = [&](display::AscentMode m) {
+            return receiver.screen->lists_mode(m) && receiver.screen->supports_mode(m) && has_assets(m) &&
+                   screen_profile.usable(display::ascent_cal_key(m, true));
+        };
+        if (!o.explicit_mode && !mode.pending && !mode.recovered && cal.phase != display::AscentCalibration::Phase::Run) {
+            const auto usable = [&](display::AscentMode m) {
+                return receiver.screen->supports_mode(m) && has_assets(m) &&
+                       screen_profile.usable(display::ascent_cal_key(m, receiver.screen->lists_mode(m)));
+            };
+            const auto start = mode.automatic ? display::screen_auto_mode(auto_listed)
+                                              : display::screen_start_fallback(mode.current, usable);
+            if (start && *start != mode.current) {
+                const char* id = screen.empty() ? "(no EDID ID)" : screen.c_str();
+                if (mode.automatic) printf("screen: Auto - %s on screen %s\n", start->label().c_str(), id);
+                else printf("screen: %s not listed by screen %s; %s instead\n", mode.current.label().c_str(), id,
+                            start->label().c_str());
+                mode.current = mode.confirmed = *start;
+                mode.restart = true;
+                return display::SessionResult::Stopped;
+            }
+        }
         // DISPLAY > Refresh Sync before the screen's first modeset: FOLLOW (its
         // clock trimmed) only where calibration saw this screen take it.
         auto saved_sync=[&]{
@@ -490,7 +549,8 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         model.build = kestrel_gnd_build_time;
         model.version = std::string(kestrel_gnd_version) + " (" + kestrel_gnd_git_hash + ")";
         model.decoder = "V4L2 / Wave5";
-        model.screen_mode = mode.current.label();
+        // As the VRX Pro's row reads: "Auto" while Auto's mode is shown.
+        model.screen_mode = mode.automatic && !mode.pending ? std::string("Auto") : mode.current.label();
         model.backend.media.video_monitored = o.radio;
         model.backend.service.adapter = std::string("fpvOS native ") + bsp::board().name;
         model.backend.service.hardware_delegated = false;
@@ -518,6 +578,9 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         ascent::Controls controls(radio_model.camera(),radio_model.encoder(),radio_model.air_radio(),radio_model.air_unit(),radio_model.radio(),
                                   std::move(video_modes));
         std::vector<kestrel_ui::ReceiverChoice> screen_choices;
+        // Auto first, as on the VRX Pro: for a screen that can be told from
+        // another (its mode is saved by its ID).
+        if (!screen.empty()) screen_choices.push_back({0, "Auto"});
         auto assets_for=[&](display::AscentMode m){
             return std::filesystem::is_directory(assets_root/(m.height==720?"1280x720":"1920x1080"));
         };
@@ -534,7 +597,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             f.bits=screen_profile.sync;
             f.clock_follow=true;
             f.calibrated=screen_profile.calibrated();
-            f.has_auto=false;   // Screen Mode here is a mode, never Auto
+            f.has_auto=false;   // Auto here picks by the screen alone, never the camera
             f.lead_capable=g_camera_lead_mfps.load(std::memory_order_relaxed)!=0;
             f.camera_fps=float(g_camera_fps.load(std::memory_order_relaxed));
             f.now=receiver.screen->sync_status();
@@ -620,15 +683,25 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 if(cal.phase!=display::AscentCalibration::Phase::Off)throw std::runtime_error("Calibrate Screen is running");
                 if(mode.pending) {
                     mode.keep();
-                    settings.set(display::setting::ascent_screen_height,mode.current.height);
-                    settings.set(display::setting::ascent_screen_hz,mode.current.hz);
-                    settings.flush();
+                    save_mode();
                     return std::string("Screen mode saved");
                 }
                 if(recorder.is_recording() || recorder.state().finishing || player.state().busy || player.state().deleting)
                     throw std::runtime_error("Wait for recording, playback or deletion to finish before changing screen mode");
                 if(std::none_of(screen_choices.begin(),screen_choices.end(),[&](const auto& choice){return choice.value==value;}))
                     throw std::runtime_error("Screen mode or compiled assets unavailable");
+                if(value==0) {
+                    // Auto: the screen's own mode forgotten; a mode it lists,
+                    // so no trial. A restart only if that is another mode.
+                    settings.remove(display::setting::screen_mode(screen));
+                    settings.flush();
+                    mode.automatic=true; mode.recovered=false;
+                    const auto pick=display::screen_auto_mode(auto_listed);
+                    printf("menu: screen mode Auto%s\n",pick?(" - "+pick->label()).c_str():"");
+                    if(pick && *pick!=mode.current) {mode.current=mode.confirmed=*pick; mode.restart=true; model.quit=true;}
+                    else model.screen_mode="Auto";
+                    return std::string("Screen mode: Auto");
+                }
                 mode.select(display::AscentMode::from_id(value)); model.quit=mode.restart;
                 return std::string("Testing screen mode");
             }
@@ -787,9 +860,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             const bool arming=controller.take_arming();
             if(arming && mode.pending) {
                 mode.keep();
-                settings.set(display::setting::ascent_screen_height,mode.current.height);
-                settings.set(display::setting::ascent_screen_hz,mode.current.hz);
-                settings.flush();
+                save_mode();
                 printf("menu: screen mode %s kept (armed)\n",mode.current.label().c_str());
             }
             if(mode.pending && mode.deadline && now>=mode.deadline && controller.armed(now)) mode.deadline=now+1000000;
@@ -1099,7 +1170,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             {
                 // Every row of the receiver's own, from what it is doing now.
                 ascent::ControlFacts f;
-                f.screen_mode_id=mode.current.id();
+                f.screen_mode_id=mode.automatic && !mode.pending ? 0 : mode.current.id();
                 f.screen_choices=screen_choices;
                 f.mode_pending=mode.pending; f.mode_deadline_us=mode.deadline;
                 f.calibrating=cal.phase!=display::AscentCalibration::Phase::Off;
@@ -1167,9 +1238,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                     if(enter || back) {cal.close(); if(cal.menu_was_open) controller.open_menu();}
                 } else if(mode.pending && enter) {
                     mode.keep();
-                    settings.set(display::setting::ascent_screen_height,mode.current.height);
-                    settings.set(display::setting::ascent_screen_hz,mode.current.hz);
-                    settings.flush();
+                    save_mode();
                     printf("menu: screen mode %s kept\n",mode.current.label().c_str());
                 } else if(mode.pending && back) {
                     printf("menu: screen mode %s turned down\n",mode.current.label().c_str());

@@ -33,6 +33,58 @@ int main() {try {
         trial.restart=false;
         check(!trial.recover(display::SessionResult::DisplayFailed) && !trial.restart,
               "Failed1080 display recovery cannot loop");
+        {
+            // Screen Mode per screen: Auto unless a mode is saved for it.
+            display::ModeTrial m(display::AscentMode{1080,60});
+            check(m.for_screen("DOM0003",std::nullopt) && m.automatic && m.current==display::AscentMode(1080,60),
+                  "A new screen with nothing saved is Auto, current kept until Auto picks");
+            check(!m.for_screen("DOM0003",display::AscentMode{720,60}) && m.automatic,
+                  "The same screen again changes nothing");
+            m.select(display::AscentMode{720,60}); m.restart=false;
+            check(m.for_screen("CPO1F41",display::AscentMode{720,120}) && !m.automatic && !m.pending &&
+                  m.current==display::AscentMode(720,120) && m.confirmed==display::AscentMode(720,120),
+                  "Another screen: its own saved mode, a trial on the last one dropped");
+            check(m.for_screen("",display::AscentMode{1080,50}) && !m.automatic && m.current==display::AscentMode(1080,50),
+                  "A screen with no ID: the one mode saved for all");
+            check(m.for_screen("BAD0001",display::AscentMode{1080,120}) && m.automatic,
+                  "A saved mode this receiver cannot drive: Auto");
+            m.current=m.confirmed=display::AscentMode{720,60}; m.restart=false;
+            check(m.recover(display::SessionResult::DisplayFailed) && m.recovered && !m.automatic &&
+                  m.current==display::AscentMode(1080,60), "A display failure ends Auto and is remembered");
+            check(m.for_screen("OTHER01",std::nullopt) && !m.recovered && m.automatic,
+                  "A new screen starts afresh");
+
+            // Auto's order: the VRX Pro's, within the AR9311's modes.
+            const auto lists=[](std::initializer_list<display::AscentMode> l){
+                return [l](display::AscentMode x){for(auto y:l) if(x==y) return true; return false;};
+            };
+            auto a=display::screen_auto_mode(lists({{720,60},{720,50}}));
+            check(a && *a==display::AscentMode(720,60), "A 720p goggle: 720p60");
+            a=display::screen_auto_mode(lists({{720,60},{1080,60},{1080,50}}));
+            check(a && *a==display::AscentMode(1080,60), "1080p60 before 720p60");
+            a=display::screen_auto_mode(lists({{720,100},{1080,60},{720,120}}));
+            check(a && *a==display::AscentMode(720,120), "720p above 60 Hz first, the fastest");
+            check(!display::screen_auto_mode(lists({})), "No listed mode: no pick");
+        }
+        {
+            // A screen that lists 720p60 and 720p50 only (a 720p goggle).
+            const auto hd_only=[](display::AscentMode m){return m==display::AscentMode{720,60}||m==display::AscentMode{720,50};};
+            auto start=display::screen_start_fallback(display::AscentMode{},hd_only);
+            check(start && *start==display::AscentMode(720,60), "1080p60 on a 720p-only screen starts at 720p60");
+            check(!display::screen_start_fallback(display::AscentMode{720,50},hd_only),
+                  "A listed saved mode is kept, though another comes first in the order");
+            const auto all=[](display::AscentMode){return true;};
+            check(!display::screen_start_fallback(display::AscentMode{720,120},all), "A usable mode is kept");
+            const auto none=[](display::AscentMode){return false;};
+            check(!display::screen_start_fallback(display::AscentMode{},none),
+                  "A screen with no EDID modes keeps the mode asked for");
+            const auto fast_only=[](display::AscentMode m){return m==display::AscentMode{720,100}||m==display::AscentMode{720,120};};
+            start=display::screen_start_fallback(display::AscentMode{},fast_only);
+            check(start && *start==display::AscentMode(720,120), "Only fast 720p listed: the faster one");
+            const auto fhd50=[](display::AscentMode m){return m==display::AscentMode{1080,50}||m==display::AscentMode{720,50};};
+            start=display::screen_start_fallback(display::AscentMode{720,60},fhd50);
+            check(start && *start==display::AscentMode(1080,50), "A 50 Hz screen: 1080p50 before 720p50");
+        }
 
         for (const auto mode : display::ascent_modes) {
             check(mode.valid() && display::parse_ascent_mode(mode.name()) == mode,
