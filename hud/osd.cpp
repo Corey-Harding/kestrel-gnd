@@ -91,6 +91,9 @@ OSD::OSD(const hud::Parts& parts, Settings& settings, std::shared_ptr<display::D
         fprintf(stderr, "hud: preferences: %s; the defaults\n", e.what());
         prefs_take(hud_defaults());
     }
+    // DVR > USB Storage: the card's log closed before the partition goes to
+    // the computer (the helper could not unmount it), opened again on return.
+    usb_storage_.on_card = [this](bool back) { sd_log::set_enabled(back && prefs_.debug); };
     configurator_ = std::make_unique<kestrel_ui::remote_config::Watcher>(settings_);
     configurator_->publish(prefs_);
     // The freestyle tricks: their mode, the best flight and each trick's record.

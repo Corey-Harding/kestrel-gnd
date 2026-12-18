@@ -13,6 +13,8 @@
 #include "base/frame_mode.hpp"
 #include "dvr/format_card.hpp"
 #include "ui/format_card_flow.hpp"
+#include "dvr/usb_storage.hpp"
+#include "ui/usb_storage_flow.hpp"
 #include "ui/receiver_rows.hpp"
 #include "display/settings.hpp"
 #include "platform/software.hpp"
@@ -546,6 +548,9 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         // DVR > Format Card: what the firmware would erase, checked again when
         // the DVR tab opens; a first OK arms it, a second within 5 s starts it.
         kestrel_ui::FormatCardFlow<dvr::format_card::Card> format_card;
+        // DVR > USB Storage: the card as a USB drive (ui/usb_storage_flow.hpp);
+        // read from the helper's status at the start, never saved.
+        kestrel_ui::UsbStorageFlow<dvr::usb_storage::Helper> usb_storage;
         kestrel_ui::SerialRate serial_rate;
         platform::SupplyReader supply(bsp::board());
         platform::TemperatureReader temperature(bsp::board());
@@ -559,6 +564,17 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             // under a receiver that keeps running.
             if(format_card.formatting() && (id=="record" || id.compare(0,5,"play:")==0 || id.compare(0,7,"delete:")==0))
                 throw std::runtime_error("Wait for the format to finish");
+            // Nor while it is the computer's.
+            if(usb_storage.active() && (id=="record" || id=="format_card" || id.compare(0,5,"play:")==0 || id.compare(0,7,"delete:")==0))
+                throw std::runtime_error(dvr::usb_storage::kRefusal);
+            if(id=="usb_storage") {
+                const uint64_t t=kestrel_ui::monotonic_us();
+                const bool busy=recorder.is_recording() || recorder.state().finishing || player.state().busy || player.state().deleting;
+                return usb_storage.enter(busy?"Stop recording and playback first":
+                                         controller.armed(t)?"Disarm first":
+                                         format_card.formatting()?"Wait for the format to finish":
+                                         mode.pending?"Keep or revert the new screen mode first":"");
+            }
             if(id=="calibrate_screen") {
                 if(cal.phase!=display::AscentCalibration::Phase::Off) return std::string();
                 if(recorder.is_recording() || recorder.state().finishing || player.state().busy || player.state().deleting)
@@ -677,6 +693,9 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         sd_log::set_enabled(model.debug);
         radio_model.air_unit().set_logs(model.debug);
         bool debug_on = model.debug;
+        // The card given to the computer: this receiver's log on it closed
+        // first (the helper could not unmount it), opened again once back.
+        usb_storage.on_card = [&](bool back) { sd_log::set_enabled(back && debug_on); };
         controller.save_preferences = [&](const auto &p) {
             if (p.debug != debug_on) {
                 debug_on = p.debug;
@@ -951,6 +970,9 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 model.prompt={"KEEP THIS SCREEN MODE?",mode.current.label(),
                     {"Nothing to do if the picture is wrong: it goes back by itself."},
                     {{"ENTER","Keep"},{"BACK","Go back"}},std::to_string(left)+" s",""};
+            } else if(usb_storage.showing()) {
+                // DVR > USB Storage: the card is the computer's while it shows.
+                model.prompt=usb_storage.prompt();
             } else model.prompt={};
             {
                 // HUD > Trick Library: the tricks, and each one's record.
@@ -1114,6 +1136,12 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                     player.refresh();playback_checked=0;
                 }
                 format_card.control(model.backend,now);
+                // USB Storage on or off, whatever ended it (ejected, unplugged,
+                // failed: its panel says): the gallery lists the card again.
+                if(usb_storage.update(dvr_tab,now)!=decltype(usb_storage)::Event::None) {
+                    player.refresh();playback_checked=0;
+                }
+                usb_storage.control(model.backend);
             }
             input.poll(controller, now);
             // The trial's question answered: Enter keeps the mode, Back goes
@@ -1146,7 +1174,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 } else if(mode.pending && back) {
                     printf("menu: screen mode %s turned down\n",mode.current.label().c_str());
                     mode.revert(); model.quit=true;
-                }
+                } else if(usb_storage.showing()) usb_storage.key(enter,back);
                 if(mode.restart) model.quit=true;   // a calibration step in another mode
             }
             // A notice opens the menu with it - but not over the picture in

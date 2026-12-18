@@ -449,6 +449,11 @@ std::vector<MenuRow> dvr_rows(const DvrCaps& caps, const UiPreferences& p) {
         rows.push_back(external("gallery", "Gallery", "Browse and play recordings."));
     rows.push_back(external("folder", "Folder", "Where recordings are written."));
     rows.push_back(external("space", "Space Left", "Room remaining on the recordings partition."));
+    rows.push_back(external("usb_storage", "USB Storage", caps.whole_card
+        ? "The SD card as a USB drive on your computer: copy or delete recordings there. Nothing records "
+          "while it is on. Eject it on the computer, then turn it off. Off again after a restart."
+        : "The recordings partition as a USB drive on your computer: copy or delete recordings there. Nothing "
+          "records while it is on. Eject it on the computer, then turn it off. Off again after a restart."));
     rows.push_back(caps.whole_card
         ? external("format_card", "Format SD Card", "Erases the whole SD card and makes it one exFAT partition for recordings. Settings and pairing "
                                                         "are kept. Enter, then Enter again within 5 s.")

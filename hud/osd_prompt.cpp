@@ -50,6 +50,7 @@ kestrel_ui::Prompt OSD::prompt_now() {
                 {text("Nothing to do if the picture is wrong: it goes back to %s by itself.",
                       refresh_sync_label(sync_confirm_prev_))},
                 {{"ENTER", "Keep"}, {"BACK", "Go back"}}, text("%d s", sync_confirm_left_s()), ""};
+    if (usb_storage_.showing()) return usb_storage_.prompt();
     return {};
 }
 
@@ -105,6 +106,7 @@ bool OSD::prompt_key(int key) {
         }
         return true;
     }
+    if (usb_storage_.showing()) return usb_storage_.key(enter, back);
     return false;
 }
 

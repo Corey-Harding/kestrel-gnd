@@ -4,6 +4,7 @@
 // and a receiver's control taking the place of a shared row's stand-in.
 #include "ui/controller.hpp"
 #include "ui/format_card_flow.hpp"
+#include "ui/usb_storage_flow.hpp"
 #include "ui/receiver_rows.hpp"
 #include "ui/menu_rows.hpp"
 #include "ui/right_panel_text.hpp"
@@ -30,6 +31,18 @@ struct FakeCard {
     static Result start() { ++starts; return {true, "Formatting"}; }
     static std::string take_result() { std::string r = outcome; outcome.clear(); return r; }
     static constexpr unsigned arm_ms = 5000, gap_ms = 800;
+};
+// The USB Storage helper: its status line, as the worker would write it.
+struct FakeUsb {
+    struct Result { bool ok = false; std::string text; };
+    static inline std::string line;
+    static inline bool away = false;
+    static inline int ons = 0, offs = 0;
+    static Result check() { return {true, "SD card, 63.9 GB"}; }
+    static Result on() { ++ons; line = "starting"; return {true, "Sharing the SD card, 63.9 GB"}; }
+    static Result off() { ++offs; return {true, "Giving the card back"}; }
+    static std::string status() { return line; }
+    static void set_away(bool a) { away = a; }
 };
 void check(bool ok, const std::string& why) {
     if (!ok) throw std::runtime_error(why);
@@ -150,6 +163,55 @@ int main() {
             check(FakeCard::starts == 1 && f.formatting(), "the second OK starts it");
             FakeCard::outcome = "Formatted";
             check(f.update(true, true, t + 2000000) && !f.formatting() && f.result() == "Formatted", "how it went, read");
+        }
+        // DVR > USB Storage: the card let go of before the helper is asked,
+        // the panel while it is away, back on ENTER or by itself (ejected).
+        {
+            FakeUsb::line = "off turned off";
+            UsbStorageFlow<FakeUsb> u;
+            check(!u.active() && u.said().empty() && !FakeUsb::away, "an old line is not news at the start");
+            std::vector<bool> card;
+            u.on_card = [&](bool back) { card.push_back(back); };
+            bool refused = false;
+            try { u.enter("Stop recording first"); } catch (const std::runtime_error&) { refused = true; }
+            check(refused && FakeUsb::ons == 0 && card.empty(), "not while recording");
+            const uint64_t t = 10000000;
+            u.enter("");
+            check(FakeUsb::ons == 1 && card == std::vector<bool>{false} && FakeUsb::away && u.active(),
+                  "files closed, then shared; recorders refuse");
+            check(u.prompt().subject == "Sharing the card" && u.prompt().keys.empty(), "the panel while it starts");
+            FakeUsb::line = "on SD card, 63.9 GB";
+            check(u.update(false, t) == UsbStorageFlow<FakeUsb>::Event::None && u.phase() == UsbStorageFlow<FakeUsb>::Phase::On,
+                  "on, read");
+            check(u.prompt().subject == "SD card, 63.9 GB" && u.prompt().keys.size() == 1, "the panel while it is on");
+            BackendState b;
+            u.control(b);
+            check(b.controls["usb_storage"].text == "ON" && b.controls["usb_storage"].hint == "ENTER: TURN OFF", "the row");
+            check(u.key(false) && FakeUsb::offs == 0, "the panel takes every key, BACK does nothing");
+            check(u.key(true) && FakeUsb::offs == 1 && u.phase() == UsbStorageFlow<FakeUsb>::Phase::Stopping, "ENTER gives it back");
+            FakeUsb::line = "off turned off";
+            check(u.update(false, t + 1000000) == UsbStorageFlow<FakeUsb>::Event::Back && !u.active() && !FakeUsb::away &&
+                  card.back() && u.said().empty(), "back for recording, nothing to say");
+            // Ejected on the computer: the helper ends it by itself.
+            u.enter("");
+            FakeUsb::line = "on SD card, 63.9 GB";
+            u.update(false, t + 2000000);
+            FakeUsb::line = "off ejected on the computer";
+            check(u.update(false, t + 2100000) == UsbStorageFlow<FakeUsb>::Event::None, "read twice a second, no more");
+            check(u.update(false, t + 2600000) == UsbStorageFlow<FakeUsb>::Event::Back &&
+                  u.said() == "USB Storage off: ejected on the computer.", "ejected");
+            // A failure (the card busy): said on the panel until a key.
+            u.enter("");
+            FakeUsb::line = "failed the card is in use";
+            check(u.update(false, t + 3200000) == UsbStorageFlow<FakeUsb>::Event::Back && !u.active() && u.showing() &&
+                  u.prompt().subject == "Not shared", "a failure said on the panel");
+            check(u.key(false, false) && u.showing(), "the failure panel stays for other keys");
+            check(u.key(false, true) && !u.showing() && u.prompt().empty(), "BACK puts it away");
+            // Restarted while shared: it knows.
+            FakeUsb::line = "on SD card, 63.9 GB";
+            UsbStorageFlow<FakeUsb> again;
+            check(again.active() && FakeUsb::away && !again.prompt().empty(), "a restart while shared");
+            FakeUsb::line = "off turned off"; FakeUsb::away = false;
         }
         // The rows every receiver makes the same way.
         {

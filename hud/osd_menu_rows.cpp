@@ -515,6 +515,7 @@ void OSD::ui_own_controls(kestrel_ui::BackendState& b) {
         const bool dvr_tab = ui_.menu_open && ui_.side == 0 && ui_.tab == kTabDvr;
         format_card_.update(dvr_tab, dvr_tab && ui_selected_id() == "format_card", kestrel_ui::monotonic_us());
         format_card_.control(b, kestrel_ui::monotonic_us());
+        usb_storage_.control(b);
     }
 
     // SYSTEM: the build, and the WiFi AP (its name, password and channel the help).
@@ -695,7 +696,16 @@ bool OSD::ui_own_apply(const std::string& id, int value) {
         DvrRecorder::instance().set_screen_mode(dvr_screen);
         return true;
     }
+    if (id == "usb_storage") {
+        // The card's files let go of first (usb_storage_.on_card); not
+        // while recording, nor in the air.
+        const std::string said = usb_storage_.enter(DvrRecorder::instance().is_recording() ? "STOP RECORDING FIRST"
+            : arm_seen_ == 1 ? "DISARM FIRST" : format_card_.formatting() ? "WAIT FOR THE FORMAT" : "");
+        printf("menu: DVR > USB Storage: %s\n", said.c_str());
+        return true;
+    }
     if (id == "format_card") {
+        if (usb_storage_.active()) throw std::runtime_error(dvr::usb_storage::kRefusal);
         // Not while recording: that file would be cut off. Not in the air:
         // the format stops kestrel-gnd, and the picture with it (the flight
         // controller's last word; one gone quiet while armed still counts).

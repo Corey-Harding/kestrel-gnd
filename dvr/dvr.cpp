@@ -1,6 +1,7 @@
 
 
 
+#include "dvr/usb_storage.hpp"
 #include "dvr/dvr.hpp"
 #include <cmath>
 #include "platform/platform.hpp"
@@ -979,6 +980,11 @@ bool DvrRecorder::start_recording() {
     }
     if (!configured) {
         printf("DVR: not configured, cannot record\n");
+        return false;
+    }
+    // DVR > USB Storage: the partition is the computer's (dvr/usb_storage.hpp).
+    if (dvr::usb_storage::card_away()) {
+        printf("DVR: %s - not recording\n", dvr::usb_storage::kRefusal);
         return false;
     }
     // The recordings partition is created and mounted on first boot

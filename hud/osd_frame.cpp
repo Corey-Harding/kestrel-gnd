@@ -230,6 +230,13 @@ void OSD::frame_timers() {
     // force here, on the thread that draws the clock (setenv() must not race
     // the time functions).
     zones::apply_pending_tz();
+    // DVR > USB Storage: ended by itself (ejected, unplugged) or by the
+    // panel; the panel goes or comes with it.
+    {
+        const bool dvr_tab = ui_.menu_open && ui_.side == 0 && ui_.tab == kTabDvr;
+        if (usb_storage_.update(dvr_tab, kestrel_ui::monotonic_us()) != decltype(usb_storage_)::Event::None)
+            render_requested = true;
+    }
     // Refresh Sync on trial that nobody kept: back to the kept value.
     if (sync_confirm_ && sync_confirm_left_s() <= 0) {
         sync_confirm_ = false;

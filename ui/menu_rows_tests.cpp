@@ -227,12 +227,12 @@ int main() {
         // DVR: the VRX Pro's four rows; the AR9311s add Recording and Gallery
         // and format the whole card.
         DvrCaps dvr;
-        check(names(dvr_rows(dvr)) == "Source, Record on Arm, Folder, Space Left, Format DVR", "DVR on a VRX Pro without a screen encoder");
+        check(names(dvr_rows(dvr)) == "Source, Record on Arm, Folder, Space Left, USB Storage, Format DVR", "DVR on a VRX Pro without a screen encoder");
         check(!find(dvr_rows(dvr), "dvr_source")->editable, "Source a reading without the screen");
         dvr.screen_source = true;
         check(find(dvr_rows(dvr), "dvr_source")->editable, "Source a choice with the screen");
         DvrCaps ascent{false, true, true, true};
-        check(names(dvr_rows(ascent)) == "Source, Recording, Record on Arm, Gallery, Folder, Space Left, Format SD Card", "DVR on the AR9311s");
+        check(names(dvr_rows(ascent)) == "Source, Recording, Record on Arm, Gallery, Folder, Space Left, USB Storage, Format SD Card", "DVR on the AR9311s");
         {
             UiPreferences on; on.rec_on_arm = true;
             const auto* row = find(dvr_rows(ascent, on), "rec_on_arm");

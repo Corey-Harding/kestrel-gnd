@@ -9,6 +9,7 @@
 #include "app/ascent_controls.hpp"
 #include "tools/test/fake_parts.hpp"
 #include "ui/format_card_flow.hpp"
+#include "ui/usb_storage_flow.hpp"
 #include "ui/sim_scenes.hpp"
 #include "ui_lvgl/display.hpp"
 #include "ui_lvgl/view.hpp"
@@ -26,6 +27,16 @@ struct SimCard {
     static Result start() { return check(); }
     static std::string take_result() { return ""; }
     static constexpr unsigned arm_ms = 5000, gap_ms = 300;
+};
+// DVR > USB Storage's helper likewise (dvr/usb_storage.hpp where it is not
+// installed); a scene's state through test_status, as the VRX Pro sim's.
+struct SimUsb {
+    struct Result { bool ok = false; std::string text; };
+    static Result check() { return {false, "Needs updated fpvOS firmware"}; }
+    static Result on() { return check(); }
+    static Result off() { return check(); }
+    static std::string status() { return ""; }
+    static void set_away(bool) {}
 };
 }  // namespace
 
@@ -68,6 +79,7 @@ int main(int argc, char** argv) {
         ascent::Controls::menu_caps(model, true);
         controller.apply_receiver = [&](const std::string& id, int value) { return controls.apply(id, value, model, now); };
         FormatCardFlow<SimCard> format_card;
+        UsbStorageFlow<SimUsb> usb_storage;
         ascent::ControlFacts facts;
         // The modes a 1080p60 screen offers here (display::AscentMode ids), as
         // the VRX Pro sim's screen lists them (tools/test/hud_shot.cpp).
@@ -138,6 +150,10 @@ int main(int argc, char** argv) {
             const bool dvr_tab = model.menu_open && model.side == 0 && model.tab == 4;
             format_card.update(dvr_tab, false, now);
             format_card.control(model.backend, now);
+            usb_storage.update(dvr_tab, now);
+            usb_storage.control(model.backend);
+            // Its panel, as app/ascent_main.cpp puts it up.
+            model.prompt = usb_storage.prompt();
             controller.tick(now); view.update(now); lv_tick_inc(40); lv_refr_now(display.lv_display());
         };
         // The scene's state put on the model (first: all of it; a step's
@@ -224,6 +240,8 @@ int main(int argc, char** argv) {
                 b.media.recording_id = sc.recording ? sc.name : "";
             }
             b.wifi_ap = sc.wifi;
+            if (!was || was->usb_storage != sc.usb_storage)
+                usb_storage.test_status(sc.usb_storage ? "on SD card, 31.9 GB" : "off turned off");
             b.vrx.cpu_temperature_x100 = int(sc.vrx_temp_c * 100); b.vrx.voltage_mv = int(sc.vrx_volts * 1000);
             if (!was || was->theme != sc.theme || was->hud != sc.hud ||
                 was->bf_osd != sc.bf_osd || was->debug != sc.debug)

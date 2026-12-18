@@ -45,6 +45,7 @@
 #include "ui/receiver_controls.hpp"
 #include "ui/controller.hpp"
 #include "ui/format_card_flow.hpp"
+#include "ui/usb_storage_flow.hpp"
 
 namespace render { class CanvasGles; }
 
@@ -102,6 +103,7 @@ typedef struct png_closure
 #include "hud/latency_ring.hpp"
 #include "base/bus.hpp"
 #include "dvr/format_card.hpp"
+#include "dvr/usb_storage.hpp"
 
 // OSD Vars
 struct osd_vars {
@@ -447,6 +449,9 @@ class OSD : public display::VideoListener {
         void achan_open();
         void achan_key(int key);
         bool draw_analog_band(int W, int H, float band_x, float band_y, float band_w, float band_hp, float t);
+        // DVR > USB Storage, as every receiver runs it (ui/usb_storage_flow.hpp):
+        // followed in frame_timers, its panel in prompt_now.
+        kestrel_ui::UsbStorageFlow<dvr::usb_storage::Helper> usb_storage_;
         std::string screen_id_;
         bool        screen_confirm_ = false;          // a mode on trial, asking
         std::string screen_confirm_mode_;             // it: "WxH@R", or "auto"
@@ -1189,6 +1194,10 @@ class OSD : public display::VideoListener {
         // Its preferences taken whole, as the menu takes them, with no saving
         // and nothing they set going (the card's logs).
         void test_take_prefs(const kestrel_ui::UiPreferences& p) { prefs_take(p); }
+        // DVR > USB Storage in a state of the simulator's (its helper's status line).
+        void test_usb_storage(const std::string& line) {
+            pthread_mutex_lock(&osd_mutex); usb_storage_.test_status(line); pthread_mutex_unlock(&osd_mutex);
+        }
         // The renderer's measured picture rate (update_stats), for tools with no
         // renderer.
         void test_set_framerate(int fps) { osd_vars.current_framerate = fps; }

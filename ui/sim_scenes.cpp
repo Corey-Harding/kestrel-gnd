@@ -288,6 +288,12 @@ std::vector<Scene> make() {
         v.push_back(s);
     }
     {
+        // DVR > USB Storage on: its panel over the picture.
+        Scene s = linked("usb_storage", "DVR > USB Storage on: the card on the computer");
+        s.usb_storage = true;
+        v.push_back(s);
+    }
+    {
         Scene s = linked("latency_spike", "Scenario: latency 25 ms, 48 ms at 0.8 s, back at 1.8 s");
         s.steps = {{800, [](Scene& x) { x.latency_ms = 48; }},
                    {1800, [](Scene& x) { x.latency_ms = 25; }}};

@@ -71,6 +71,7 @@ struct Scene {
     bool recording = false;
     bool wifi = false;
     bool debug = false;
+    bool usb_storage = false;  // DVR > USB Storage on: the card shared, its panel up
     // The menu: -1 closed; else its tab (Model::tab_name's numbers: 0 VIDEO,
     // 1 RADIO, 2 HUD, 3 DISPLAY, 4 DVR, 5 SYSTEM, 6 INFO, 7 SERIAL, 8 ALERTS),
     // opened from the picker on its side with the cursor on its first row.
