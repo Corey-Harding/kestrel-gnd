@@ -5,11 +5,15 @@
 // the combo's multiplier in a ring of the time left, a big call-out when a combo banks, and the
 // flight's card on disarming (above Betaflight's STATS page while that is up).
 //
-// What it costs: these receivers repaint a whole 1080p frame in ~30 ms, so it keeps to three
-// areas - the score band, the popup band and the card - each repainted only while it moves or
-// its content changes. Text stays at fixed sizes (a size that changed every frame would be
-// rasterised every frame): words slide and fade rather than scale or turn. The sparks are
-// worked out from the time since the trick landed, not kept, so any repaint draws them the same.
+// What it costs: these receivers repaint a whole 1080p frame in ~30 ms, and the overlay's every
+// frame for the second or two a trick is up. So each frame is first laid out without drawing
+// (View::update_tricks): every word, box, arc and spark as a rectangle and what it
+// shows, and only those that changed since the last frame are repainted - where they were and
+// where they are, a few rectangles - never a band of empty screen. Text stays at fixed sizes (a
+// size that changed every frame would be rasterised every frame): words slide and fade rather
+// than scale or turn, and a number counting up is drawn digit by digit, so it is rasterised
+// once for each digit, not once for each frame it counts. The sparks are worked out from the
+// time since the trick landed, not kept, so any repaint draws them the same.
 #include "view.hpp"
 #include "ui/hud_theme.hpp"
 
@@ -61,6 +65,20 @@ std::string commas(int v) {
 lv_color_t colour(const float* rgb) { return lv_color_make(uint8_t(rgb[0] * 255), uint8_t(rgb[1] * 255), uint8_t(rgb[2] * 255)); }
 lv_opa_t opa(float v) { return lv_opa_t(std::clamp(v * 255.0f, 0.0f, 255.0f)); }
 
+// The layout pass (View::update_tricks): while g_marks is set, the drawing helpers below draw
+// nothing and say instead where they would draw and a hash of what (TrickMark).
+std::vector<TrickMark>* g_marks = nullptr;
+uint64_t mix(uint64_t h, uint64_t v) { return (h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2))) * 0x100000001b3ULL; }
+uint64_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+uint64_t rgb_bits(const float* c) { return c ? (bits(c[0]) << 40) ^ (bits(c[1]) << 20) ^ bits(c[2]) : 0; }
+void mark(lv_area_t r, uint64_t what) { g_marks->push_back({ r, what }); }
+// Drawing, what lies outside the rectangle being painted is not asked of LVGL: Trick Score is
+// drawn once for each rectangle update_tricks invalidates, and most of it is outside each.
+bool outside(const lv_layer_t* layer, const lv_area_t& r) {
+    const lv_area_t& c = layer->_clip_area;
+    return r.x2 < c.x1 || r.x1 > c.x2 || r.y2 < c.y1 || r.y1 > c.y2;
+}
+
 void box(lv_layer_t* layer, float x, float y, float w, float h, float radius, const float* fill, float fill_a,
          const float* edge = nullptr, float edge_a = 0, float edge_w = 0) {
     lv_draw_rect_dsc_t d;
@@ -71,9 +89,18 @@ void box(lv_layer_t* layer, float x, float y, float w, float h, float radius, co
     if (edge && edge_w > 0) { d.border_color = colour(edge); d.border_opa = opa(edge_a); d.border_width = std::max(1, int(edge_w)); }
     else d.border_opa = LV_OPA_TRANSP;
     const lv_area_t a{ int32_t(x), int32_t(y), int32_t(x + w) - 1, int32_t(y + h) - 1 };
+    if (g_marks) {
+        uint64_t k = mix(1, uint64_t(d.radius));
+        k = mix(k, lv_color_to_u32(d.bg_color)); k = mix(k, d.bg_opa);
+        k = mix(k, lv_color_to_u32(d.border_color)); k = mix(k, d.border_opa); k = mix(k, uint64_t(d.border_width));
+        mark(a, k);
+        return;
+    }
+    if (outside(layer, a)) return;
     lv_draw_rect(layer, &d, &a);
 }
-void line(lv_layer_t* layer, float x0, float y0, float x1, float y1, float w, const float* c, float a) {
+// round: round ends (each a disc LVGL masks out - dear for a short stroke drawn often, as a spark).
+void line(lv_layer_t* layer, float x0, float y0, float x1, float y1, float w, const float* c, float a, bool round = true) {
     if (a <= 0.01f) return;
     lv_draw_line_dsc_t d;
     lv_draw_line_dsc_init(&d);
@@ -82,7 +109,15 @@ void line(lv_layer_t* layer, float x0, float y0, float x1, float y1, float w, co
     d.color = colour(c);
     d.width = std::max(1, int(w));
     d.opa = opa(a);
-    d.round_start = d.round_end = 1;
+    d.round_start = d.round_end = round;
+    const float m = d.width * 0.5f + 2;
+    const lv_area_t r{ int32_t(std::floor(std::min(x0, x1) - m)), int32_t(std::floor(std::min(y0, y1) - m)),
+                       int32_t(std::ceil(std::max(x0, x1) + m)), int32_t(std::ceil(std::max(y0, y1) + m)) };
+    if (g_marks) {
+        mark(r, mix(mix(mix(mix(mix(mix(mix(2, bits(x0)), bits(y0)), bits(x1)), bits(y1)), uint64_t(d.width)), (uint64_t(d.opa) << 32) | lv_color_to_u32(d.color)), round));
+        return;
+    }
+    if (outside(layer, r)) return;
     lv_draw_line(layer, &d);
 }
 // An arc from 12 o'clock clockwise, `frac` of the way round.
@@ -99,6 +134,14 @@ void arc(lv_layer_t* layer, float x, float y, float r, float w, float frac, cons
     d.start_angle = 270;
     d.end_angle = frac >= 0.999f ? 270 + 359.9f : 270 + 360.0f * frac;
     if (d.end_angle >= 360) d.end_angle -= 360;
+    const int32_t m = int32_t(d.radius) + 2;
+    const lv_area_t bb{ d.center.x - m, d.center.y - m, d.center.x + m, d.center.y + m };
+    if (g_marks) {
+        mark(bb, mix(mix(mix(mix(mix(3, uint64_t(d.radius)), uint64_t(d.width)), (uint64_t(d.opa) << 32) | lv_color_to_u32(d.color)),
+                     bits(float(d.end_angle))), uint64_t(d.rounded)));
+        return;
+    }
+    if (outside(layer, bb)) return;
     lv_draw_arc(layer, &d);
 }
 
@@ -111,6 +154,14 @@ void tri(lv_layer_t* layer, float x0, float y0, float x1, float y1, float x2, fl
     d.p[0] = { lv_value_precise_t(x0), lv_value_precise_t(y0) };
     d.p[1] = { lv_value_precise_t(x1), lv_value_precise_t(y1) };
     d.p[2] = { lv_value_precise_t(x2), lv_value_precise_t(y2) };
+    const lv_area_t r{ int32_t(std::floor(std::min({ x0, x1, x2 }))) - 1, int32_t(std::floor(std::min({ y0, y1, y2 }))) - 1,
+                       int32_t(std::ceil(std::max({ x0, x1, x2 }))) + 1, int32_t(std::ceil(std::max({ y0, y1, y2 }))) + 1 };
+    if (g_marks) {
+        mark(r, mix(mix(mix(mix(mix(mix(mix(4, bits(x0)), bits(y0)), bits(x1)), bits(y1)), bits(x2)), bits(y2)),
+                 (uint64_t(d.bg_opa) << 32) | lv_color_to_u32(d.bg_color)));
+        return;
+    }
+    if (outside(layer, r)) return;
     lv_draw_triangle(layer, &d);
 }
 // A gradient across a rectangle, top to bottom (vertical) or left to right.
@@ -125,26 +176,69 @@ void grad(lv_layer_t* layer, float x, float y, float w, float h, const float* c0
     d.bg_grad.stops[1].color = colour(c1); d.bg_grad.stops[1].opa = opa(a1); d.bg_grad.stops[1].frac = 255;
     d.border_opa = LV_OPA_TRANSP;
     const lv_area_t r{ int32_t(x), int32_t(y), int32_t(x + w) - 1, int32_t(y + h) - 1 };
-    if (r.x2 >= r.x1 && r.y2 >= r.y1) lv_draw_rect(layer, &d, &r);
+    if (r.x2 < r.x1 || r.y2 < r.y1) return;
+    if (g_marks) {
+        mark(r, mix(mix(mix(mix(mix(5, rgb_bits(c0)), bits(a0)), rgb_bits(c1)), bits(a1)), vertical));
+        return;
+    }
+    if (outside(layer, r)) return;
+    lv_draw_rect(layer, &d, &r);
 }
 
 }  // namespace
 
-// Text that reads over anything: a dark outline round it (four diagonal copies), and a glow in
-// `glow` under that (four wider ones). align: 0 left of x, 1 centred, 2 right of it.
+// Text that reads over anything: a dark edge on it (two copies, up-left and down-right, which
+// between them edge every side), and a glow in `glow` under that - one copy lower down, a coloured
+// shadow (the VRX Pro's px_text_lite). Three draws a word: the look on both receivers since
+// four-way outlines and halos (nine draws, seventeen on the VRX Pro) cost the AR9311s frames.
+// align: 0 left of x, 1 centred, 2 right of it.
 void View::trick_text(lv_layer_t* layer, const std::string& s, float x, float baseline, float px, int align,
                       const float* c, float a, const float* glow, float glow_a) {
     if (s.empty() || a <= 0.01f) return;
     const bool right = align == 2;
     if (align == 1) x -= text_.canvas_advance(s, px) * 0.5f;
-    static const int kDir[4][2] = { { 1, 1 }, { -1, 1 }, { 1, -1 }, { -1, -1 } };
-    if (glow && glow_a > 0.01f) {
-        const int g = std::max(2, int(px * 0.10f + 0.5f));
-        for (const auto& d : kDir) text_.canvas(layer, s, x, baseline, px, right, glow, a * glow_a * 0.22f, d[0] * g, d[1] * g);
+    static const int kDir[2][2] = { { 1, 1 }, { -1, -1 } };
+    const bool glows = glow && glow_a > 0.01f;
+    // Its copies' rectangle: the word moved out by the glow's (or the outline's) offset.
+    const int m = glows ? std::max(2, int(px * 0.10f + 0.5f)) : std::max(1, int(px * 0.05f + 0.5f));
+    lv_area_t r = text_.canvas_area(s, x, baseline, px, right);
+    r = { r.x1 - m, r.y1 - m, r.x2 + m, r.y2 + m };
+    if (g_marks) {
+        uint64_t k = 6;
+        for (char ch : s) k = mix(k, uint8_t(ch));
+        k = mix(mix(mix(mix(mix(mix(k, bits(x)), bits(baseline)), bits(px)), uint64_t(right)), rgb_bits(c)), bits(a));
+        if (glows) k = mix(mix(k, rgb_bits(glow)), bits(glow_a));
+        mark(r, k);
+        return;
     }
-    const int r = std::max(1, int(px * 0.05f + 0.5f));
-    for (const auto& d : kDir) text_.canvas(layer, s, x, baseline, px, right, kDark, a * 0.75f, d[0] * r, d[1] * r);
+    if (outside(layer, r)) return;
+    const int o = std::max(1, int(px * 0.05f + 0.5f));
+    if (std::lround(px * text_.scale()) > 48) {
+        // A big word (the trick's name, the score, a call-out): its copies as one image once
+        // it holds still (PerspectiveText::canvas_stack), the same pixels within 4 of 255.
+        std::vector<PerspectiveText::Copy> copies;
+        if (glows) copies.push_back({ { glow[0], glow[1], glow[2] }, a * glow_a * 0.5f, 0, std::max(2, int(px * 0.10f + 0.5f)) });
+        for (const auto& d : kDir) copies.push_back({ { kDark[0], kDark[1], kDark[2] }, a * 0.75f, d[0] * o, d[1] * o });
+        copies.push_back({ { c[0], c[1], c[2] }, a, 0, 0 });
+        text_.canvas_stack(layer, s, x, baseline, px, right, copies);
+        return;
+    }
+    if (glows) {
+        const int g = std::max(2, int(px * 0.10f + 0.5f));
+        text_.canvas(layer, s, x, baseline, px, right, glow, a * glow_a * 0.5f, 0, g);
+    }
+    for (const auto& d : kDir) text_.canvas(layer, s, x, baseline, px, right, kDark, a * 0.75f, d[0] * o, d[1] * o);
     text_.canvas(layer, s, x, baseline, px, right, c, a);
+}
+
+// A number counting up, as trick_text draws it, a character at a time where the whole would set
+// it: the digits are rasterised once, not each figure the count passes through.
+void View::trick_number(lv_layer_t* layer, const std::string& s, float x, float baseline, float px, int align,
+                        const float* c, float a, const float* glow, float glow_a) {
+    if (s.empty() || a <= 0.01f) return;
+    if (align) x -= text_.canvas_advance(s, px) * (align == 2 ? 1.0f : 0.5f);
+    for (size_t i = 0; i < s.size(); i++)
+        trick_text(layer, s.substr(i, 1), x + (i ? text_.canvas_advance(s.substr(0, i), px) : 0.0f), baseline, px, 0, c, a, glow, glow_a);
 }
 
 // Where each part sits, and whether it moved: each area repainted when it changes.
@@ -180,15 +274,88 @@ void View::update_tricks(uint64_t now) {
         const bool moving = ca < 1900 || ts.new_best || ts.summary_for_ms - ca < kCardOutMs;
         keys[2] = (moving ? "m" + std::to_string(t) : "s" + std::to_string(ts.ended_score)) + (ts.stats_page ? "t" : "c");
     }
+    bool still = true;
     for (int i = 0; i < 3; i++) {
-        if (keys[i] == trick_keys_[i]) continue;
-        if (!trick_keys_[i].empty()) lv_obj_invalidate_area(tricks_obj_, &trick_areas_[i]);   // what was there
-        if (!keys[i].empty()) lv_obj_invalidate_area(tricks_obj_, &areas[i]);
+        still = still && keys[i] == trick_keys_[i] && (keys[i].empty() || keys[i][0] != 'm');
         trick_keys_[i] = keys[i];
         trick_areas_[i] = areas[i];
     }
     hidden_tricks_ = keys[0].empty() && keys[1].empty() && keys[2].empty();
     (void)now;
+    if (still) return;   // nothing moves, nothing changed: what is on the screen stays
+
+    // This frame laid out without drawing, and compared with the last: what changed is repainted,
+    // where it was and where it is now.
+    std::vector<TrickMark> marks;
+    g_marks = &marks;
+    draw_tricks(nullptr);
+    g_marks = nullptr;
+    auto key = [](const TrickMark& m) {
+        return mix(mix(mix(mix(m.what, uint64_t(uint32_t(m.area.x1))), uint64_t(uint32_t(m.area.y1))), uint64_t(uint32_t(m.area.x2))),
+                   uint64_t(uint32_t(m.area.y2)));
+    };
+    std::vector<uint64_t> now_keys, then_keys;
+    for (const auto& m : marks) now_keys.push_back(key(m));
+    for (const auto& m : trick_marks_) then_keys.push_back(key(m));
+    std::vector<uint64_t> sorted_now = now_keys, sorted_then = then_keys;
+    std::sort(sorted_now.begin(), sorted_now.end());
+    std::sort(sorted_then.begin(), sorted_then.end());
+    std::vector<lv_area_t> dirty;
+    const lv_area_t screen{ 0, 0, width_ - 1, height_ - 1 };
+    auto add = [&](lv_area_t r) {
+        r = { std::max(r.x1, screen.x1), std::max(r.y1, screen.y1), std::min(r.x2, screen.x2), std::min(r.y2, screen.y2) };
+        if (r.x1 <= r.x2 && r.y1 <= r.y2) dirty.push_back(r);
+    };
+    for (size_t i = 0; i < marks.size(); i++)
+        if (!std::binary_search(sorted_then.begin(), sorted_then.end(), now_keys[i])) add(marks[i].area);
+    for (size_t i = 0; i < trick_marks_.size(); i++)
+        if (!std::binary_search(sorted_now.begin(), sorted_now.end(), then_keys[i])) add(trick_marks_[i].area);
+    trick_marks_ = std::move(marks);
+    // A few rectangles that never overlap, found in a time that grows with the marks, not their
+    // square (a burst is fifty of them): each changed rectangle marks the tiles it touches, a tile
+    // keeping the box of what changed in it; a row's run of marked tiles is one rectangle, joined
+    // with the run under it that spans the same tiles. Past four, the same with tiles twice as big:
+    // each rectangle costs a pass over all LVGL draws (Trick Score's and the rest of the screen's),
+    // which outweighs the pixels a fifth saves (counted with valgrind: four came out cheapest).
+    std::vector<lv_area_t> rects;
+    for (int tile = 32;; tile *= 2) {
+        const int tw = (width_ + tile - 1) / tile, th = (height_ + tile - 1) / tile;
+        std::vector<lv_area_t> box(size_t(tw) * th, lv_area_t{ 1, 1, 0, 0 });   // x1 > x2: nothing
+        for (const auto& r : dirty)
+            for (int ty = r.y1 / tile; ty <= r.y2 / tile; ty++)
+                for (int tx = r.x1 / tile; tx <= r.x2 / tile; tx++) {
+                    const lv_area_t c{ std::max(r.x1, tx * tile), std::max(r.y1, ty * tile), std::min(r.x2, tx * tile + tile - 1),
+                                       std::min(r.y2, ty * tile + tile - 1) };
+                    auto& b = box[size_t(ty) * tw + tx];
+                    b = b.x1 > b.x2 ? c : lv_area_t{ std::min(b.x1, c.x1), std::min(b.y1, c.y1), std::max(b.x2, c.x2), std::max(b.y2, c.y2) };
+                }
+        struct Run { int from, to; lv_area_t area; };
+        std::vector<Run> above, row;
+        rects.clear();
+        for (int ty = 0; ty <= th; ty++) {
+            row.clear();
+            for (int tx = 0; ty < th && tx < tw; tx++) {
+                const auto& b = box[size_t(ty) * tw + tx];
+                if (b.x1 > b.x2) continue;
+                if (!row.empty() && row.back().to == tx - 1) {
+                    auto& a = row.back().area;
+                    a = { std::min(a.x1, b.x1), std::min(a.y1, b.y1), std::max(a.x2, b.x2), std::max(a.y2, b.y2) };
+                    row.back().to = tx;
+                } else {
+                    row.push_back({ tx, tx, b });
+                }
+            }
+            for (const auto& r : above) {
+                auto same = std::find_if(row.begin(), row.end(), [&](const Run& n) { return n.from == r.from && n.to == r.to; });
+                if (same == row.end()) { rects.push_back(r.area); continue; }
+                auto& a = same->area;
+                a = { std::min(a.x1, r.area.x1), std::min(a.y1, r.area.y1), std::max(a.x2, r.area.x2), std::max(a.y2, r.area.y2) };
+            }
+            above.swap(row);
+        }
+        if (rects.size() <= 4 || tile >= std::max(width_, height_)) break;
+    }
+    for (const auto& r : rects) lv_obj_invalidate_area(tricks_obj_, &r);
 }
 
 void View::draw_tricks(lv_layer_t* layer) {
@@ -217,7 +384,9 @@ void View::draw_tricks(lv_layer_t* layer) {
             const float qx = px - vx * tail, qy = py - vy * tail, m = size * 2 + 2;
             if (std::min(px, qx) - m < clip.x1 || std::max(px, qx) + m > clip.x2 ||
                 std::min(py, qy) - m < clip.y1 || std::max(py, qy) + m > clip.y2) continue;
-            line(layer, px, py, qx, qy, (size * (0.6f + 0.8f * noise(seed + i * 3 + 2))) * fl + 1, c, fl);
+            // Flat-ended, as the VRX Pro's (px_line), and each its own mark: a burst repaints round
+            // its sparks, not the band they fly across (with the trick's name and stamp under it).
+            line(layer, px, py, qx, qy, (size * (0.6f + 0.8f * noise(seed + i * 3 + 2))) * fl + 1, c, fl, false);
         }
     };
 
@@ -236,7 +405,7 @@ void View::draw_tricks(lv_layer_t* layer) {
         const float pw = 340 * u, ph = 84 * u;
         box(layer, cx - pw / 2, score_y - ph / 2 - 10 * u, pw, ph, 16 * u, theme.ground, 0.62f, theme.data, 0.35f, 2 * u);
         trick_text(layer, "SCORE", cx - pw / 2 + 20 * u, score_y + 2 * u, 20 * u, 0, theme.quiet, 0.95f);
-        trick_text(layer, commas(shown), cx + pw / 2 - 20 * u, score_y + 16 * u, 54 * u, 2, kWhite, 1.0f, kLime, glow);
+        trick_number(layer, commas(shown), cx + pw / 2 - 20 * u, score_y + 16 * u, 54 * u, 2, kWhite, 1.0f, kLime, glow);
         if (ts.banked_n >= 2) sparks(trick_areas_[0], cx, score_y, 30, kLime, 700 * u, bq / 1000.0f, 4 * u, uint32_t(ts.banked_ms));
 
         // The newest trick's points count into the combo when they land.
@@ -329,7 +498,7 @@ void View::draw_tricks(lv_layer_t* layer) {
         trick_text(layer, "FLIGHT", x0 + 40 * u, y0 + 58 * u, 22 * u, 0, theme.quiet, a);
         const int counted = int(std::lround(ts.ended_score * ease_out((ca - 300) / 1100.0f)));
         const float done = clamp01((ca - 1400) / 300.0f);
-        trick_text(layer, commas(counted), x0 + 40 * u, y0 + 128 * u, 68 * u, 0, kWhite, a, kLime, ts.new_best ? done : 0.0f);
+        trick_number(layer, commas(counted), x0 + 40 * u, y0 + 128 * u, 68 * u, 0, kWhite, a, kLime, ts.new_best ? done : 0.0f);
         if (ts.new_best && ca >= 1450) {
             const float b = clamp01((ca - 1450) / 200.0f) * (0.8f + 0.2f * std::sin(ca / 1000.0f * 6.0f));
             box(layer, x0 + 330 * u, y0 + 76 * u, 168 * u, 46 * u, 23 * u, kLime, a * b);

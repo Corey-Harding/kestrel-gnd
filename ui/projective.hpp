@@ -53,8 +53,18 @@ private:
     }
 };
 
+// std::lround for 0 <= a < 2^23, inline (lround is a library call): a minus its whole part is
+// exact in float, so the half is seen as lround sees it, and rounded away from zero alike.
+inline uint8_t round_alpha(float a) {
+    const int i = int(a);
+    return uint8_t(a - float(i) >= 0.5f ? i + 1 : i);
+}
+// separable: a quad whose map has no rotation, shear or perspective (flat text, scaled) is
+// sampled from a table of each column's and each row's source position, worked out with the
+// same steps as the general loop, so the same values: the same pixels, a fraction of the work.
+// false: the general loop always (the tests compare the two).
 inline AlphaSurface warp_alpha(const AlphaSurface& source, const std::array<Point, 4>& q,
-                               int screen_width, int screen_height) {
+                               int screen_width, int screen_height, bool separable = true) {
     if (source.width <= 0 || source.width > 4096 || source.height <= 0 || source.height > 512 ||
         source.pixels.size() != size_t(source.width) * source.height ||
         screen_width <= 0 || screen_width > 4096 || screen_height <= 0 || screen_height > 2160)
@@ -74,6 +84,49 @@ inline AlphaSurface warp_alpha(const AlphaSurface& source, const std::array<Poin
         return x < 0 || y < 0 || x >= source.width || y >= source.height ? 0 : source.pixels[size_t(y) * source.width + x];
     };
     const auto& m = map.inverse_coefficients();
+    if (separable && m[1] == 0 && m[3] == 0 && m[6] == 0 && m[7] == 0 && std::abs(m[8]) >= 1e-12) {
+        // u depends on x alone and v on y alone, and the denominator is m[8] throughout: each
+        // column's u as the general loop reaches it (nx stepped by m[0] from the row's start,
+        // which m[1] == 0 leaves the same in every row), and each row's v.
+        struct Tap { int i; float f; bool in; };
+        auto taps = [&](int count, double start, double step, int size) {
+            std::vector<Tap> t(static_cast<size_t>(count));
+            double n = start;
+            for (int k = 0; k < count; ++k, n += step) {
+                const double reciprocal = 1 / m[8];
+                const float uv = float(n * reciprocal);
+                if (!(uv >= 0 && uv <= 1)) { t[size_t(k)] = { 0, 0, false }; continue; }
+                const float s = uv * size - 0.5f;
+                const int i = int(std::floor(s));
+                t[size_t(k)] = { i, s - i, true };
+            }
+            return t;
+        };
+        const double px0 = out.x + 0.5;
+        const auto cols = taps(out.width, m[0] * px0 + m[1] * (out.y + 0.5) + m[2], m[0], source.width);
+        std::vector<Tap> rows(static_cast<size_t>(out.height));
+        for (int y = 0; y < out.height; ++y) {
+            // v as the general loop has it at its row's first pixel; its steps along the row add
+            // m[3] == 0.
+            const double py = out.y + y + 0.5;
+            const double ny = m[3] * px0 + m[4] * py + m[5];
+            rows[size_t(y)] = taps(1, ny, 0, source.height)[0];
+        }
+        for (int y = 0; y < out.height; ++y) {
+            const Tap r = rows[size_t(y)];
+            if (!r.in) continue;
+            for (int x = 0; x < out.width; ++x) {
+                const Tap c = cols[size_t(x)];
+                if (!c.in) continue;
+                const int ix = c.i, iy = r.i;
+                const float fx = c.f, fy = r.f;
+                const float a = (at(ix, iy) * (1 - fx) + at(ix + 1, iy) * fx) * (1 - fy) +
+                                (at(ix, iy + 1) * (1 - fx) + at(ix + 1, iy + 1) * fx) * fy;
+                out.pixels[size_t(y) * out.width + x] = round_alpha(a);
+            }
+        }
+        return out;
+    }
     for (int y = 0; y < out.height; ++y) {
         const double px = out.x + 0.5, py = out.y + y + 0.5;
         double nx = m[0] * px + m[1] * py + m[2], ny = m[3] * px + m[4] * py + m[5];
@@ -90,7 +143,7 @@ inline AlphaSurface warp_alpha(const AlphaSurface& source, const std::array<Poin
             const float fx = sx - ix, fy = sy - iy;
             const float a = (at(ix, iy) * (1 - fx) + at(ix + 1, iy) * fx) * (1 - fy) +
                             (at(ix, iy + 1) * (1 - fx) + at(ix + 1, iy + 1) * fx) * fy;
-            out.pixels[size_t(y) * out.width + x] = uint8_t(std::lround(a));
+            out.pixels[size_t(y) * out.width + x] = round_alpha(a);
         }
     }
     return out;

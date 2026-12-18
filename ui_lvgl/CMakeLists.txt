@@ -42,6 +42,8 @@ if(KESTREL_TESTS)
 endif()
 add_executable(kestrel-ui-animation-bench animation_bench.cpp)
 target_link_libraries(kestrel-ui-animation-bench PRIVATE kg_lvgl_view)
+add_executable(kestrel-ui-tricks-bench tricks_bench.cpp)
+target_link_libraries(kestrel-ui-tricks-bench PRIVATE kg_lvgl_view)
 add_executable(kestrel-ui-shot ui_shot.cpp)
 target_link_libraries(kestrel-ui-shot PRIVATE kg_lvgl_view)
 # The UI simulator's AR9311 half (tools/ui_sim.sh): the scenes, with the

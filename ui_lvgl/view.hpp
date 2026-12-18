@@ -13,6 +13,9 @@
 #include <list>
 
 namespace kestrel_ui {
+// HUD > Trick Score's layout pass (view_tricks.cpp): where a thing would be drawn, and a hash of
+// what it is - the same in two frames, it need not be painted again.
+struct TrickMark { lv_area_t area; uint64_t what; };
 class View {
 public:
     View(const Controller& controller, int width, int height, const std::string& assets, HudSource* hud = nullptr);
@@ -60,16 +63,20 @@ private:
     float wake_ = 0;
     std::array<float,2> lift_{};
     std::array<int,2> lift_px_{};
-    // HUD > Trick Score (view_tricks.cpp): one object over the picture, three areas of it
-    // repainted - the score band, the popup band, the card - each when it moves or changes.
+    // HUD > Trick Score (view_tricks.cpp): one object over the picture, three areas of it - the
+    // score band, the popup band, the card - drawn while they show something, and in them what
+    // changed from one frame to the next repainted (trick_marks_: the last frame's layout).
     lv_obj_t* tricks_obj_=nullptr;
     std::array<std::string,3> trick_keys_;
     std::array<lv_area_t,3> trick_areas_{};
+    std::vector<TrickMark> trick_marks_;
     bool hidden_tricks_=true;
     void update_tricks(uint64_t now);
     void draw_tricks(lv_layer_t* layer);
     void trick_text(lv_layer_t* layer, const std::string& s, float x, float baseline, float px, int align,
                     const float* c, float a, const float* glow = nullptr, float glow_a = 0.0f);
+    void trick_number(lv_layer_t* layer, const std::string& s, float x, float baseline, float px, int align,
+                      const float* c, float a, const float* glow = nullptr, float glow_a = 0.0f);
     // HUD > Trick Library (view_tricks.cpp): a page over everything but the gallery.
     lv_obj_t* library_obj_=nullptr;
     bool library_shown_=false;

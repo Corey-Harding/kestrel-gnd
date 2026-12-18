@@ -438,6 +438,25 @@ int main(int argc, char** argv) {
               "Identity warp preserves asymmetric texels without a triangle seam");
         auto clipped = canopy::warp_alpha(pattern, {{{-1, 0}, {2, 0}, {2, 2}, {-1, 2}}}, 10, 10);
         check(clipped.width == 2 && clipped.pixels == std::vector<uint8_t>({20, 30, 50, 60}), "Warp clipping preserves source offsets");
+        {
+            // Flat text scaled (PerspectiveText::canvas past the atlases): the separable path
+            // gives every pixel the general loop gives, scaled up, down, clipped and off the grid.
+            canopy::AlphaSurface text{0, 0, 96, 64, std::vector<uint8_t>(96 * 64)};
+            uint32_t seed = 7;
+            for (auto& p : text.pixels) { seed = seed * 1664525u + 1013904223u; p = uint8_t(seed >> 24); }
+            bool same = true;
+            for (auto quad : std::vector<std::array<canopy::Point, 4>>{
+                     {{{0, 0}, {201.6f, 0}, {201.6f, 134.4f}, {0, 134.4f}}},
+                     {{{0, 0}, {249.6f, 0}, {249.6f, 166.4f}, {0, 166.4f}}},
+                     {{{0, 0}, {50.5f, 0}, {50.5f, 33.7f}, {0, 33.7f}}},
+                     {{{3.25f, 7.5f}, {1003.25f, 7.5f}, {1003.25f, 90.5f}, {3.25f, 90.5f}}},
+                     {{{-40, -10}, {300, -10}, {300, 120}, {-40, 120}}}}) {
+                const auto fast = canopy::warp_alpha(text, quad, 1920, 1080), slow = canopy::warp_alpha(text, quad, 1920, 1080, false);
+                same = same && fast.x == slow.x && fast.y == slow.y && fast.width == slow.width && fast.height == slow.height &&
+                       fast.pixels == slow.pixels;
+            }
+            check(same, "A flat warp's separable sampling gives the general loop's pixels");
+        }
         for (bool left : {true, false}) {
             const auto quad = canopy::text_quad(1920, 1080, left, 14, 512, canopy::kTextBig, 96, 80, !left);
             check(quad[1].x > quad[0].x && quad[2].x > quad[3].x, "Right panel text is never mirrored");

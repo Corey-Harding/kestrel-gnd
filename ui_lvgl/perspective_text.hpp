@@ -35,6 +35,21 @@ public:
     void canvas(lv_layer_t* layer, const std::string& text, float x, float baseline,
                 float pixels, bool right_align, const float* rgb, float alpha,
                 int offset_x = 0, int offset_y = 0);
+    // One text's coloured copies, each as canvas() would paint it moved by (dx, dy), in order
+    // (a glow, outlines, the word). Asked for alike in two frames running (a word held, not
+    // fading in or out), they are composed once into one ARGB image and blended as one: a big
+    // word's four copies cost four blends of its whole rectangle in every frame it repaints.
+    // Composed an eighth a frame (all at once, it was the slowest frame of a trick).
+    // Otherwise, or past the stacks' budget, drawn one by one. The pixels match within 4 of 255 (LVGL
+    // rounds each copy's blend to 8 bits, the stack once).
+    struct Copy { float rgb[3]; float alpha; int dx, dy; };
+    void canvas_stack(lv_layer_t* layer, const std::string& text, float x, float baseline, float pixels,
+                      bool right_align, const std::vector<Copy>& copies);
+    size_t stacked_bytes() const { return stack_bytes_; }
+    // Where canvas() would paint this text, without painting or rasterising it: its
+    // bitmap's rectangle (a pixel or two over, for the scaled sizes' rounding).
+    lv_area_t canvas_area(const std::string& text, float x, float baseline, float pixels, bool right_align,
+                          int offset_x = 0, int offset_y = 0) const;
     // While set, every painted text's bounds are added to *area (x1 > x2: empty).
     void collect_bounds(lv_area_t* area) { bounds_ = area; }
     size_t cached_bytes() const { return bytes_; }
@@ -89,6 +104,22 @@ private:
     lv_area_t* bounds_ = nullptr;
     uint64_t clock_ = 0, rasterizations_ = 0;
     std::map<Key, Cached> cache_;
+    // canvas()'s placement: the raster's quad, and where its corner goes.
+    struct Place { std::array<canopy::Point, 4> quad; int x, y; const FontAtlas* native; float spacing; };
+    Place place(const std::string& text, float x, float baseline, float pixels, bool right_align) const;
+    // The text's raster, rasterised now if need be (nullptr: nothing to draw, or warming).
+    Cached* raster(const std::string& text, const Place& at);
+    Cached* lookup(const std::string& text, const std::array<canopy::Point, 4>& quad, const FontAtlas* native, float spacing);
+    struct Stack {
+        std::vector<uint8_t> pixels;   // ARGB8888, composed rows [0, rows)
+        lv_image_dsc_t image{};
+        int x = 0, y = 0, w = 0, h = 0;  // from the raster's corner
+        int rows = 0;
+        uint64_t frame = 0;            // the begin_frame count it was last asked for in
+        uint64_t composed = 0;         // the count rows were last composed in
+    };
+    std::map<std::pair<Key, std::vector<float>>, Stack> stacks_;
+    size_t stack_bytes_ = 0;
     void paint(lv_layer_t* layer, const std::string& text, const std::array<canopy::Point, 4>& quad,
                const float* rgb, float alpha, int offset_x = 0, int offset_y = 0, const FontAtlas* native = nullptr,
                float spacing = 1);
