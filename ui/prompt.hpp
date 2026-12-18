@@ -7,6 +7,7 @@
 #include "ui/hud_theme.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -111,8 +112,13 @@ std::vector<PromptOp> prompt_layout(const Prompt& p, float cx, float cy, float u
             continue;
         }
         const float x = cx - w / 2, y0 = cy - h / 2;
+        // Fills on whole pixels: LVGL draws whole pixels and GLES would blend
+        // a fraction (the accent bar 2.67 px high at 720p), so both engines
+        // are given the same edges.
         auto fill = [&](float fx, float fy, float fw, float fh, const float* c, float a) {
-            PromptOp o; o.x = fx; o.y = fy; o.w = fw; o.h = fh; o.rgb = c; o.alpha = a; ops.push_back(o);
+            PromptOp o; o.x = std::round(fx); o.y = std::round(fy);
+            o.w = std::max(1.0f, std::round(fx + fw) - o.x); o.h = std::max(1.0f, std::round(fy + fh) - o.y);
+            o.rgb = c; o.alpha = a; ops.push_back(o);
         };
         auto say = [&](const std::string& s, float sx, float sy, float size, int align, const float* c, float a) {
             PromptOp o; o.text = true; o.s = s; o.x = sx; o.y = sy; o.size = size; o.align = align; o.rgb = c; o.alpha = a;

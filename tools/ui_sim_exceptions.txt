@@ -26,7 +26,7 @@ row_display_01  *  0,0.88,0.34,1       AR9311: no video behind the idle screen, 
 # DVR: the AR9311s start recordings and open the gallery from the menu, and
 # format the whole card; the VRX Pro formats only its recordings partition
 # (ui/menu_rows_tests.cpp: DVR on each).
-*_dvr*          *  0,0.14,0.34,0.53    AR9311: Recording and Gallery rows, Format SD Card (the whole card) where the VRX Pro formats its DVR partition
+*_dvr*          *  0,0.10,0.34,0.53    AR9311: Recording and Gallery rows, Format SD Card (the whole card) where the VRX Pro formats its DVR partition
 row_dvr_*       *  0,0.85,0.34,1       AR9311: Recording and Gallery rows, Format SD Card (the whole card) where the VRX Pro formats its DVR partition
 # The cursor walks those two rows more: from row 4 it stands on another row
 # (row 4's help, rows 5 and 7's list where it scrolled to).
