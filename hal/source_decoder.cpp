@@ -3,15 +3,6 @@
 #include <thread>
 #include <chrono>
 namespace hal {
-void SourceDecoder::suspend(bool on) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if(suspended_==on)return;
-    suspended_=on;++generation_;
-    if(active_)active_->cleanup();
-}
-bool SourceDecoder::suspended() const {
-    std::lock_guard<std::mutex> lock(mutex_);return suspended_ && !active_;
-}
 void SourceDecoder::hold_live(bool on) {
     std::lock_guard<std::mutex> lock(mutex_);
     if(live_held_==on)return;
@@ -56,10 +47,18 @@ void SourceDecoder::feed_packet_to_decoder(void* data,int len,int64_t pts,uint64
         active_->feed_packet_to_decoder(data,len,pts,recv,nal,enc,proc,key);
     }
 }
+// A live picture by reference: no parameter sets come this way to keep.
+void SourceDecoder::feed_picture(const bus::PictureRef& pic,int64_t pts,uint64_t recv,uint8_t nal,uint32_t enc,uint32_t proc) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(active_ && !wanted_ && !playing_ && active_generation_==generation_) {
+        active_->set_next_slice_times(std::move(next_slice_times_));
+        active_->feed_picture(pic,pts,recv,nal,enc,proc);
+    }
+}
 bool SourceDecoder::keyframe_in() const {
     std::lock_guard<std::mutex> lock(mutex_);
     // A player is not a live-stream loss and must not trigger IDR requests.
-    return suspended_ || live_held_ || wanted_ || (active_ && !playing_ && active_generation_==generation_ && active_->keyframe_in());
+    return live_held_ || wanted_ || (active_ && !playing_ && active_generation_==generation_ && active_->keyframe_in());
 }
 bool SourceDecoder::playback_wanted() const {
     std::lock_guard<std::mutex> lock(mutex_);return wanted_;
@@ -74,7 +73,10 @@ void SourceDecoder::run_frame() {
     unsigned live_retries = 0;
     while(!quit_ && !*stop_) {
         bool held;
-        {std::lock_guard<std::mutex> lock(mutex_);held=suspended_ || (live_held_ && !wanted_);}
+        // A playback waits too while the strips hold the hardware: they let
+        // go when one is wanted (hal/artosyn/wave5_strips), and until they
+        // have, its decoder finds the codec's memory still theirs.
+        {std::lock_guard<std::mutex> lock(mutex_);held=live_held_;}
         if(held){std::this_thread::sleep_for(std::chrono::milliseconds(10));continue;}
         bool session_playback;
         uint64_t session_generation;
@@ -89,7 +91,7 @@ void SourceDecoder::run_frame() {
             auto next=factory_();
             {std::lock_guard<std::mutex> lock(mutex_);
              if(quit_ || *stop_)break;
-             if(session_generation!=generation_ || suspended_ || (live_held_ && !session_playback))continue;
+             if(session_generation!=generation_ || (live_held_ && !session_playback))continue;
              active_=next;playing_=session_playback;active_generation_=session_generation;
              next->pause_input(playing_ && paused_);
              if(!playing_) for(size_t i=0;i<live_parameters_.size();++i) {

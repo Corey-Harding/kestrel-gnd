@@ -5,11 +5,15 @@
 #include "platform/box.hpp"
 #include "platform/platform.hpp"
 
+#include <cstdlib>
+
 namespace platform {
 
 const char* name() { return "pc"; }
 
-bool has_refresh_sync() { return false; }
+// None on a PC; the UI simulator (tools/ui_sim.sh) asks for the row, as the
+// VRX Pro shows it, with KESTREL_SIM_REFRESH_SYNC.
+bool has_refresh_sync() { return std::getenv("KESTREL_SIM_REFRESH_SYNC") != nullptr; }
 
 bool hardware_decoder(const std::string&) { return false; }
 

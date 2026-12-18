@@ -2,6 +2,7 @@
 // rules), TX power, bandwidth and frame, ranging, the 20/40 MHz switch, the
 // resends.
 #include "radio/ar8030_link_detail.hpp"
+#include "radio/ar8030_policy.hpp"
 
 using namespace radio;
 
@@ -9,10 +10,7 @@ using namespace radio;
 bool Ar8030Link::region_usable(int mhz) {
     const int cc = zones::selected_country();
     if (cc < 0) return false;
-    const int max_bw = max_bw_mhz.load();
-    const int cap = max_bw == 0 || max_bw >= 40 ? 40 : max_bw;
-    const int bw = std::min(cap, std::max(20, link_bw_mhz.load()));
-    return zones::usable(cc, mhz, bw, zones::licensed());
+    return zones::usable(cc, mhz, radio::region_bw_mhz(max_bw_mhz.load()), zones::licensed());
 }
 
 // Flight-controller MSP passthrough. Stock never reads this off a BB socket -
@@ -97,9 +95,13 @@ void Ar8030Link::replay_stock_rf_setup() {
     bb_dev_handle_t *dev = (bb_dev_handle_t *)bb_dev;
     if (!dev) return;
 
-    int ok = 0, fail = 0;
+    int ok = 0, fail = 0, skipped = 0;
     for (size_t i = 0; i < sizeof(kStockRfSetup) / sizeof(kStockRfSetup[0]); i++) {
         const StockSet &s = kStockRfSetup[i];
+        // Open8030 takes its MCS table from its own config (open8030.json), the
+        // one every fpvOS receiver runs. Stock's SET 36 rows would replace its
+        // thresholds and keep times at each link-up, so they go to stock only.
+        if (s.order == 36 && radio_fw == 1) { skipped++; continue; }
         uint8_t buf[16];
         memset(buf, 0, sizeof(buf));
         memcpy(buf, s.data, (size_t)s.len);
@@ -111,7 +113,8 @@ void Ar8030Link::replay_stock_rf_setup() {
         for (int j = 0; j < s.len; j++) printf(" %02X", buf[j]);
         printf(" ]\n");
     }
-    printf("ar8030: stock RF setup replay: %d accepted, %d refused\n", ok, fail);
+    printf("ar8030: stock RF setup replay: %d accepted, %d refused, %d MCS rows left to Open8030's config\n",
+           ok, fail, skipped);
 }
 
 // The radio's TDD frame. SET order 16 = 2 (in the stock setup above) is the
@@ -131,7 +134,9 @@ void Ar8030Link::replay_stock_rf_setup() {
 // Frame STANDARD asks for mode 0 instead, here and in the startup setup,
 // for testing it in the field.
 void Ar8030Link::set_frame_mode() {
-    if (!replay_stock_rf) return;
+    // Asked by every receiver, whether or not it replays stock's setup: tied
+    // to that replay, the AR9311's (which replays none) stayed on the
+    // standard frame on every link (4233.60 us at 40 MHz, not 3250.56).
     bb_dev_handle_t *dev = (bb_dev_handle_t *)bb_dev;
     if (!dev) return;
     uint8_t buf[16] = { (uint8_t)frame_mode };
@@ -166,33 +171,33 @@ void Ar8030Link::send_prj_rf_config() {
 //
 // Auto goes first. The other order lets the adaptation loop move off the level
 // we just asked for before it has even been read back.
+//
+// SET 9 is the air unit's: its AUTO window (on Open8030, the window our radio
+// asks its power in). SET 8 is our radio's own, the uplink: the level, by its
+// board (gnd::uplink_dbm), held armed or not, as stock holds it. (The native
+// receivers used to hold 14 dBm whatever the level, and sent the air unit no
+// AUTO window.)
 void Ar8030Link::apply_tx_power(int mw) {
     bb_dev_handle_t *dev = (bb_dev_handle_t *)bb_dev;
     if (!dev) return;
     // The level chosen: what the air unit is asked (cmd 0x22) and runs.
     const ar_pwr_level &want = kArPwrLevels[ar_pwr_index(mw)];
-    // This radio's own uplink runs it too, by the VRX Pro's table - but not on
-    // the native Ascent profile, whose board has no table of its own: its uplink
-    // stays at a fixed 14 dBm (25 mW), its own adaptation off, whatever level
-    // the air unit is given. (It used to give the air unit 25 mW as well,
-    // whatever the menu said.)
-    const ar_pwr_level lv = native_sdio_ ? ar_pwr_level{25, 14, false, "25mW"} : want;
 
     // 3 bytes, not 1. Our bb_get_pwr_auto_out_t is a single uint8_t, but the
     // v2 table (extracted from stock) says SET 9 takes 3, so bb_ioctl copied
     // two bytes of stack past the struct. Stock's own payloads read as
     // {enable, max_dBm, min_dBm} - 00 1B 18 = off/27/24, 01 1B 0E = on/27/14 -
     // which matches its "en power auto [%d %d]" log.
-    uint8_t pa[3] = { (uint8_t)(lv.automode ? 1 : 0),
-                      (uint8_t)lv.dbm,
-                      (uint8_t)(lv.automode ? kArPwrLevels[0].dbm : lv.dbm) };
+    uint8_t pa[3] = { (uint8_t)(want.automode ? 1 : 0),
+                      (uint8_t)want.dbm,
+                      (uint8_t)(want.automode ? kArPwrLevels[0].dbm : want.dbm) };
     // An Open8030 radio's mode 1 is the window it asks the AIR unit's power
     // in (it leaves its own alone): in the air unit's levels for the label,
     // as kestrel-air sets them (stock's table) - 500 mW is 26, 316 mW 24, 100 mW 19 -
     // and never above. The air radio also holds every request inside its
     // own range.
-    if (lv.automode && radio_fw == 1) {
-        const int top = ar_air_dbm_from_mw(lv.mw - 1);   // AUTO is the level + 1
+    if (want.automode && radio_fw == 1) {
+        const int top = ar_air_dbm_from_mw(want.mw - 1);   // AUTO is the level + 1
         pa[1] = (uint8_t)top;
         pa[2] = 13;                                   // the air unit's 25 mW
     }
@@ -201,19 +206,21 @@ void Ar8030Link::apply_tx_power(int mw) {
     bb_set_pwr_in_t p;
     memset(&p, 0, sizeof(p));
     p.usr = 0;
-    p.pwr = (uint8_t)lv.dbm;
+    p.pwr = (uint8_t)gnd::uplink_dbm(uplink_, want.mw);
     int rc_pwr = ar_ioctl(dev, BB_SET_POWER, &p, NULL);
 
     printf("ar8030: TX power %s (uplink %d dBm, auto=%d) -> auto:%d set:%d\n",
-           want.label, lv.dbm, lv.automode ? 1 : 0, rc_auto, rc_pwr);
-    tx_power_dbm  = lv.dbm;
+           want.label, p.pwr, want.automode ? 1 : 0, rc_auto, rc_pwr);
+    tx_power_dbm  = p.pwr;
     tx_power_mw   = want.mw;          // the air unit's level (LinkStats::air_pwr_mw)
     tx_power_auto = want.automode;
     if (rc_pwr == 0) rf_caps |= gnd::RF_CAP_POWER;
 
-    // Mirror it to the air unit. Guarded because configure_link() calls this
-    // before the control socket exists; the post-handshake call covers startup.
-    if (ctrl_sockfd >= 0) request_setting(CAM_PWR, sky_pwr_mw(want));
+    // Mirror it to the air unit, only over a link: held without one, the
+    // power of each unit looked for in turn reached the next unit to link
+    // (an Ascent asked 25 mW three times, another unit's, before its own).
+    // The handshake at link-up carries the power of the unit then.
+    if (ctrl_sockfd >= 0 && link_state_.load() == 2) request_setting(CAM_PWR, sky_pwr_mw(want));
 }
 
 void Ar8030Link::apply_bandwidth() {
@@ -864,7 +871,7 @@ void Ar8030Link::poll_resends() {
         if (tf > 0) add.push_back({(uint64_t)tf, (uint8_t)v});
     }
     if (si.retry_known_frames) { resend_done_frame_ = si.retry_frame; resend_done_valid_ = true; }
-    // The per-frame log (with the SD log, HUD > Debug Info): every frame both
+    // The per-frame log (with the SD log, HUD > Debug): every frame both
     // the quality ring and the resend map know, once, oldest first. Calibrates
     // the link policy simulator (Open8030 tools/policy_sim).
     if (quality && si.q_frame) {

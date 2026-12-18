@@ -91,10 +91,14 @@ struct UnitState {
     // Where it does not, the modes its features give (video_mode_offered).
     bool modes_said = false;
     uint32_t video_modes = 0;
+    // Each list mode's field of view, where its info says it (fov=): the
+    // share of its sensor's width the picture shows, percent; 0 not said.
+    uint8_t mode_fov[32] = {};
     bool stock = false;        // the stock air app
     bool max_bw = false;       // takes the goggle's bandwidth cap
     bool low_power = false;    // drawing standby power (cmd 0x05 bytes 29-30)
     bool vtx_temp_valid = false;
+    bool vtx_camera_hot = false; // its camera off for heat (cmd 0x05 byte 29 bit 3)
     float vtx_cpu_c = 0;       // its SoC, cmd 0x05 byte 1
     uint64_t handshake_sent_us = 0;   // the last air handshake sent (0: none)
     // Its standby mode (TLV 0x12) as it reports it, with how many times it has:
@@ -106,7 +110,7 @@ struct UnitState {
 class Unit : public Part<UnitState> {
 public:
     virtual Ticket set_standby(bool on) = 0;   // AIR UNIT > Standby
-    virtual Ticket set_logs(bool on) = 0;      // its flight logs (kestrel-air): HUD > Debug Info
+    virtual Ticket set_logs(bool on) = 0;      // its flight logs (kestrel-air): HUD > Debug
 };
 
 }  // namespace air

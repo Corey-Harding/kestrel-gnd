@@ -3,34 +3,20 @@
 #include <algorithm>
 #include <pthread.h>
 
-#include <cctype>
 #include <climits>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 
 #include "dvr/dvr_library.hpp"
+#include "ui/gallery_strip.hpp"
 
 namespace {
 
-// How the motion settles: each value closes the gap to its target by 1 - e^(-dt/tau)
-// a frame, so it is quick to start and eases in, whatever the frame rate.
-constexpr float kTauZoom   = 0.09f;   // the live picture shrinking into / filling from its tile
-constexpr float kTauScroll = 0.07f;   // the strip following the selection
-constexpr float kTauPlay   = 0.10f;   // a recording growing to the full screen
-constexpr float kTauDialog = 0.05f;   // the delete question fading in
-constexpr float kTauGap    = 0.07f;   // the strip closing up after a deletion
-constexpr int   kSeekMs    = 5000;
-
-float follow(float v, float target, float dt, float tau) {
-    v += (target - v) * (1.0f - std::exp(-dt / tau));
-    return std::fabs(target - v) < 0.002f ? target : v;
-}
-
-Gallery::Rect lerp(const Gallery::Rect& a, const Gallery::Rect& b, float t) {
-    return { a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
-             a.w + (b.w - a.w) * t, a.h + (b.h - a.h) * t };
-}
+namespace strip = kestrel_ui::gallery;
+using strip::follow;
+using strip::kTauZoom; using strip::kTauScroll; using strip::kTauPlay;
+using strip::kTauDialog; using strip::kTauGap;
+constexpr int kSeekMs = 5000;
 
 } // namespace
 
@@ -244,10 +230,8 @@ void Gallery::delete_selected_locked() {
 bool Gallery::update(uint64_t now_us) {
     std::lock_guard<std::mutex> lk(m_);
     if (mode_ == Mode::Off) { last_us_ = 0; return false; }
-    float dt = last_us_ ? (float)(now_us - last_us_) / 1e6f : 1.0f / 60.0f;
+    const float dt = strip::frame_dt(now_us, last_us_);
     last_us_ = now_us;
-    if (dt < 0) dt = 0;
-    if (dt > 1.0f / 30.0f) dt = 1.0f / 30.0f;   // a stall is not a leap
 
     k_      = follow(k_, k_target_, dt, kTauZoom);
     scroll_ = follow(scroll_, (float)sel_, dt, kTauScroll);
@@ -307,48 +291,15 @@ void Gallery::playback_ended() {
     if (mode_ == Mode::Playing) { ended_ = true; paused_ = true; }
 }
 
-// Tiles are 60% of the screen's width, so the picture only shrinks to a little
-// over half its size, and 66% apart: the neighbours either side of the selected
-// one show 14% of the screen's width at its edges, which says there is more to
-// scroll to.
 void Gallery::strip_geometry(int w, int h, float& tile_w, float& tile_h,
                              float& pitch, float& centre_y) {
-    tile_w = 0.60f * (float)w;
-    tile_h = tile_w * (float)h / (float)w;
-    pitch = 0.66f * (float)w;
-    centre_y = 0.42f * (float)h;
+    strip::strip_geometry(w, h, tile_w, tile_h, pitch, centre_y);
 }
 
 Gallery::Rect Gallery::tile_rect(const Snapshot& s, int i, int w, int h, const Rect& full) {
-    float tw, th, pitch, cy;
-    strip_geometry(w, h, tw, th, pitch, cy);
-    const float shift = (s.gap > 0 && i >= s.gap_from) ? s.gap : 0.0f;
-    Rect r{ (float)w * 0.5f + ((float)i - s.scroll + shift) * pitch, cy, tw, th };
-    if (s.items && i >= 0 && i < (int)s.items->size() && (*s.items)[i].live)
-        r = lerp(full, r, s.k);
-    if (i == s.sel && s.play_t > 0)
-        r = lerp(r, Rect{ (float)w * 0.5f, (float)h * 0.5f, (float)w, (float)h }, s.play_t);
-    return r;
+    const bool live = s.items && i >= 0 && i < (int)s.items->size() && (*s.items)[i].live;
+    return strip::tile_rect(strip::Place{ s.scroll, s.k, s.play_t, s.gap, s.gap_from, s.sel }, i, live, w, h, full);
 }
 
-std::string Gallery::stamp_label(const std::string& name) {
-    for (size_t i = 0; i + 15 <= name.size(); i++) {
-        bool ok = name[i + 8] == '_';
-        for (size_t k = 0; ok && k < 15; k++)
-            if (k != 8 && !isdigit((unsigned char)name[i + k])) ok = false;
-        if (!ok) continue;
-        const char* p = name.c_str() + i;
-        char b[40];
-        snprintf(b, sizeof(b), "%.4s-%.2s-%.2s  %.2s:%.2s:%.2s", p, p + 4, p + 6, p + 9, p + 11, p + 13);
-        return b;
-    }
-    return "";
-}
-
-std::string Gallery::duration_label(double seconds) {
-    const long t = seconds < 0 ? 0 : (long)(seconds + 0.5);
-    char b[24];
-    if (t >= 3600) snprintf(b, sizeof(b), "%ld:%02ld:%02ld", t / 3600, (t / 60) % 60, t % 60);
-    else           snprintf(b, sizeof(b), "%ld:%02ld", t / 60, t % 60);
-    return b;
-}
+std::string Gallery::stamp_label(const std::string& name) { return strip::stamp_label(name); }
+std::string Gallery::duration_label(double seconds) { return strip::duration_label(seconds); }

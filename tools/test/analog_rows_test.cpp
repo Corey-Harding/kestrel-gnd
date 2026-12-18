@@ -1,10 +1,7 @@
-// Unit test of hud/analog_rows.cpp, RADIO's analog rows: the values are the
-// menu's, seeded from the receiver; a press is told to the receiver once, with
-// the row's new value; the menu's walk of a row (OSD::menu_options, which
-// steps it from end to end to list its values) tells the receiver nothing -
-// it used to, which retuned the receiver through every value, lost the
-// picture and listed values the receiver had moved on from; Receiver is never
-// told (Enter switches); the values read as the menu shows them.
+// Unit test of hud/analog_rows.cpp, the analog receiver's rows on the shared
+// menu: each a control read from the receiver's state, with its choices; a
+// change told to the receiver once, with the value it lands on; Receiver and
+// the rows of the OSD's own never told here (OK switches: OSD::analog_switch).
 //   cmake -DKESTREL_TESTS=ON ... && ctest
 #include <cstdio>
 #include <cstring>
@@ -12,6 +9,7 @@
 #include <vector>
 
 #include "hud/analog_rows.hpp"
+#include "ui/menu_rows.hpp"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fails++; std::printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
@@ -35,158 +33,99 @@ struct FakeAnalog : gnd::Analog {
     void set_option(int id, int v) override { told.push_back("opt " + std::to_string(id) + " " + std::to_string(v)); }
 };
 
-// OSD::menu_step: wraps, or stops at the ends while the menu walks a row.
-static bool walking;
-static int step(int v, int dir, int n) {
-    if (n <= 1) return 0;
-    if (walking) { const int r = v + dir; return r < 0 ? 0 : (r >= n ? n - 1 : r); }
-    return (v + dir + n) % n;
-}
-
-// OSD::menu_options' walk of a row: to its first value, along to its last,
-// back to where it was; the values met on the way.
-static std::vector<std::string> walk(hud::AnalogRows& r, int id, gnd::Analog* a) {
-    const hud::AnalogRows before = r;
-    walking = true;
-    for (int i = 0; i < 8; i++) r.change(id, -1, step, false, a);
-    std::vector<std::string> seen;
-    char v[32];
-    for (int i = 0; i < 8; i++) {
-        r.value(id, v, sizeof v);
-        if (seen.empty() || seen.back() != v) seen.push_back(v);
-        r.change(id, +1, step, false, a);
-    }
-    walking = false;
-    r = before;
-    return seen;
+static std::string labels(const kestrel_ui::ReceiverControl& c) {
+    std::string s;
+    for (const auto& x : c.choices) s += (s.empty() ? "" : ",") + x.label;
+    return s;
 }
 
 int main() {
-    using R = hud::AnalogRows;
-    const int rows[] = {R::kReceiver, R::kAntenna, R::kStandard, R::kSharpness, R::kNoiseReduction, R::kColour};
-    char v[32];
-
-    // Seeded from the receiver.
-    gnd::AnalogState s;
-    s.mode = gnd::ANALOG_ON;
-    s.ant_mode = 2; s.standard = 1; s.sharpness = 3; s.noise_reduction = false; s.colour = false;
-    hud::AnalogRows r;
-    r.seed(s);
-    CHECK(r.rx == 1 && r.ant == 2 && r.standard == 1 && r.sharp == 3 && r.nr == 0 && r.colour == 0);
-    s.mode = gnd::ANALOG_OFF;
-    r.seed(s);
-    CHECK(r.rx == 0);
-    s.mode = gnd::ANALOG_ENTERING;   // (switching: shown as not ANALOG yet)
-    r.seed(s);
-    CHECK(r.rx == 0);
-
-    // The values as shown.
-    hud::AnalogRows d;   // the defaults: HD, AUTO, AUTO, SHARP, ON, ON
-    CHECK(d.value(R::kReceiver, v, sizeof v) && !strcmp(v, "< HD >"));
-    CHECK(d.value(R::kAntenna, v, sizeof v) && !strcmp(v, "< AUTO >"));
-    CHECK(d.value(R::kStandard, v, sizeof v) && !strcmp(v, "< AUTO >"));
-    CHECK(d.value(R::kSharpness, v, sizeof v) && !strcmp(v, "< SHARP >"));
-    CHECK(d.value(R::kNoiseReduction, v, sizeof v) && !strcmp(v, "< ON >"));
-    CHECK(d.value(R::kColour, v, sizeof v) && !strcmp(v, "< ON >"));
-    CHECK(!d.value(R::kChannel, v, sizeof v) && !d.value(9, v, sizeof v));   // not these rows'
-    d.ant = 7; d.sharp = -1;   // out of range: the nearest
-    CHECK(d.value(R::kAntenna, v, sizeof v) && !strcmp(v, "< B >"));
-    CHECK(d.value(R::kSharpness, v, sizeof v) && !strcmp(v, "< SOFT >"));
-
-    // The menu's walk of each row: every value listed, in order, and the
-    // receiver told nothing; the row as it was afterwards.
-    FakeAnalog a;
-    hud::AnalogRows w;
-    const std::vector<std::vector<std::string>> lists = {
-        {"< HD >", "< ANALOG >"},
-        {"< AUTO >", "< A >", "< B >"},
-        {"< AUTO >", "< NTSC >", "< PAL >"},
-        {"< SOFT >", "< MEDIUM >", "< SHARP >", "< CRISP >"},
-        {"< OFF >", "< ON >"},
-        {"< OFF >", "< ON >"},
-    };
-    for (int k = 0; k < 6; k++) {
-        CHECK(walk(w, rows[k], &a) == lists[k]);
-    }
-    CHECK(a.told.empty());
-    CHECK(w.rx == 0 && w.ant == 0 && w.standard == 0 && w.sharp == 2 && w.nr == 1 && w.colour == 1);
-
-    // A press: told once, with the new value; the arrows wrap.
-    CHECK(w.change(R::kAntenna, +1, step, true, &a));
-    CHECK(a.told.size() == 1 && a.told.back() == "antenna 1");
-    w.change(R::kAntenna, +1, step, true, &a);
-    w.change(R::kAntenna, +1, step, true, &a);
-    CHECK(w.ant == 0 && a.told.back() == "antenna 0");                // B -> AUTO
-    w.change(R::kSharpness, -1, step, true, &a);
-    CHECK(a.told.back() == "sharpness 1");
-    w.change(R::kStandard, -1, step, true, &a);
-    CHECK(a.told.back() == "standard 2");                             // AUTO <- PAL
-    w.change(R::kNoiseReduction, +1, step, true, &a);
-    CHECK(a.told.back() == "nr 0");
-    w.change(R::kColour, -1, step, true, &a);
-    CHECK(a.told.back() == "colour 0");
-    CHECK(a.told.size() == 7);
-
-    // Receiver: the menu's value only; Enter switches, not a press.
-    const size_t n = a.told.size();
-    CHECK(w.change(R::kReceiver, +1, step, true, &a) && w.rx == 1);
-    CHECK(a.told.size() == n);
-    // Not these rows: nothing changes.
-    const hud::AnalogRows before = w;
-    CHECK(!w.change(R::kChannel, +1, step, true, &a) && !w.change(9, +1, step, true, &a));
-    CHECK(a.told.size() == n && w.ant == before.ant && w.rx == before.rx);
-    // No receiver (not on this box): the menu's value still moves.
-    CHECK(w.change(R::kAntenna, +1, step, true, nullptr) && w.ant == 1);
-
-    // The options (system/gnd/analog_options.hpp): their defaults as shown,
-    // the walk lists every value in its steps and tells nothing, a press
-    // tells set_option once with the new value, the ends wrap.
+    using kestrel_ui::BackendState;
+    // HD: only Receiver, reading HD; nothing of the analog receiver's settings.
     {
-        hud::AnalogRows o;
-        const int fine = R::kOptBase + gnd::kOptFineTune, bright = R::kOptBase + gnd::kOptBrightness,
-                  contrast = R::kOptBase + gnd::kOptContrast, gain = R::kOptBase + gnd::kOptGain,
-                  hi = R::kOptBase + gnd::kOptHighlights, aspect = R::kOptBase + gnd::kOptAspect;
-        CHECK(R::is_option(fine) && R::is_option(R::kOptBase + gnd::kAnalogOptCount - 1) &&
-              !R::is_option(R::kOptBase + gnd::kAnalogOptCount) && !R::is_option(R::kColour));
-        CHECK(o.value(fine, v, sizeof v) && !strcmp(v, "< AUTO >"));
-        CHECK(o.value(gain, v, sizeof v) && !strcmp(v, "< AUTO >"));
-        CHECK(o.value(bright, v, sizeof v) && !strcmp(v, "< +0 >"));
-        CHECK(o.value(contrast, v, sizeof v) && !strcmp(v, "< 100 % >"));
-        CHECK(o.value(hi, v, sizeof v) && !strcmp(v, "< ROLL OFF >"));
-        CHECK(o.value(aspect, v, sizeof v) && !strcmp(v, "< 4:3 >"));   // the camera's shape
-        FakeAnalog b;
-        CHECK(walk(o, fine, &b) == std::vector<std::string>({"< AUTO >", "< -3 MHz >", "< -2 MHz >", "< -1 MHz >",
-                                                             "< +0 MHz >", "< +1 MHz >", "< +2 MHz >", "< +3 MHz >"}));
-        CHECK(walk(o, hi, &b) == std::vector<std::string>({"< CUT AT 100 >", "< ROLL OFF >", "< STRONG >"}));
-        CHECK(b.told.empty() && o.opt[gnd::kOptFineTune] == gnd::kFineTuneAuto);
-        CHECK(o.change(bright, +1, step, true, &b) && o.opt[gnd::kOptBrightness] == 5);   // steps of 5
-        CHECK(b.told.size() == 1 && b.told.back() == "opt " + std::to_string(gnd::kOptBrightness) + " 5");
-        o.change(contrast, -1, step, true, &b);
-        CHECK(o.opt[gnd::kOptContrast] == 90 && b.told.back() == "opt " + std::to_string(gnd::kOptContrast) + " 90");
-        o.change(fine, -1, step, true, &b);                                   // AUTO wraps to +3
-        CHECK(o.opt[gnd::kOptFineTune] == 3);
-        o.opt[gnd::kOptContrast] = 999;                                       // out of range: from the nearest
-        o.change(contrast, +1, step, true, &b);
-        CHECK(o.opt[gnd::kOptContrast] == 50);                                // 150 + a step wraps
-
-        // Frequency: 1 MHz a step, told as a tune.
-        o.freq = 5740;
-        CHECK(o.change(R::kFrequency, +1, step, true, &b) && o.freq == 5741 && b.told.back() == "tune 5741");
-        CHECK(o.value(R::kFrequency, v, sizeof v) && !strcmp(v, "< 5741 MHz >"));
-        o.freq = R::kFreqMax;
-        o.change(R::kFrequency, +1, step, true, &b);
-        CHECK(o.freq == R::kFreqMin);
-
-        // follow(): the receiver's own changes (a preset loaded) reach the rows.
+        BackendState b;
         gnd::AnalogState s;
-        s.opt[gnd::kOptSaturation] = 140;
-        s.sharpness = 0;
-        s.freq_mhz = 5800;
-        o.follow(s);
-        CHECK(o.opt[gnd::kOptSaturation] == 140 && o.sharp == 0 && o.freq == 5800);
+        s.installed = true;
+        hud::analog_controls(b, s);
+        CHECK(b.controls.count("analog_rx") == 1);
+        CHECK(b.controls["analog_rx"].text == "HD");
+        CHECK(!b.controls["analog_rx"].live);   // switched on OK
+        CHECK(b.controls.count("analog_freq") == 0);
+        CHECK(b.controls.count("analog_brightness") == 0);
     }
-
-    if (fails) { std::printf("%d failure(s)\n", fails); return 1; }
-    std::printf("analog_rows_test: ok\n");
+    // ANALOG: every row of analog_rows has its control, the options' choices
+    // in their steps, read as the menu shows them.
+    {
+        BackendState b;
+        gnd::AnalogState s;
+        s.installed = true;
+        s.mode = gnd::ANALOG_ON;
+        s.freq_mhz = 5740;
+        s.locked = true;
+        s.cn_db = 18.4f;
+        s.gain_now = 37;
+        s.ant_a_pct = 70;
+        s.opt[gnd::kOptContrast] = 120;
+        hud::analog_controls(b, s);
+        CHECK(b.controls["analog_rx"].text == "ANALOG");
+        kestrel_ui::AnalogCaps caps;
+        caps.on = true;
+        caps.hold_antenna = true;
+        for (int tab : {0, 1, 6})
+            for (const auto& row : kestrel_ui::analog_rows(tab, caps))
+                if (row.id != "analog_reset")   // (the OSD's)
+                    CHECK(b.controls.count(row.id) == 1);
+        CHECK(b.controls["analog_channel"].action);
+        CHECK(b.controls["analog_channel"].text == "F1  5740 MHz");
+        CHECK(b.controls["analog_freq"].text == "5740 MHz");
+        CHECK(b.controls["analog_freq"].choices.size() == size_t(hud::kAnalogFreqMax - hud::kAnalogFreqMin + 1));
+        CHECK(labels(b.controls["analog_fine_tune"]) == "AUTO,-3 MHz,-2 MHz,-1 MHz,+0 MHz,+1 MHz,+2 MHz,+3 MHz");
+        CHECK(labels(b.controls["analog_gain"]) == "AUTO,1,2,3,4,5,6,7,8,9,10");
+        CHECK(b.controls["analog_contrast"].text == "120 %");
+        CHECK(b.controls["analog_contrast"].choices.size() == 11);   // 50 .. 150 in 10s
+        CHECK(labels(b.controls["analog_aspect"]) == "4:3,16:9,ZOOM");
+        CHECK(b.controls["analog_sharp"].text == "SHARP");
+        CHECK(b.controls["analog_signal"].text == "18 dB  GAIN 37");
+        CHECK(b.controls["analog_ant_use"].text == "A 70 %  B 30 %");
+        CHECK(b.controls["analog_brightness"].live && b.controls["analog_ant"].live);
+    }
+    // A change: told once, with the value; not Receiver, not another row's.
+    {
+        FakeAnalog a;
+        CHECK(hud::analog_apply("analog_freq", 5917, a));
+        CHECK(hud::analog_apply("analog_ant", 2, a));
+        CHECK(hud::analog_apply("analog_colour", 0, a));
+        CHECK(hud::analog_apply("analog_gain", 4, a));
+        CHECK(hud::analog_apply("analog_brightness", 99, a));   // clamped to its range
+        CHECK(!hud::analog_apply("analog_rx", 1, a));
+        CHECK(!hud::analog_apply("analog_channel", 0, a));
+        CHECK(!hud::analog_apply("power", 2, a));
+        const std::vector<std::string> want = {"tune 5917", "antenna 2", "colour 0",
+                                               "opt " + std::to_string(gnd::kOptGain) + " 4",
+                                               "opt " + std::to_string(gnd::kOptBrightness) + " 30"};
+        CHECK(a.told == want);
+    }
+    // The shared lists: RADIO's tab in ANALOG, Antenna only where it can be
+    // held; VIDEO's Hue not on a PAL picture.
+    {
+        kestrel_ui::AnalogCaps caps;
+        caps.on = true;
+        auto names = [](const std::vector<kestrel_ui::MenuRow>& rows) {
+            std::string s;
+            for (const auto& r : rows) s += (s.empty() ? "" : ", ") + r.name;
+            return s;
+        };
+        CHECK(names(kestrel_ui::analog_rows(1, caps)) == "Receiver, Channel, Frequency, Fine Tune, Gain");
+        caps.hold_antenna = true;
+        CHECK(names(kestrel_ui::analog_rows(1, caps)) == "Receiver, Channel, Frequency, Fine Tune, Antenna, Gain");
+        CHECK(names(kestrel_ui::analog_rows(6, caps)) == "Signal, Antenna Use, Drops, Colour Burst");
+        const std::string video = names(kestrel_ui::analog_rows(0, caps));
+        CHECK(video.find("Hue") != std::string::npos);
+        caps.hue = false;
+        CHECK(names(kestrel_ui::analog_rows(0, caps)).find("Hue") == std::string::npos);
+        CHECK(video.rfind("Reset Picture") == video.size() - std::strlen("Reset Picture"));
+    }
+    if (fails) { std::printf("%d failed\n", fails); return 1; }
+    std::printf("analog_rows_test: OK\n");
     return 0;
 }

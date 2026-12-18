@@ -52,13 +52,6 @@ int main() {
     decoder.feed_playback(packet,6,1,1,1);check(session(3)->packets==3,"Playback must not enter live decoder");
     check(!session(3)->paused,"Returning live restores the watchdog");
     decoder.feed_packet_to_decoder(packet,6,1,1,1,0,0);check(session(3)->packets==4,"Live resumes with cached parameter sets");
-    decoder.suspend(true);wait([&]{return decoder.suspended();});
-    check(count()==4 && session(3)->quit && decoder.keyframe_in(),"Export releases decoder and suppresses live IDR requests");
-    decoder.feed_packet_to_decoder(packet,6,1,1,1,0,0);
-    check(session(3)->packets==4,"Live packets are excluded while exporting");
-    decoder.suspend(false);wait([&]{return count()==5 && session(4)->packets==3;});
-    // Remove the export-only session from test numbering for the existing recovery cases.
-    {std::lock_guard<std::mutex> lock(mutex);sessions.erase(sessions.begin()+3);}
     decoder.playback(true);wait([&]{return decoder.playback_ready();});session(4)->error=true;
     wait([&]{return decoder.playback_failed() && count()==6;});check(!decoder.failed(),"Playback failure recovers live reception");
     throw_next=true;decoder.playback(true);wait([&]{return decoder.playback_failed() && count()==7;});
@@ -82,6 +75,18 @@ int main() {
     offline.playback(false);wait([&]{return offline_fake->quit.load();});
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     check(offline_opens==1 && !offline.failed(),"Ending offline playback leaves hardware idle");
-    puts("PASS: exclusive live/playback decoder ownership, parameter cache, failure recovery");return 0;
+    // Strips holding the hardware (and the codec's memory): a playback waits
+    // for them to let go, then starts at once.
+    std::atomic<unsigned> strip_opens{0};
+    hal::SourceDecoder stripped([&]() -> std::shared_ptr<Vdec> {++strip_opens;return std::make_shared<Fake>();},&stop);
+    Worker stripped_worker{stripped,std::thread([&]{stripped.run_frame();})};
+    wait([&]{return strip_opens==1;});
+    stripped.hold_live(true);wait([&]{return stripped.live_released();});
+    stripped.playback(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    check(strip_opens==1 && !stripped.playback_ready(),"Playback started while the strips held the hardware");
+    stripped.hold_live(false);wait([&]{return stripped.playback_ready();});
+    check(strip_opens==2,"Playback starts once the strips let go");
+    puts("PASS: exclusive live/playback decoder ownership, parameter cache, failure recovery, strips before playback");return 0;
  } catch(const std::exception& e) {fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
 }

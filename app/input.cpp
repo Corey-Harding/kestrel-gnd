@@ -1,3 +1,4 @@
+#include "ui/beeps.hpp"
 #include "app/input.hpp"
 
 #include <errno.h>
@@ -5,6 +6,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "app/signals.hpp"
@@ -13,9 +15,13 @@
 #include "base/scheduling_helper.hpp"
 #include "base/time_util.h"
 #include "bsp/bsp.hpp"
-#include "bsp/vrx_buttons.hpp"
 #include "dvr/dvr.hpp"
 #include "hud/osd.hpp"
+#include "platform/native_panel.hpp"
+#include "platform/rc_buttons.hpp"
+#include "ui/clock.hpp"
+#include "ui/keys.hpp"
+#include "ui/model.hpp"
 #include "system/gnd/radio.hpp"
 // After the OSD: <linux/input.h> defines KEY_UP and the like as macros,
 // which its own key names are.
@@ -27,83 +33,139 @@ static gnd::Radio* g_radio = nullptr;
 
 void input_set_radio(gnd::Radio* r) { g_radio = r; }
 
-// The VRX Pro's own front buttons are a SARADC resistor ladder, not an input
-// device (see bsp/vrx_buttons.hpp), so they need their own poller. Mapped onto
-// the same keys the keyboard path already uses, so menu behaviour is identical:
-//   up/down    'w'/'s'  move between rows
-//   left/right 'a'/'d'  change the selected value
-//   ok         Enter    apply; on the live picture, open the menu
-//   esc        Back     on the live picture, open the gallery; in the menu, close it
-//   rec        'r'      currently unbound in OSD::handle_key - the app has no
-//                       runtime record toggle yet, so this is a hook, not a
-//                       working record button.
+// The channel a radio's keys come in on (app::setting::rc_buttons_channel),
+// set before the threads start; 0 is none.
+static int g_rc_buttons_channel = 0;
+
+void input_set_rc_buttons(int channel) { g_rc_buttons_channel = channel; }
+
+// The box's front panel (platform/native_panel.hpp), owned by the front
+// buttons' thread: its keys, and its beeper - the keys click, REC clicks (or
+// sounds a failure when a recording would not start), and the pairing window
+// plays what every target plays for it, whichever BIND button opened it. A
+// box without them (the PC) has no keys and plays nothing.
+namespace {
+
+// The radio's keys, while the button thread has them: the beeps go to it too,
+// as haptics (platform/rc_buttons.hpp). Only that thread beeps.
+static platform::RcButtonSource* g_radio_haptics = nullptr;
+
+// A sound of kind (ui/beeps.hpp), where ALERTS has it on; with no OSD
+// (--no-osd), as the defaults have them. The radio buzzes for it too.
+void beep(platform::NativePanel& panel, OSD* osd, int kind, platform::PanelTone tone = platform::PanelTone::Click) {
+	if (!(osd ? osd->beep_on(kind) : kestrel_ui::beep_on(kestrel_ui::kBeepDefault, kind))) return;
+	panel.beep(tone);
+	if (g_radio_haptics) g_radio_haptics->buzz(int(tone));
+}
+
+// REC: one beep as a recording starts, two as it ends, the failure tone when
+// one was asked for and none started.
+void toggle_recording(platform::NativePanel& panel, const char* who, OSD* osd) {
+	const bool was = DvrRecorder::instance().is_recording();
+	const bool on = DvrRecorder::instance().toggle();
+	printf("%s: rec -> %s\n", who, on ? "RECORDING" : "stopped");
+	fflush(stdout);
+	beep(panel, osd, kestrel_ui::kBeepRecording, on ? platform::PanelTone::RecordStart
+	                                                 : was ? platform::PanelTone::RecordStop : platform::PanelTone::Failure);
+	if (osd) osd->signal_render(prof::kWakeInput);
+}
+
+}  // namespace
+
+// The front panel's keys as every receiver takes them (platform::PanelEvent,
+// then the UI's keys, kestrel_ui::Key):
+//   up/down, left/right  the menu's
+//   ok                   apply; on the live picture, open the menu
+//   back                 on the live picture, open the gallery; in the menu, back out
+//   rec                  starts or stops a recording (DvrRecorder), not a key
+//   link (BIND)          opens the radio's pairing window, menu or not
+// Each press clicks on the beeper; a held direction's repeats do not. The
+// low-battery alarm plays on it too.
+//
+// A radio's keys (platform/rc_buttons.hpp: PPM, CRSF or SBUS on the box's RX pin)
+// are the same keys, taken the same way: a second panel. Its beeps go back to
+// the radio as haptics.
 void* vrx_button_thread_func(void* arg) {
 	OSD* osd = (OSD*)arg;
 	SchedulingHelper::set_thread_params_max_realtime("VRX_BTN", 10);
-	VrxButtons buttons(bsp::board().buttons);
-	// The signal handler only sets a flag: DvrRecorder::toggle() takes a lock
-	// and opens files, none of which is safe to do inside a signal.
-	auto service_rec_signal = [&]() {
-		if (!signals_take_rec_toggle()) return;
-		bool on = DvrRecorder::instance().toggle();
-		printf("SIGUSR1: rec -> %s\n", on ? "RECORDING" : "stopped");
-		fflush(stdout);
-		if (osd) osd->signal_render(prof::kWakeInput);
-	};
-	if (!buttons.available()) {
-		printf("VRX buttons: no front-panel ADC channel on this board, front panel disabled\n");
-		// kill -USR1 still records: it is how the DVR is driven over ssh.
-		while (!signal_stop) {
-			service_rec_signal();
-			usleep(25000);
-		}
-		return nullptr;
-	}
-	printf("VRX buttons: front panel active (ADC ladder)\n");
-	// The BIND button is a separate ADC channel, not part of the ladder above.
-	// Polled on this same thread because it is the same kind of device and the
-	// cadence suits it; see bsp/vrx_buttons.hpp for why it is read directly
-	// rather than through its input device.
-	VrxBindButton bind_button(bsp::board().bind);
-	const bool have_bind = bind_button.available();
-	printf("VRX buttons: bind button %s\n",
-	       have_bind ? "active (ADC)" : "NOT readable - bind via the menu");
-	while (!signal_stop) {
-		service_rec_signal();
-		if (have_bind && bind_button.pressed()) {
-			// Binding is not a menu action - it has to work with the menu
-			// shut, which is the state anyone reaching for this button is in.
-			printf("VRX buttons: BIND pressed -> requesting bind\n");
+	const std::unique_ptr<platform::NativePanel> panel = platform::make_native_panel();
+	if (osd) osd->set_has_beeper(panel->has_buzzer());   // ALERTS' sounds
+	const bsp::RemotePort& rp = bsp::board().remote;
+	platform::RcButtonSource rc_buttons(
+	    {rp.uart, rp.uart_device, rp.uart_driver, rp.gpiochip, rp.gpio_line, rp.gpio_tx_line}, g_rc_buttons_channel);
+	g_radio_haptics = &rc_buttons;
+	printf("rc buttons: %s\n", rc_buttons.describe().c_str());
+	fflush(stdout);
+	auto handle = [&](const platform::PanelEvent& e, const char* who) {
+		if (std::strcmp(who, "radio") == 0) {   // the radio's keys are rare: each one in the log
+			printf("radio: key %s\n", bsp::ascent_panel::name(e.key));
 			fflush(stdout);
-			g_radio->bind();
+		}
+		if (e.key == platform::PanelKey::Rec) {
+			if (!e.repeat) toggle_recording(*panel, who, osd);
+			return;
+		}
+		if (e.key == platform::PanelKey::Link || e.key == platform::PanelKey::Upgrade) {
+			// Binding is not a menu action: it has to work with the menu
+			// shut, which is the state anyone reaching for this button is in.
+			printf("%s: bind -> requesting bind\n", who);
+			fflush(stdout);
+			if (g_radio) g_radio->bind();
+			beep(*panel, osd, kestrel_ui::kBeepKeys);
 			if (osd) osd->signal_render(prof::kWakeInput);
+			return;
 		}
-		VrxButtons::Key b = buttons.poll(get_time_ms());
-		if (b != VrxButtons::VB_NONE) {
-			int key = 0;
-			switch (b) {
-				case VrxButtons::VB_UP:    key = 'w'; break;
-				case VrxButtons::VB_DOWN:  key = 's'; break;
-				case VrxButtons::VB_LEFT:  key = 'a'; break;
-				case VrxButtons::VB_RIGHT: key = 'd'; break;
-				case VrxButtons::VB_OK:    key = 13;  break;
-				case VrxButtons::VB_ESC:   key = OSD::kKeyBack; break;
-				case VrxButtons::VB_REC: {
-					// Toggle recording directly: the OSD has no runtime record
-					// action, and routing this through handle_key would just be
-					// indirection. The indicator reads DvrRecorder's state.
-					bool on = DvrRecorder::instance().toggle();
-					printf("VRX buttons: rec -> %s\n", on ? "RECORDING" : "stopped");
-					if (osd) osd->signal_render(prof::kWakeInput);
-					key = 0;
-					break;
-				}
-				default: break;
+		kestrel_ui::Key key;
+		if (!kestrel_ui::parse_key(bsp::ascent_panel::name(e.key), key)) return;
+		if (!e.repeat) beep(*panel, osd, kestrel_ui::kBeepKeys);
+		if (osd) osd->handle_key(key);   // no OSD (--no-osd): only REC and BIND
+	};
+	int bind_heard = -1;   // the bind state the beeper last followed
+	uint32_t radio_version = 0;
+	int alarm_tick = 0;
+	while (!signal_stop) {
+		// The signal handler only sets a flag: DvrRecorder::toggle() takes a
+		// lock and opens files, none of which is safe inside a signal.
+		// kill -USR1 is how the DVR is driven over ssh.
+		if (signals_take_rec_toggle()) toggle_recording(*panel, "SIGUSR1", osd);
+		// DVR > Record on Arm: as REC, beeps and all - a start only if nothing
+		// records, a stop only of the file the arming opened.
+		if (osd) {
+			std::string file;
+			const int ask = osd->take_rec_on_arm(file);
+			DvrRecorder& r = DvrRecorder::instance();
+			if (ask == 1 && !r.is_recording()) toggle_recording(*panel, "armed", osd);
+			else if (ask == 2 && r.is_recording() && r.current_file() == file) toggle_recording(*panel, "disarmed", osd);
+		}
+		if (g_radio && g_radio->version() != radio_version) {
+			radio_version = g_radio->version();
+			// ALERTS > Pairing Tones off: the pairing window plays nothing.
+			const int st = g_radio->state().bind_state;
+			const int heard = !osd || osd->beep_on(kestrel_ui::kBeepPairing) ? st : 0;   // gnd::BIND_IDLE
+			if (heard != bind_heard) { bind_heard = heard; panel->follow_bind(heard); }
+		}
+		// Both batteries, as every receiver sounds them (ui/battery_alarm.hpp), ten times a second.
+		if (osd && ++alarm_tick >= 5) {
+			alarm_tick = 0;
+			const int tone = osd->battery_alarm(kestrel_ui::monotonic_us());
+			if (tone >= 2) beep(*panel, osd, kestrel_ui::kBeepBatteries, platform::PanelTone::Critical);
+			else if (tone == 1) beep(*panel, osd, kestrel_ui::kBeepBatteries, platform::PanelTone::Warning);
+		}
+		// Calibrate Screen's beeps: always, whatever ALERTS says - they are
+		// how a screen gone black is answered, so the radio buzzes them too.
+		if (osd) {
+			const int t = osd->take_cal_tone();
+			if (t >= 0) {
+				panel->beep((platform::PanelTone)t);
+				if (g_radio_haptics) g_radio_haptics->buzz(t);
 			}
-			if (key && osd) osd->handle_key(key);   // no OSD (--no-osd): only REC and BIND
 		}
-		usleep(25000);   // 25 ms; stock polls at 20 ms
+		for (const platform::PanelEvent& e : panel->take()) handle(e, "panel");
+		if (rc_buttons.available())
+			for (const platform::PanelEvent& e : rc_buttons.take(get_time_ms())) handle(e, "radio");
+		usleep(20000);   // 50 Hz, as the debouncing takes it (and stock polls)
 	}
+	g_radio_haptics = nullptr;   // rc_buttons goes with this frame
 	return nullptr;
 }
 
@@ -118,7 +180,10 @@ void* kb_thread_func(void* arg) {
     if (stdin_is_tty) set_terminal_mode(1);
 
     InputReader input_reader;
-    std::vector<unsigned char> esc_buf;
+    // The terminal's keys and the input devices', as every receiver reads
+    // them (ui/keys.hpp).
+    kestrel_ui::TerminalDecoder terminal;
+    const kestrel_ui::KeySink to_osd = [osd](kestrel_ui::Key k, bool) { osd->handle_key(k); };
     int rescan_tick = 0;
 
     while (!signal_stop) {
@@ -150,45 +215,15 @@ void* kb_thread_func(void* arg) {
         int ret = poll(pfds.data(), pfds.size(), 100); // 100ms timeout
         if (ret < 0 && errno == EINTR) continue;
         if (ret <= 0) {
-            if (!esc_buf.empty()) {
-                for (auto c : esc_buf) osd->handle_key(c);
-                esc_buf.clear();
-            }
+            terminal.expire(kestrel_ui::monotonic_us(), to_osd);   // a lone Esc: Back
             continue;
         }
 
         // 1. Check STDIN (Normal terminal)
         if (stdin_idx >= 0 && (pfds[stdin_idx].revents & POLLIN)) {
-            unsigned char buf[16];
-            int n = read(STDIN_FILENO, buf, sizeof(buf));
-            if (n > 0) {
-                for (int i = 0; i < n; i++) {
-                    unsigned char c = buf[i];
-                    if (!esc_buf.empty() || c == 27) {
-                        esc_buf.push_back(c);
-                        if (esc_buf.size() >= 3) {
-                            if (esc_buf[0] == 27 && esc_buf[1] == 91) {
-                                int code = esc_buf[2];
-                                if (code == 65) osd->handle_key(0x101); // Up
-                                else if (code == 66) osd->handle_key(0x102); // Down
-                                else if (code == 67) osd->handle_key(0x103); // Right
-                                else if (code == 68) osd->handle_key(0x104); // Left
-                                else osd->handle_key(code);
-                            } else {
-                                // Not an arrow sequence we recognize, flush buffer
-                                for (auto b : esc_buf) osd->handle_key(b);
-                            }
-                            esc_buf.clear();
-                        } else if (esc_buf.size() == 2 && esc_buf[1] != 91) {
-                            // Sequence like Alt+Key, flush
-                            for (auto b : esc_buf) osd->handle_key(b);
-                            esc_buf.clear();
-                        }
-                    } else {
-                        osd->handle_key(c);
-                    }
-                }
-            }
+            char buf[16];
+            const int n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n > 0) terminal.feed(buf, (size_t)n, kestrel_ui::monotonic_us(), to_osd);
         }
 
         // 2. Check Evdev devices (Raw USB Keyboard/HID, even if service)
@@ -227,25 +262,12 @@ void* kb_thread_func(void* arg) {
                             if (osd) osd->signal_render(prof::kWakeInput);
                             continue;
                         }
-                        int key = 0;
-                        switch (ev.code) {
-                            case KEY_UP: key = 0x101; break;
-                            case KEY_DOWN: key = 0x102; break;
-                            case KEY_RIGHT: key = 0x103; break;
-                            case KEY_LEFT: key = 0x104; break;
-                            case KEY_ENTER: key = 13; break;
-                            case KEY_ESC: key = OSD::kKeyBack; break; // Esc is the Back button
-                            case KEY_M: key = 'm'; break;
-                            case KEY_W: key = 'w'; break;
-                            case KEY_S: key = 's'; break;
-                            case KEY_A: key = 'a'; break;
-                            case KEY_D: key = 'd'; break;
-                            case KEY_G: key = 'g'; break;
-                            case KEY_TAB: key = 9; break;
-                            case KEY_BACKSPACE: key = 8; break;
-                        }
-                        if (key != 0) {
-                            printf("[main-evdev] Handling key: 0x%x\n", key);
+                        // The adc-keys node's other labels (menu, back) are
+                        // not this goggle's keys: never taken for them.
+                        if (ev.code == KEY_MENU || ev.code == KEY_BACK) continue;
+                        kestrel_ui::Key key;
+                        if (kestrel_ui::evdev_key(ev.code, key)) {
+                            printf("[main-evdev] Handling key %d\n", ev.code);
                             fflush(stdout);
                             osd->handle_key(key);
                         }

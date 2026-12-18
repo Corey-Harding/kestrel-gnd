@@ -15,6 +15,8 @@
 #include "dvr/settings.hpp"
 #include "base/video_codec.hpp"
 #include "dvr/h264_cfr.hpp"
+#include "dvr/camera_track.hpp"
+#include "dvr/param_sets.hpp"
 #include "platform/platform.hpp"
 #include "base/bus.hpp"
 
@@ -58,6 +60,7 @@ class DVR {
         void make_writer();
         DvrFormat format;
 
+        // The screen recording's muxer.
         MP4E_mux_t *mux;
         // A muxer still open (init failed after opening it, or the thread
         // never ran): closed, and its writer with it. run_dvr nulls mux after
@@ -68,9 +71,25 @@ class DVR {
                 mp4_h26x_write_close(&mp4wr);
                 mux = nullptr;
             }
+            if (cam_) cam_->close();
             writer.reset();
         }
         mp4_h26x_writer_t mp4wr;
+        // The camera recording's file (camera_track.hpp, as the AR9311s'
+        // StreamRecorder writes it): its muxer, the stream's parameter sets
+        // against the file's - a change under its pictures closes it and goes
+        // on in a new one (next_file), named from split_base_ like the first -
+        // and the pictures' durations. Made by open_mux.
+        std::unique_ptr<dvr::CameraTrack> cam_;
+        bool cam_open() const { return cam_ && cam_->is_open(); }
+        // The camera track and its writer for dvr_file, frm_width x frm_height
+        // unless the stream's SPS says otherwise: 0, or -1 with both closed.
+        int open_mux(int frm_width, int frm_height);
+        int frame_w_ = 0, frame_h_ = 0;   // the size open_mux was last asked for
+
+        std::string split_base_;       // "<dir>/fpvOS.mp4" (set_split)
+        std::function<void(const std::string&, const std::string&)> on_split_;
+        bool next_file();
 
         std::mutex mtx;
         std::condition_variable cv;
@@ -232,7 +251,9 @@ class DVR {
             if (to_file && !filename.empty()) ::unlink(filename.c_str());
         }
 
-        // DvrRecorder reports the open file's path in the OSD.
+        // DvrRecorder reports the open file's path in the OSD. It changes
+        // when the recording goes on in a new file (set_split): read it
+        // before the thread runs or after it ends.
         const std::string& path() const { return filename; }
         // "<dir>/fpvOS.mp4" as "<dir>/fpvOS_YYYYMMDD_HHMMSS.mp4", now.
         static std::string timestamped(const std::string& base) { return format_timestamped_filename(base); }
@@ -242,6 +263,14 @@ class DVR {
         void set_card(const std::string& dir, std::function<void(const char* why)> on_fail) {
             card_dir_ = dir;
             on_write_failure_ = std::move(on_fail);
+        }
+        // Before init(): what a file split off this recording is named from
+        // ("<dir>/fpvOS.mp4", timestamped as the first), and who to tell - on
+        // the DVR's thread - each time one file is done and the next named
+        // (before it exists).
+        void set_split(std::string base, std::function<void(const std::string& done, const std::string& next)> fn) {
+            split_base_ = std::move(base);
+            on_split_ = std::move(fn);
         }
         // The card stopped taking this recording: what reached it ends early.
         bool write_failed() const { return write_failed_; }
@@ -313,6 +342,9 @@ class DvrRecorder : public RecordingTarget {
 
         bool toggle();                       // returns the new recording state
         bool is_recording() const;
+        // Tools only (tools/test/hud_shot): is_recording() says on, with no
+        // recording behind it, until set back.
+        void test_force_recording(bool on) { test_recording_ = on; }
         std::string current_file() const;    // basename of the open file, or ""
         // The last recording that ended by itself, the card no longer taking
         // it: why ("CARD FULL", "CARD ERROR") and when (get_time_us), or ""
@@ -382,7 +414,7 @@ class DvrRecorder : public RecordingTarget {
         bool start_recording();
         void stop_recording();
         // stop_recording()'s second half, on a thread of its own.
-        void finish_recording(std::shared_ptr<DVR> dvr, pthread_t tid, const std::string& file);
+        void finish_recording(std::shared_ptr<DVR> dvr, pthread_t tid, const std::string& started);
         // The writer's: the card stopped taking recording number seq.
         void recording_failed(uint64_t seq, const char* why);
         // Under ctl_: the web view's encoder to match web_want_ and the recording.
@@ -403,6 +435,7 @@ class DvrRecorder : public RecordingTarget {
         std::shared_ptr<DVR> dvr_;
         pthread_t            tid_ = 0;
         std::atomic<bool>    running_{false};
+        std::atomic<bool>    test_recording_{false};
         std::atomic<bool>    paused_{false};
         std::string          file_;
         // A stopped recording still being written out (finish_recording);
@@ -437,6 +470,7 @@ class DvrRecorder : public RecordingTarget {
         // muxer drops every picture until it has them, and the file used to
         // close with no video in it at all.
         bool ps_sent_ = false;
+        bool ps_changed_ = false;   // ps_ replaced sets this recording was given
 };
 
 #endif

@@ -8,6 +8,7 @@
 #include <vector>
 #include <cstdlib>
 #include <cctype>
+#include <algorithm>
 #include <cmath>
 #include <deque>
 #include <unistd.h>
@@ -531,6 +532,7 @@ void MspOsd::scrape_locked() {
 
     bool saw_disarmed_glyph = false;
     bool saw_disarmed_text  = false;
+    int  osd_batt_alert     = 0;
 
     for (int r = 0; r < GRID_H; r++) {
         for (int c = 0; c < GRID_W; c++) {
@@ -571,6 +573,16 @@ void MspOsd::scrape_locked() {
                             // average-cell one. 5V splits them.
                             if (v > 0.0f && v < 5.0f)  { t.have_cell_v = true; t.cell_v = v; t.osd_src |= BfTelem::kElCellV; mark(r, batt ? lead : b, c, BfTelem::kElCellV); }
                             else if (v >= 5.0f)        { t.have_pack_v = true; t.pack_v = v; t.osd_src |= BfTelem::kElPackV; mark(r, batt ? lead : b, c, BfTelem::kElPackV); }
+                            if (v > 0.0f) {
+                                const int from = batt && lead >= 0 ? lead : b;
+                                for (int k = from; k <= c; k++) {
+                                    const uint8_t attr = grid[r][k].attr;
+                                    if (attr & kAttrBlink) {
+                                        const int sev = attr & 0x03;
+                                        osd_batt_alert = std::max(osd_batt_alert, sev == 3 ? 2 : 1);
+                                    }
+                                }
+                            }
                             break;
                         case BF_SYM_AMP_A:
                         case BF_SYM_AMP_B:
@@ -692,7 +704,10 @@ void MspOsd::scrape_locked() {
             saw_disarmed_text = true;
             mark(r, (int)(dz - line), (int)(dz - line) + 7, BfTelem::kElArm);
         }
+        if (strstr(line, "LAND NOW")) osd_batt_alert = 2;
+        else if (strstr(line, "LOW BATTERY") && osd_batt_alert < 1) osd_batt_alert = 1;
     }
+    t.batt_alert = osd_batt_alert;
     if (timer_r >= 0) mark(timer_r, timer_b, timer_e, BfTelem::kElTimer);
 
     // Arm state. The flight timer is the only element that is unambiguous
@@ -744,8 +759,27 @@ void MspOsd::scrape_locked() {
     }
 }
 
+void MspOsd::test_set_telem(const BfTelem* t) {
+    std::lock_guard<std::mutex> lock(mtx);
+    test_telem_on_ = t != nullptr;
+    test_telem_silent_ = false;
+    if (t) { test_telem_ = *t; test_telem_.stamp_us = 0; }   // 0: heard every frame
+}
+
+void MspOsd::test_silence_telem() {
+    std::lock_guard<std::mutex> lock(mtx);
+    test_telem_on_ = test_telem_silent_ = true;
+    test_telem_ = BfTelem{};
+}
+
+void MspOsd::test_freeze_telem() {
+    std::lock_guard<std::mutex> lock(mtx);
+    if (test_telem_on_ && !test_telem_silent_ && !test_telem_.stamp_us) test_telem_.stamp_us = get_time_us();
+}
+
 BfTelem MspOsd::get_telem() {
     std::lock_guard<std::mutex> lock(mtx);
+    if (test_telem_on_) { BfTelem t = test_telem_; if (!t.stamp_us && !test_telem_silent_) t.stamp_us = get_time_us(); return t; }
     BfTelem t = telem;      // whatever the last screen's glyphs yielded
     uint64_t now = get_time_us();
 
@@ -815,6 +849,7 @@ BfTelem MspOsd::get_telem() {
                 int pct = 100 - (int)((100LL * s.mah_drawn) / s.capacity_mah);
                 t.have_batt_pct = true; t.batt_pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
             }
+            t.batt_alert = (s.batt_state == 2) ? 2 : (s.batt_state == 1) ? 1 : 0;
         }
         if (s.have_alt && fresh(MspTelem::G_ALT, 2000)) { t.have_alt = true; t.alt_m = s.alt_m; }
         if (s.have_gps && fresh(MspTelem::G_GPS, 4000)) {
@@ -943,6 +978,7 @@ MspOsd::MspCounts MspOsd::msp_counts() {
     c.frames = n_msp_;
     c.bytes = n_msp_bytes_;
     c.active = msp_frame_us_ && get_time_us() - msp_frame_us_ < 3000000ULL;
+    c.last_us = msp_frame_us_;
     return c;
 }
 
@@ -1113,6 +1149,7 @@ void MspOsd::note_blink_locked() {
 
 void MspOsd::draw(math::Mat4& projection, math::Mat4& view, std::function<void(float x, float y, const std::vector<uint16_t>& span)> draw_span_cb) {
     std::lock_guard<std::mutex> lock(mtx);
+    if (idle()) return;   // set_idle
     
     // Grid to Screen Mapping: Simple Centered Layout
     float base_cell_w = 0.03375f; 
@@ -1157,6 +1194,7 @@ void MspOsd::draw(math::Mat4& projection, math::Mat4& view, std::function<void(f
 
 void MspOsd::draw_region(int r_start, int c_start, int r_cnt, int c_cnt, float x, float y, std::function<void(float x, float y, const std::vector<uint16_t>& span)> draw_span_cb, unsigned hide) {
     std::lock_guard<std::mutex> lock(mtx);
+    if (idle()) return;   // set_idle
 
     const float cell_w = m_cell_w;
     const float cell_h = m_cell_h;
@@ -1392,6 +1430,26 @@ void MspOsd::reset_screen() {
     hud_vel_x = hud_vel_y = hud_vel_bank = 0.0f;
     last_physics_update_us = 0;
 
+    content_ver_++;
+}
+
+void MspOsd::set_idle(bool idle) {
+    std::lock_guard<std::mutex> lock(mtx);
+    if (idle == idle_.load(std::memory_order_relaxed)) return;
+    idle_.store(idle, std::memory_order_relaxed);
+    if (idle) {
+        // The canvas alone, not what was read off it (reset_screen is for a
+        // change of aircraft). Both buffers, as reset_screen: a stock
+        // DisplayPort's DRAW_SCREEN without a CLEAR first would otherwise
+        // commit the old pending characters again.
+        memset(grid, 0, sizeof(grid));
+        memset(elem_, 0, sizeof(elem_));
+        clear_internal();
+        has_blink_.store(false, std::memory_order_relaxed);
+        trace_note("idle screen: canvas cleared");
+    }
+    // Either way what draw_region gives has changed: the LVGL engine rebuilds
+    // its copy of the canvas on a new version, the GLES one redraws.
     content_ver_++;
 }
 

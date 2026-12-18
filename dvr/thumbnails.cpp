@@ -62,7 +62,7 @@ void Thumbnails::arm(const std::string& name,uint64_t pts) {
 }
 void Thumbnails::cancel() {std::lock_guard<std::mutex> lock(mutex_);wanted_=false;armed_.clear();++generation_;}
 std::shared_ptr<media::Thumbnail> Thumbnails::sample(const DecodedUnit& f,int w,int h) {
-    if(f.early || !f.width || !f.height || w<1 || h<1 || w>320 || h>180 ||
+    if(f.early || !f.width || !f.height || w<1 || h<1 || w>640 || h>360 ||
         !f.data[0] || !f.data[1] || !f.data[2] || f.linesize[0]<int(f.width) ||
         f.linesize[1]<int((f.width+1)/2) || f.linesize[2]<int((f.width+1)/2))return {};
     dma_buf_sync sync{DMA_BUF_SYNC_START|DMA_BUF_SYNC_READ};
@@ -86,6 +86,24 @@ void Thumbnails::capture(std::shared_ptr<DecodedUnit> frame) {
     jobs_.push_front({armed_,{},0,0,{},std::move(frame)});capture_pending_=true;
     wanted_=false;armed_.clear();wake_.notify_one();
 }
+void Thumbnails::want_live(bool on,int w,int h,uint64_t period_us) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(!on) {live_.reset();live_decoded_us_=live_last_us_=0;}
+    else {live_w_=std::clamp(w,1,640);live_h_=std::clamp(h,1,360);live_period_us_=period_us;}
+    live_wanted_=on;
+}
+void Thumbnails::live_frame(const std::shared_ptr<DecodedUnit>& frame,uint64_t now) {
+    if(!live_wanted_.load(std::memory_order_relaxed) || frame->early)return;
+    std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
+    if(!lock || !live_wanted_ || live_pending_ || jobs_.size()>=12 || (live_last_us_ && now-live_last_us_<live_period_us_))return;
+    Job job;job.frame=frame;job.live=true;job.live_us=frame->dec_end_ts;job.width=live_w_;job.height=live_h_;
+    jobs_.push_front(std::move(job));live_pending_=true;live_last_us_=now;wake_.notify_one();
+}
+std::shared_ptr<const media::Thumbnail> Thumbnails::live(uint64_t* decoded_us) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(decoded_us)*decoded_us=live_decoded_us_;
+    return live_;
+}
 std::shared_ptr<const media::Thumbnail> Thumbnails::get(const std::string& name,int w,int h) {
     if(!dvr_lib::safe_name(name) || w<1 || h<1 || w>320 || h>180)return {};
     std::lock_guard<std::mutex> lock(mutex_);
@@ -98,6 +116,13 @@ std::shared_ptr<const media::Thumbnail> Thumbnails::get(const std::string& name,
     }
     cache_[key]={nullptr,++tick_};jobs_.push_back({name,key,w,h,{}});wake_.notify_one();return {};
 }
+void Thumbnails::drop() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::map<std::string,Entry>().swap(cache_);
+    // Loads only (a key, nothing captured): captures and arm checks stay.
+    jobs_.erase(std::remove_if(jobs_.begin(),jobs_.end(),[](const Job& j){return !j.key.empty() && !j.frame && !j.image && !j.check_generation;}),jobs_.end());
+}
+size_t Thumbnails::cached() const {std::lock_guard<std::mutex> lock(mutex_);return cache_.size();}
 void Thumbnails::run() {
     pthread_setname_np(pthread_self(),"dvr-thumbs");sched_param p{};pthread_setschedparam(pthread_self(),SCHED_OTHER,&p);
     for(;;) {
@@ -108,6 +133,13 @@ void Thumbnails::run() {
             const bool cached=bool(read(path(directory_,job.name),1,1));
             std::lock_guard<std::mutex> lock(mutex_);
             if(job.check_generation==generation_)wanted_=!cached;
+            continue;
+        }
+        if(job.live) {
+            // The live tile's picture: sampled, kept, never saved.
+            std::shared_ptr<const media::Thumbnail> image=sample(*job.frame,job.width,job.height);job.frame.reset();
+            std::lock_guard<std::mutex> lock(mutex_);live_pending_=false;
+            if(image && live_wanted_) {live_=std::move(image);live_decoded_us_=job.live_us;}
             continue;
         }
         if(job.frame) {
@@ -134,7 +166,7 @@ void Thumbnails::run() {
             auto image=read(file,job.width,job.height);
             std::lock_guard<std::mutex> lock(mutex_);auto it=cache_.find(job.key);if(it!=cache_.end())it->second.image=std::move(image);
         }
-        } catch(const std::exception& e) {job.frame.reset();std::lock_guard<std::mutex> lock(mutex_);capture_pending_=false;fprintf(stderr,"thumbnail: %s\n",e.what());}
+        } catch(const std::exception& e) {job.frame.reset();std::lock_guard<std::mutex> lock(mutex_);if(job.live)live_pending_=false;else capture_pending_=false;fprintf(stderr,"thumbnail: %s\n",e.what());}
     }
 }
 }

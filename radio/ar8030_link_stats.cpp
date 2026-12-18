@@ -218,7 +218,6 @@ void Ar8030Link::publish_link_stats() {
     // The video link's own width, where the events have said (ar_libre).
     if (video_bw_idx_.load() >= 0) st.bw_step = video_bw_idx_.load();
     st.frame_us = (float)frame_clock_.local_period();
-    st.frame_mode_asked = air_ver_seen_ && !air_kestrel_ ? 0 : frame_mode.load();   // stock air: standard
 
     last_link_kbps = st.rx_data_rate_kbps;   // for the periodic stat line
     last_bw_idx    = st.bw_step;           // live RF bandwidth gear
@@ -318,9 +317,6 @@ void Ar8030Link::start_stats() {
     link_state_.store(-1);
     frame_clock_.set_linked(false);
     stats_thread = std::thread(&Ar8030Link::stats_run, this);
-    // Native SDIO does not yet expose a validated frame-clock calibration.
-    // Avoid the USB register-sampling loop on this transport.
-    if (native_sdio_) return;
     // Open8030 on our radio: its frame info (the air radio's clock from the
     // frame stamps). A radio that does not answer is asked again only every
     // 30 s, so the frame clock's steps keep their pace.
@@ -397,11 +393,16 @@ void Ar8030Link::stats_run() {
             // IDLE_2 is meant to show: the last reading, held.
             const unsigned events_before = link_events_.load();
             int ls = current_link_state();
-            if (ls >= 0 && link_events_.load() == events_before) {   // not overtaken
-                link_state_.store(ls);
-                frame_clock_.set_linked(ls == 2);
-                report_link_state(ls);
+            bool taken = false;
+            {
+                std::lock_guard<std::mutex> g(link_state_mtx_);   // see on_link_event()
+                if (ls >= 0 && link_events_.load() == events_before) {   // not overtaken
+                    link_state_.store(ls);
+                    frame_clock_.set_linked(ls == 2);
+                    taken = true;
+                }
             }
+            if (taken) report_link_state(ls);
         }
         // Every stats_period, or sooner - at most every 250 ms - after an MCS change.
         if (t >= next_stats || (stats_soon_.load() && t - last_stats >= 250)) {
@@ -427,7 +428,7 @@ void Ar8030Link::stats_run() {
         send_caps();                     // when due: after a link-up or a menu change
         // Once a second. It was on the video thread, which then waited for the
         // radio's answer - a lost one held the next picture for a second.
-        if (!native_sdio_) poll_ap_time();
+        poll_ap_time();
         poll_resends();
         lk.lock();
         stats_cv.wait_for(lk, std::chrono::milliseconds(35), [this] { return stats_stop; });
@@ -524,8 +525,9 @@ uint32_t Ar8030Link::air_delay_for(uint64_t recv_us) {
 
 // One slice's header (hdr[0] = the 0x80 byte), from a kestrel-air that sent
 // feature bit 1: bytes 35..41 are the air side's own times, 10 us units, LE.
-void Ar8030Link::note_air_latency(const uint8_t *hdr) {
+void Ar8030Link::note_air_latency(const uint8_t *hdr, bool new_pic) {
     auto u16 = [&](int o) { return (uint32_t)(hdr[o] | (hdr[o + 1] << 8)) * 10u; };
+    if (new_pic) pic_hdr_enc_us_ = u16(35);
     lat_enc_.push_back(u16(35));
     lat_queue_.push_back(u16(37));
     lat_write_.push_back(u16(39));

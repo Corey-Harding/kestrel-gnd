@@ -16,6 +16,12 @@ the existing recording action, and a short Bind press requests pairing when
 a live radio is running.
 Generic evdev and the control socket remain available.
 
+## Panel backlight (VR04 HD)
+
+The VR04 HD's backlight is fpvOS's: its launcher writes
+`KESTREL_NATIVE_BRIGHTNESS` (5 of 10) and unblanks `bl_power` before Kestrel
+starts. Kestrel leaves it there; the menu has no Brightness row on any receiver.
+
 For offline UI bring-up, use `--no-radio --show-menu` and the packaged assets.
 Offline mode opens the decoder only when local playback is requested, so
 menus can run without decoder firmware. Live-radio mode retains its existing

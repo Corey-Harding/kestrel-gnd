@@ -82,15 +82,21 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
     private:
         bool native_sdio_;
         std::string pairing_file_;
-        // Every air unit this receiver was paired with (radio/native_pairing.hpp),
-        // the last linked first; the radio is pointed at one at a time. A
-        // --peer for the session is the only one and is not saved.
+        // Every air unit this receiver was paired with (radio/native_pairing.hpp):
+        // a native receiver's own list, the last linked first; the VRX Pro's,
+        // stock's, read at each connect. The first is named, all are
+        // candidates; turns only on a radio that refuses them. A --peer for
+        // the session is the only one and is not saved.
         radio::Peers peers_;
         size_t peer_idx_ = 0;
         bool session_peer_ = false;
         uint64_t peer_try_ms_ = 0;   // when the current one was set without a link since (0: linked)
+        uint64_t ap_named_ms_ = 0;   // the AP last set without a link since (radio::kApRenameMs)
+        size_t peer_step_ = 0;       // the search's step since the link went (radio::search_peer)
         const radio::Peer* peer() const { return peers_.empty() ? nullptr : &peers_[peer_idx_ % peers_.size()]; }
         void remember_peer(const uint8_t mac[4]);   // to the front, saved
+        void load_stock_peers(unsigned first, int index);   // the VRX Pro's: stock's list
+        void drop_unit_power();   // a queued power, the unit before's
         void try_next_peer(uint64_t now, int link_state);
         radio::Model& model_;            // what it learns goes to its model, which takes its commands
         Settings& settings_;             // the settings file: each air unit's own, the last peer
@@ -206,6 +212,8 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
         int air_floor_us;       // fastest capture -> first slice (air_floor_ms), see air_delay_for
         std::atomic<bool> tx_power_auto{false};   // the radio thread's, read by the stats thread
         void apply_tx_power(int mw); // PA output; stock uses 24
+        // Our radio's own power by the level: its board's (gnd::uplink_dbm).
+        const gnd::UplinkLevels uplink_;
         bool skip_handshake;
         // Air-unit standby / low RF power: -1 leaves it alone, 0/1 is pushed
         // once after every handshake. Re-sending matters because our
@@ -382,6 +390,15 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
         // handshake has to ride a link that is actually up: sent before the
         // radios have associated it goes into the air and nothing answers.
         int      last_link_state = -1;
+        // The last handshake's first frame sent with the link up (-1: none),
+        // and whether connect_bb()'s went over the link the run loop is about
+        // to see come up - with the link-event count at its end.
+        int      hs_linked_from_ = -1;
+        unsigned hs_linked_events_ = 0;     // link_events_ as hs_linked_from_'s frame went
+        bool     hs_moved_ = false;         // the last full handshake ended with AUTO's move
+        bool     connect_hs_on_link_ = false;
+        int      connect_hs_from_ = -1;     // hs_linked_from_ of connect_bb()'s handshake
+        unsigned connect_hs_events_ = 0;
         uint64_t retune_down_ms_ = 0;          // the link dropped right after a bandwidth change (0: no)
         uint64_t link_lost_ms_ = 0;            // a link went down and has not come back (0: none)
         bool     lost_reopened_ = false;       // reopened for that loss: not again until a link
@@ -442,6 +459,7 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
         void stats_run();
         std::atomic<int> link_state_{-1};          // newest: poll or event
         std::atomic<unsigned> link_events_{0};     // link-state events so far
+        std::mutex link_state_mtx_;   // an event's state against the stats poll's (on_link_event)
         std::atomic<uint64_t> bw_change_ms_{0};    // the last bandwidth-change event (12)
         std::atomic<uint64_t> frame_mode_due_ms_{0}; // a link came up: frame mode 2 owed from then (0: none)
         // The video link's bandwidth gear (bb_bandwidth_e), -1 = no link. From
@@ -533,7 +551,7 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
         std::vector<uint32_t> lat_enc_, lat_queue_, lat_write_;
         unsigned lat_depth_max_ = 0;
         uint64_t lat_log_ms_ = 0;
-        void note_air_latency(const uint8_t *hdr);
+        void note_air_latency(const uint8_t *hdr, bool new_pic);
         // The radio's AP clock (BB_GET_AP_TIME, ms), which the air unit also
         // stamps into bytes 26..29 of each header: our now_us() minus the AP
         // clock, in us, refreshed once a second. With it each picture's
@@ -568,12 +586,18 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
         static constexpr uint16_t kAirSaidSensorTiming = 0x400;
         // Atomic: reset with the info by the link-down event too (ar_libre's thread).
         std::atomic<uint16_t> air_info_feat_{0};   // those bits, from its info (reset with the info)
+        // Its info says camlock=F (DISPLAY > Refresh Sync LEAD, sky 0x46): a
+        // flag of its own, the sixteen feature bits being taken.
+        std::atomic<bool> air_camlock_{false};
         std::atomic<bool> air_info_seen_{false};   // its info has come since the link came up
         uint16_t air_cam_ = air::kCamAll;           // its info's cam= (UnitState::cam_settings)
         // Its info's modes= (UnitState::modes_said, video_modes): whether it
         // lists the modes it runs, and those of sky::kFpvModes it lists.
         std::atomic<bool> air_modes_said_{false};
         std::atomic<uint32_t> air_modes_{0};
+        // Its info's fov= (UnitState::mode_fov), as last said; link thread only.
+        uint8_t air_fov_[32] = {};
+        bool air_fov_said_ = false;
         // The mode stored for this air unit, if it lacks it: the default asked
         // for, or where its info lists its modes, one of them
         // (sky::fallback_mode_index). Bits said in the info only once it has come.
@@ -599,6 +623,7 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
         uint64_t air_known_ms_ = 0;          // the last picture with an air figure
         bool     fc_verified_ = false;       // the frame clock's count checked by the slices since it was made
         uint32_t pic_enc_us_ = 0;        // and capture -> its first slice out of the encoder
+        uint32_t pic_hdr_enc_us_ = 0;    // ... as its first slice's header says it (kestrel-air's; 0: not said)
         uint32_t hdr_height_ = 0, hdr_fps_ = 0;     // the picture size and rate the header says
         // The sensor's readout as the air unit says it (its info, "readout",
         // us; kestrel-air from 2026-10-12): used instead of the learned one,
@@ -661,7 +686,23 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
         void configure_link();      // candidates + freq + bandwidth
         // Start-streaming frames -> air unit. link_up: a new link (not a
         // re-send after silent video), which is when AUTO picks its channel.
-        void send_air_handshake(bool link_up = false);
+        void send_air_handshake(bool link_up = false, int only_first = -1);
+        // The handshake's pauses: the video read meanwhile when the run loop
+        // sends it (hs_pump_), else a sleep.
+        void hs_pause(int ms);
+        // Strips asked at the handshake's start, and again when the air unit
+        // announces itself during it (the first may go before it listens).
+        void hs_ask_strips(int n, const char *when);
+        int hs_strips_n_ = 0;
+        bool hs_pump_ = false;           // the run loop's handshake: read video in its pauses
+        bool hs_busy_ = false;           // a handshake is going out: a keyframe ask takes its own seq
+        bool hs_idr_due_ = false;        // a keyframe ask held until the handshake ends (not kestrel-air)
+        bool hs_ka_known_ = false;       // this handshake's unit is known to run kestrel-air
+        uint8_t hs_idr_n_ = 0;
+        std::vector<uint8_t> hs_buf_;
+        // Open8030: every paired unit as a candidate, admitted whichever answers.
+        void push_candidates(const char *why);
+        int cand_rc_ = 1;                // the last BB_SET_CANDIDATES's answer (1: not sent)
         void apply_video_mode();    // --ar8030-mode -> SET_CHN_RES
         void probe_video_modes();   // ask the camera which modes it accepts
         void probe_rf_ioctls();     // which BB_SET_* the local radio accepts
@@ -725,6 +766,12 @@ class Ar8030Link : public radio::Link, private radio::VideoOut::Source {
         SkyAckWait sky_ack_;
         bool remode_after_angle_ = false;   // the RX thread's: Rotate taken, the mode to send again
         std::deque<std::pair<int,int>> settings_q_;   // parked settings not sent yet, in order
+        // DISPLAY > Refresh Sync LEAD (base/camera_lead.hpp): the display's
+        // request as last queued for the air unit, and whether its camera was
+        // last told to hold (for the log: the grid itself moves all the time).
+        uint32_t lead_seq_ = 0;
+        bool lead_on_said_ = false;
+        void queue_camera_lead();
         void sky_ack_done(int status);
         unsigned rf_caps = 0;
         bool ranging_ok = false;

@@ -1,0 +1,145 @@
+# Where the VRX Pro's HUD (GLES) and the AR9311s' (LVGL) may differ in the UI
+# simulator's scenes (tools/ui_sim.sh --check), each for a reason. Anything
+# else that differs fails the check.
+#
+#   SCENES  RES  WHERE  REASON
+#
+# SCENES and RES are globs (scene names as in ui/sim_scenes.cpp, without
+# sim_; RES 1080, 720 or *). WHERE is x0,y0,x1,y1 in fractions of the screen
+# (one line covers both sizes), and a difference is excused when its box lies
+# inside; or "all". REASON is why it is right that they differ - a mismatch
+# waiting for a fix is not a reason, fix it instead. A reason containing
+# "alpha 0" excuses the VRX Pro's alpha-0 colour; one containing "missing" a
+# missing picture.
+
+# DISPLAY: the rows below Refresh Sync. The AR9311s' decoder takes whole
+# pictures only, so Frame Mode is a fixed reading there (FULL DECODE) where
+# the VRX Pro offers three; and their lock trims the screen's pixel clock,
+# which has no Sync Margin to set, so the VRX Pro has a row more.
+*_display*      *  0,0.565,0.34,0.68   AR9311: Frame Mode a fixed FULL DECODE (whole pictures only), and no Sync Margin (the lock trims the pixel clock)
+row_display_0[89] *  0,0.88,0.34,1      AR9311: Frame Mode a fixed FULL DECODE (whole pictures only), and no Sync Margin (the lock trims the pixel clock)
+# DISPLAY > Screen Mode: on the AR9311s a mode, never Auto (app/ascent_main.cpp: sync facts has_auto false).
+*_display*      *  0.25,0.48,0.34,0.525  AR9311: Screen Mode is a mode, never Auto
+# DISPLAY > Background Video: the AR9311s have no video to put behind the idle screen.
+*_display*      *  0,0.205,0.34,0.245  AR9311: no video behind the idle screen, Background Video a fixed OFF
+row_display_01  *  0,0.88,0.34,1       AR9311: no video behind the idle screen, Background Video a fixed OFF
+# DVR: the AR9311s start recordings and open the gallery from the menu, and
+# format the whole card; the VRX Pro formats only its recordings partition
+# (ui/menu_rows_tests.cpp: DVR on each).
+*_dvr*          *  0,0.19,0.34,0.48    AR9311: Recording and Gallery rows, Format SD Card (the whole card) where the VRX Pro formats its DVR partition
+row_dvr_*       *  0,0.88,0.34,1       AR9311: Recording and Gallery rows, Format SD Card (the whole card) where the VRX Pro formats its DVR partition
+# The cursor walks those two rows more: from row 4 it stands on another row
+# (row 4's help, rows 5 and 7's list where it scrolled to).
+row_dvr_04      *  0,0.85,0.34,1       AR9311: Recording and Gallery rows - the cursor's step lands on another row
+row_dvr_0[57]   *  0,0.1,0.34,0.43     AR9311: Recording and Gallery rows - the cursor's step lands on another row
+# DISPLAY's last step: the VRX Pro on Frame Mode, the AR9311s (no Sync Margin)
+# back round on Theme.
+row_display_09  *  0,0.13,0.34,0.25    AR9311: no Sync Margin row - the cursor's last step wraps round to Theme
+# SYSTEM > Decoder: each receiver names its own (the VRX Pro sim has none to name).
+*_system*       *  0.25,0.62,0.34,0.655 a different hardware decoder on each receiver
+# battery_dip's SAG track once the pack has recovered: the sag is the cell
+# under its own 10 s average (ui/hud_battery.hpp: CellSag), and that average
+# carries the scenes before, which take their own time in each sim (the VRX
+# Pro's in real time, the AR9311's in 40 ms steps) - at 3.2 s it sits on a
+# block's edge, a block either way.
+battery_dip_t3200 * 0.045,0.835,0.15,0.875 the SAG average carries the scenes before, which last differently in the two sims
+*_radio*        *  0.66,0.39,1,0.475   AR9311: Max Bandwidth and VRX Radio Firmware greyed on STOCK - its radio (native SDIO) is never restarted from the app, the VRX Pro's restarts with them
+# ... and their help says why, where the VRX Pro's says what Enter does.
+row_radio_0[56] *  0.66,0.83,1,0.98    AR9311: Max Bandwidth and VRX Radio Firmware greyed on STOCK (native SDIO), their help saying why where the VRX Pro's says what Enter does
+# SYSTEM > Area: the VRX Pro's web page sets the region too (menu caps web_region).
+row_system_04   *  0,0.84,0.34,0.98    AR9311: no web page to set the region from, so Area's help has no line for it
+# SYSTEM > WiFi AP (the row the tab opens on): the AR9311s have no access point, and their help says so.
+menu_system     *  0,0.9,0.34,0.98     AR9311: no WiFi access point (WiFi AP a fixed N/A), its help saying so
+row_system_09   *  0,0.9,0.34,0.98     AR9311: no WiFi access point (WiFi AP a fixed N/A), its help saying so
+# ARENA's latency rows: the receivers measure it differently. The VRX Pro
+# keeps a MAX, its stages ([air, dec, disp]) and a bar in four stages; the
+# AR9311 measures capture to scan-out whole (ui/hud_data.cpp arena_panels):
+# no MAX, no stages, the bar one colour; and with no picture it says "--"
+# where the VRX Pro says "(gnd): 0.0ms | MAX: 0.0ms".
+arena*  *  0,0.82,0.27,1  ARENA latency: the VRX Pro keeps a MAX, its stages and a four-stage bar; the AR9311 measures to scan-out whole, with none of them
+# 200 ms into the zoom to the live picture (ui/video_reveal.hpp, the same on
+# both): the VRX Pro sim draws in real time on llvmpipe, and its slow frames
+# land the zoom's start anywhere in a frame or more, so these shots catch the
+# two at different points of it. Kept in the sheet to look at.
+link_up_t6200    *  0,0,1,1  Simulator: the VRX Pro sim's real-time frames land a mid-zoom shot at a random point of the zoom
+link_drop_t7200  *  0,0,1,1  Simulator: the VRX Pro sim's real-time frames land a mid-zoom shot at a random point of the zoom
+# The picker coming (its blades' lift) and going after BACK (its names
+# fading with the canopy's wake, canopy::kWakeTau on both): mid-animation,
+# the VRX Pro sim's real-time frames land at another point of it. Kept in the
+# sheet to look at: the names fade seen through, never black.
+menu_pick_close_t*  *  0,0,1,1  Simulator: the VRX Pro sim's real-time frames land a mid-fade shot at a random point of the picker's fade
+# Mid arm wipe (ui/canopy.hpp kArmWipeUs, 0.9 s, the same on both): the VRX
+# Pro sim draws in real time on llvmpipe, and its slow frames put the front a
+# frame or more off the AR9311's 40 ms frames, so the rails split at
+# different points. Only the rails' runs here, clear of the detail row's
+# icons. Kept in the sheet to look at.
+arm_disarm_t[014]*     *  0.04,0.69,0.22,0.76  Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+arm_disarm_t[014]*     *  0.06,0.92,0.22,0.97  Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+arm_disarm_t[014]*     *  0.78,0.69,0.97,0.76  Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+arm_disarm_t[014]*     *  0.78,0.92,0.95,0.97  Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+recording_start_t0800  *  0.04,0.69,0.22,0.76  Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+recording_start_t0800  *  0.06,0.92,0.22,0.97  Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+recording_start_t0800  *  0.78,0.69,0.97,0.76  Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+recording_start_t0800  *  0.78,0.92,0.95,0.97  Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+# The scene before it is armed: the disarm wipe from letting the arm state go
+# (ui/sim_scenes.hpp) still runs 0.6 s in, its front at the screen's edges.
+latency_spike_t0600    *  0,0.69,0.22,0.76     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+latency_spike_t0600    *  0,0.95,0.22,0.99     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+latency_spike_t0600    *  0.78,0.69,1,0.76     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+latency_spike_t0600    *  0.78,0.92,1,0.99     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+# And the armed scenes after it, and the start of arm_disarm (disarmed
+# after an armed scene), likewise mid-wipe.
+signal_fade_t0600      *  0,0.69,0.22,0.76     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+signal_fade_t0600      *  0,0.92,0.22,0.99     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+signal_fade_t0600      *  0.78,0.69,1,0.76     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+signal_fade_t0600      *  0.78,0.92,1,0.99     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+battery_dip_t0600      *  0,0.69,0.22,0.76     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+battery_dip_t0600      *  0,0.92,0.22,0.99     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+battery_dip_t0600      *  0.78,0.69,1,0.76     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+battery_dip_t0600      *  0.78,0.92,1,0.99     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+arm_disarm_t0300       *  0,0.69,0.22,0.76     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+arm_disarm_t0300       *  0,0.92,0.22,0.99     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+arm_disarm_t0300       *  0.78,0.69,1,0.76     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+arm_disarm_t0300       *  0.78,0.92,1,0.99     Simulator: the VRX Pro sim's real-time frames land a mid-wipe shot at a random point of the arm wipe
+
+# 3.0 s, exactly 2 s after the link's last flight data: the AR9311 sim is
+# stale there to the microsecond (the left panel at 0.75), while the VRX Pro
+# sim freezes the telemetry at the wall-clock moment its loss step ran, so
+# its shot lands either side of the stale step; and the screen edge's red
+# pulse (ui/canopy.hpp edge_fade) is caught at a random point of the pulse.
+link_drop_t3000  *  0,0.76,0.23,0.92  Simulator: the VRX Pro sim's real-time shot lands either side of the 2 s stale step (the left panel's 0.75)
+link_drop_t3000  *  0.3,0.97,0.8,1    Simulator: the VRX Pro sim's real-time shot lands at a random point of the screen edge's red pulse
+
+# AIR UNIT > SERIAL: the rates and Receiving follow each sim's clock - the
+# VRX Pro sim's real time (llvmpipe frames), the AR9311's 40 ms steps - so a
+# second's count and a frame's freshness land apart.
+row_serial_*    *  0.93,0.2,1,0.29    Simulator: SERIAL's rates and Receiving follow each sim's own clock (real time on the VRX Pro sim)
+# ALERTS help lines that fit to within 0.1 px: 608.85 px of words in 608.8 px
+# (the font's 40 px advances, scaled) - the VRX Pro's hinted widths land a
+# hair over, the AR9311's 1/64 px advances a hair under, so the last word
+# ("a", "and") breaks on one only.
+*_alerts*       1080  0,0.88,0.34,0.97  a line that fits to within 0.1 px: each engine's font measures the last fraction differently
+# The tab names' I at 1080p: one column of the stem, the AR9311's native
+# glyph against the VRX Pro's 40 px texture scaled.
+*_radio*        1080  0.73,0.105,0.745,0.14 a glyph's stem edge: the AR9311's native glyph against the VRX Pro's scaled 40 px texture
+
+# The SAG track: its 10 s average (ui/hud_battery.hpp) carries the scenes
+# before, run on each sim's own frame clock.
+theme_1          *  0.06,0.79,0.18,0.88  the SAG average carries the scenes before, which last differently in the two sims
+battery_warning  *  0.2,0.8,0.27,0.85    the SAG average carries the scenes before, which last differently in the two sims
+vtx_camera_off_* *  0.12,0.8,0.18,0.84   the SAG average carries the scenes before, which last differently in the two sims
+# The red edge's pulse (ui/canopy.hpp edge_fade) at a random point, as above.
+arena_full_lost  *  0.3,0.97,0.8,1       Simulator: the VRX Pro sim's real-time shot lands at a random point of the screen edge's red pulse
+vtx_camera_off_* *  0.3,0.97,0.8,1       Simulator: the VRX Pro sim's real-time shot lands at a random point of the screen edge's red pulse
+# Scenes with no picture since their start, which each sim seeds from what it
+# has: the VRX Pro sim's radio reports the scene's own range throughout, the AR9311 sim holds only what a link gave it (LinkDetails::
+# Held, the arena reading), and its earlier scenes' temperature.
+link_lost        *  0.76,0.81,0.9,0.87   Simulator: lost from its start - the VRX Pro sim's radio reports the scene's range, the AR9311 holds none
+link_up_t5800    *  0.8,0.85,0.96,0.95   Simulator: no air unit yet - the AR9311 sim holds the earlier scenes' air unit temperature, the VRX Pro sim does not
+# The VRX Pro measures its frame rate each second (display/renderer.cpp), as
+# the AR9311 keeps it a second; its sim sets 0 the moment the picture stops.
+link_drop_t1400  *  0.82,0.88,0.96,0.95  Simulator: the VRX Pro sim's frame rate drops to 0 at once, the real one after its second's measure
+# 0.4 s after the loss is the very moment the VIDEO warning turns red (400 ms
+# without a picture, ui/link_warning.hpp): the VRX Pro sim's real-time shot
+# lands either side of it.
+link_drop_t1400  *  0.76,0.8,0.99,0.88   Simulator: the shot is at the 400 ms edge where VIDEO turns red - the VRX Pro sim's real time lands either side

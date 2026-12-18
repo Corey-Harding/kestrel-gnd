@@ -2,8 +2,11 @@
 // (the Frame) for the screens to draw from: the GL and the matrices, the
 // snapshot under osd_mutex, the video's state, the panels' matrices, the
 // link as measured.
+#include "ui/preferences.hpp"
 #include "hud/osd_detail.hpp"
 #include "system/gnd/link_range.hpp"
+#include "ui/right_panel_text.hpp"
+#include "ui/canopy.hpp"
 
 void OSD::render_frame() {
     if (!layer_ready_) return;
@@ -27,6 +30,7 @@ void OSD::render_frame() {
     draw_tricks(f);
     draw_link_edge(f);
     draw_menu(f);
+    draw_prompt(f.screen_w, f.screen_h);
     if (gallery_capture_) gallery_capture_frame(f.screen_w, f.screen_h);   // before the swap
     present_frame();
 }
@@ -113,13 +117,13 @@ bool OSD::frame_begin(Frame& f) {
     // springing them about on whatever stale reading survived) reads as a
     // stuck HUD - so centre them and leave them still. hud_connected_ is a
     // frame behind here, which is not visible.
-    msp_osd.set_motion_wanted(hud_reactivity > 0 && hud_connected_);
-    if (hud_reactivity > 0 && hud_connected_) {
+    msp_osd.set_motion_wanted(prefs_.dynamic > 0 && hud_connected_);
+    if (prefs_.dynamic > 0 && hud_connected_) {
         // 1=SMALL 2=MEDIUM 3=EXTREME. MEDIUM is 1.0 - the amount tuned
         // against a real craft, so the other two hang off it.
         static const float kReactScale[4] = { 0.0f, 0.5f, 1.0f, 3.0f };
         bool moving = false;
-        msp_osd.get_hud_offset(hud_dx, hud_dy, hud_bank, kReactScale[hud_reactivity], moving);
+        msp_osd.get_hud_offset(hud_dx, hud_dy, hud_bank, kReactScale[std::clamp(prefs_.dynamic, 0, 3)], moving);
         // Still settling: keep frames coming until it is at rest.
         if (moving) signal_render(prof::kWakeAnim);
     } else {
@@ -160,6 +164,19 @@ bool OSD::frame_begin(Frame& f) {
 // does not run under it, so with these there a trial outlived its 10 or 15 s
 // for as long as the gallery stayed open.
 void OSD::frame_timers() {
+    // A layout from the fpvOS configurator: the canopy's spots, taken at once.
+    if (configurator_ && configurator_->poll(get_time_us())) {
+        try {
+            const canopy::Layout layout = kestrel_ui::load_preferences(settings_, hud_defaults()).canopy_layout;
+            pthread_mutex_lock(&osd_mutex);
+            prefs_.canopy_layout = layout;
+            pthread_mutex_unlock(&osd_mutex);
+        } catch (const std::exception& e) {
+            fprintf(stderr, "configurator: %s\n", e.what());
+        }
+        configurator_->publish(prefs_);
+        signal_render(prof::kWakeOther);
+    }
     const int arm = msp_osd.get_telem().arm;   // its own lock, before ours
     pthread_mutex_lock(&osd_mutex);
     // Armed: the menu gets out of the way, wherever it is - a blade picked,
@@ -169,7 +186,14 @@ void OSD::frame_timers() {
     // arming is a change from disarmed: not the first word after a start (a
     // trial's restart with the craft armed on the bench would keep a mode
     // nobody has seen), nor one after the FC went quiet (-1) while armed.
-    if (arm == 1 && arm_seen_ == 0 && menu_open) {
+    if (arm == 1 && arm_seen_ == 0 && (menu_open || cal_run_ || cal_intro_ || !cal_result_.empty() || screen_confirm_)) {
+        if (cal_run_) {
+            printf("calibrate: stopped - armed\n");
+            end_calibration(false);
+        }
+        cal_intro_ = false;
+        cal_result_ = {};
+        cal_menu_was_open_ = false;
         if (screen_confirm_) {
             screen_confirm_ = false;
             settings_.set(display::setting::screen_mode(screen_id_),
@@ -179,54 +203,53 @@ void OSD::frame_timers() {
         }
         menu_open = false;
         menu_scan_open = false;
+        achan_open_ = false;
         lib_open_ = false;
         ui_stage_ = 0;
         menu_focus = 0;
         printf("menu: closed - armed\n");
         render_requested = true;
     }
+    // DVR > Record on Arm (ui/record_on_arm.hpp, the AR9311s' too). The
+    // recorder opens and closes files, and the beeper is the front panel's,
+    // so its thread carries the ask out as it does REC (app/input.cpp).
+    {
+        DvrRecorder& r = DvrRecorder::instance();
+        const std::string open = r.current_file();
+        const auto act = rec_on_arm_.update(get_time_us() / 1000, arm, prefs_.rec_on_arm, r.is_recording(), open);
+        if (act == kestrel_ui::RecordOnArm::Action::Start) {
+            printf("dvr: armed - recording\n");
+            rec_ask_ = 1; rec_ask_file_.clear();
+        } else if (act == kestrel_ui::RecordOnArm::Action::Stop) {
+            printf("dvr: disarmed 3 s - recording %s stopped\n", open.c_str());
+            rec_ask_ = 2; rec_ask_file_ = open;
+        }
+    }
     if (arm >= 0) arm_seen_ = arm;
     // SYSTEM > Time Zone, picked in the menu or from a phone: its TZ goes into
     // force here, on the thread that draws the clock (setenv() must not race
-    // the time functions), and the menu's mirror follows a change made elsewhere.
+    // the time functions).
     zones::apply_pending_tz();
-    if (zones::generation() != menu_zone_gen_) {
-        menu_zone_gen_ = zones::generation();
-        if (menu_zone_ != zones::selected()) {
-            menu_zone_ = zones::selected();
-            menu_opt_tab_ = -1;
-            // A zone picked elsewhere (the web page) can take the Timezone row
-            // away from under the selection.
-            if (menu_open && menu_tab == kTabSystem) {
-                const int n = (int)menu_items(kTabSystem).size();
-                if (menu_index >= n) {
-                    menu_index = n - 1;
-                    if (menu_focus == 2) menu_focus = 1;
-                }
-            }
-            if (menu_open) menu_refresh_options();
-        }
-    }
     // Refresh Sync on trial that nobody kept: back to the kept value.
     if (sync_confirm_ && sync_confirm_left_s() <= 0) {
         sync_confirm_ = false;
         printf("menu: refresh sync %s not kept - back to %s\n", refresh_sync_label(refresh_sync().mode),
                refresh_sync_label(sync_confirm_prev_));
-        menu_refresh_sync = sync_confirm_prev_;
         if (dev) {
             dev->set_sync_mode(sync_confirm_prev_);
             dev->refollow();
         }
-        // Back to OFF takes the Sync Margin row away, maybe from under the selection.
-        if (menu_open && menu_tab == 3) {
-            const int n = (int)menu_items(3).size();
-            if (menu_index >= n) {
-                menu_index = n - 1;
-                if (menu_focus == 2) menu_focus = 1;
-            }
-        }
-        if (menu_open) menu_refresh_options();   // the list's position too, not just the row's label
         render_requested = true;
+    }
+    calibration_tick();
+    startup_cal_offer(arm);
+    // The trials' countdowns on their panel.
+    if (screen_confirm_ || sync_confirm_) {
+        const int left = screen_confirm_ ? screen_confirm_left_s() : sync_confirm_left_s();
+        if (left != cal_left_said_) {
+            cal_left_said_ = left;
+            render_requested = true;
+        }
     }
     // A screen mode on trial that nobody kept: back to the screen's kept mode.
     if (screen_confirm_ && screen_confirm_left_s() <= 0) {
@@ -332,47 +355,18 @@ void OSD::frame_take(Frame& f) {
             settings_.set(hud::setting::imu_cam_tilt_deg, tilt_deg);
             printf("hud: camera tilt %d deg, taken at arming, saved\n", tilt_deg);
         }
-        int best;
-        if (motion::Tricks::get().take_best_to_save(&best)) {
-            settings_.set(hud::setting::trick_best, best);
-            printf("hud: trick score %d, the best flight yet, saved\n", best);
-        }
-        if (const unsigned changed = motion::Tricks::get().take_move_stats_to_save()) {
-            const std::vector<motion::TrickMove>& moves = motion::trick_moves();
-            for (size_t i = 0; i < moves.size(); i++) {
-                if (!(changed & (1u << i))) continue;
-                const motion::Tricks::MoveStat st = motion::Tricks::get().move_stat((int)i);
-                settings_.set(hud::setting::trick_landed(moves[i].id), st.landed);
-                settings_.set(hud::setting::trick_turns(moves[i].id), st.turns);
-            }
-        }
+        kestrel_ui::trick_score::save(settings_);   // a new best, the tricks' records
     }
     if (menu_open_at_start) {
+        // Straight onto the goggle's blade, unfolded, on SYSTEM.
         menu_open = true;
         menu_open_at_start = false;
-        if (screen_confirm_) {           // straight onto the question
-            menu_first_open_ = false;
-            menu_tab = 3;
-            menu_index = kDispScreenMode;
-            menu_focus = 1;
-        }
-        if (menu_first_open_) {          // --menu with no tab named
-            menu_first_open_ = false;
-            menu_tab = kTabSystem;
-            menu_index = 0;
-            menu_focus = 0;
-        }
-        // Straight onto the goggle's blade, unfolded: on DISPLAY for the
-        // screen mode's question, else on SYSTEM.
+        menu_tab = kTabSystem;
+        menu_index = 0;
         ui_side_ = 0;
-        if (!screen_confirm_) menu_tab = kTabSystem;
         ui_side_tab_[0] = menu_tab;
         ui_stage_ = 1;
-        if (menu_focus == 0) menu_focus = 1;
-        // --menu opens without a keypress, so nothing has worked out the value
-        // column yet. Safe to do from here: this runs under the same lock the
-        // key handler takes, so no press can be halfway through a row.
-        menu_refresh_options();
+        menu_focus = 1;
     }
     if (menu_open && screen_modes_stale_) refill_screen_modes();
     // The canopy's motion (ui_* in osd.hpp), eased the way the gallery's zoom
@@ -390,12 +384,12 @@ void OSD::frame_take(Frame& f) {
             if (std::fabs(target - v) < 0.002f) v = target;
             if (v != target) menu_moving = true;
         };
-        const bool band = menu_open && menu_scan_open;
+        const bool band = menu_open && (menu_scan_open || achan_open_);   // HD's page or the analog one
         const bool lib = menu_open && lib_open_;
-        follow(ui_wake_, menu_open ? 1.0f : 0.0f, 0.09f);
+        follow(ui_wake_, menu_open ? 1.0f : 0.0f, canopy::kWakeTau);
         for (int i = 0; i < 2; i++) {
             const bool picking = menu_open && ui_stage_ == 0;
-            follow(ui_lift_[i], picking ? (ui_side_ == i ? 1.0f : -0.6f) : 0.0f, 0.08f);
+            follow(ui_lift_[i], canopy::pick_lift_target(picking, ui_side_ == i), canopy::kLiftTau);
             follow(ui_open_[i], (menu_open && ui_stage_ == 1 && ui_side_ == i && !(band && i == 1) && !lib) ? 1.0f : 0.0f, 0.09f);
         }
         follow(ui_band_, band ? 1.0f : 0.0f, 0.09f);
@@ -410,13 +404,13 @@ void OSD::frame_take(Frame& f) {
     // on `legacy_panels` while the shared measurements above them still run
     // - the canopy reads the same numbers. ARENA FULL adds the arena's
     // verbose rows; the canopy has no such level.
-    // The analog receiver has no air unit, telemetry or link figures to put
-    // on panels: no overlay over its picture (the menu still opens over it).
+    // ANALOG has no air unit, telemetry or link figures for these panels: its
+    // own HUD (HUD Style in ANALOG: draw_analog_hud, draw_analog_canopy).
     const bool analog_pic = analog_on();
-    hud_panels     = (hud_style != kHudOff) && !analog_pic;
-    canopy_on      = (hud_style == kHudCanopy) && !analog_pic;
-    legacy_panels  = (hud_style == kHudArena || hud_style == kHudArenaFull) && !analog_pic;
-    hud_verbose    = (hud_style == kHudArenaFull);
+    hud_panels     = (prefs_.hud != kHudOff) && !analog_pic;
+    canopy_on      = (prefs_.hud == kHudCanopy) && !analog_pic;
+    legacy_panels  = (prefs_.hud == kHudArena || prefs_.hud == kHudArenaFull) && !analog_pic;
+    hud_verbose    = (prefs_.hud == kHudArenaFull);
     legacy_verbose = hud_verbose;
     (void)hud_panels;
 
@@ -448,54 +442,25 @@ void OSD::frame_video(Frame& f) {
     bool restart_bg = false;
     {
         pthread_mutex_lock(&osd_mutex);
-        prev_vs = video_state_; // snapshot BEFORE any changes this frame
-        // BACKGROUND → TRANSITION → LIVE, and back to BACKGROUND only with
-        // DISPLAY > No Signal IDLE SCREEN (below): with LAST PICTURE the frozen
-        // last frame stays on disconnect, and the background video is not
-        // restarted after the first FPV lock.
-        // Advance transition.
-        if (video_state_ == VideoState::TRANSITION) {
-            if (TRANSITION_DURATION_US <= 0.0f) {
-                // Zero duration means the warp is switched off. Take the branch
-                // explicitly rather than dividing by it: on the frame where the
-                // keyframe lands the elapsed time is also 0, and 0/0 is a NaN
-                // that fails every comparison - which would park the state
-                // machine in TRANSITION for good.
-                trans_t = 1.0f;
-                video_state_ = VideoState::LIVE;
-            } else {
-                trans_t = (float)(now_us - transition_start_us_) / TRANSITION_DURATION_US;
-                if (trans_t >= 1.0f) {
-                    trans_t = 1.0f;
-                    video_state_ = VideoState::LIVE;
-                }
-            }
-        }
-        // DISPLAY > No Signal IDLE SCREEN: the picture gone for a while takes
-        // the HUD back to the idle screen (the background video again, if it
-        // is on), and the next keyframe brings it in by the warp - LAST
-        // PICTURE keeps the frozen last frame, as LIVE always did.
-        if (no_signal_.load(std::memory_order_relaxed) == base::kNoSignalIdle &&
-            video_state_ != VideoState::BACKGROUND) {
-            const uint64_t last = last_fpv_frame_us_;
-            if (last && now_us > last && now_us - last >= base::kNoSignalIdleAfterUs) {
-                video_state_ = VideoState::BACKGROUND;
-                reveal_wait_us_ = 0;
-                idle_return_ = true;
-                restart_bg = true;
-                printf("[OSD] no picture for %.1f s - back to the idle screen\n", (now_us - last) / 1e6);
-            }
+        prev_vs = reveal_.state(); // snapshot BEFORE any changes this frame
+        // BACKGROUND → TRANSITION → LIVE (ui/video_reveal.hpp), and back to
+        // BACKGROUND only with DISPLAY > No Signal IDLE SCREEN: with LAST
+        // PICTURE the frozen last frame stays on disconnect, and the background
+        // video is not restarted after the first FPV lock. The idle screen's
+        // return restarts the background video, and the next keyframe brings
+        // the picture in by the warp.
+        if (reveal_.tick(now_us, no_signal_.load(std::memory_order_relaxed) == base::kNoSignalIdle)) {
+            restart_bg = true;
+            printf("[OSD] no picture for %.1f s - back to the idle screen\n", (now_us - reveal_.last_picture_us()) / 1e6);
         }
         // ANALOG: the same from the receiver's lock - lost 1.5 s ago (it puts
         // nothing on screen from 1 s), not from the last picture.
-        if (analog_ready_screen(now_us) && video_state_ != VideoState::BACKGROUND) {
-            video_state_ = VideoState::BACKGROUND;
-            reveal_wait_us_ = 0;
-            idle_return_ = true;
+        if (analog_ready_screen(now_us) && reveal_.to_idle()) {
             restart_bg = true;
             printf("[OSD] analog: no picture - back to the idle screen\n");
         }
-        vs = video_state_;
+        trans_t = reveal_.progress(now_us);
+        vs = reveal_.state();
         pthread_mutex_unlock(&osd_mutex);
     }
     if (restart_bg && bg_video_enabled && bg_player_) bg_player_->start();   // (outside the mutex: start() blocks)
@@ -503,7 +468,7 @@ void OSD::frame_video(Frame& f) {
     // Stop bg video decode once warp-zoom completes (outside mutex — stop() blocks).
     // (Restarted only by No Signal IDLE SCREEN's return, above.)
     if (bg_video_enabled && bg_player_ &&
-        prev_vs == VideoState::TRANSITION && vs == VideoState::LIVE) {
+        prev_vs == VideoState::Transition && vs == VideoState::Live) {
         fprintf(stderr, "[BgVideo] FPV connected — stopping background decode\n");
         bg_player_->stop();
     }
@@ -515,7 +480,7 @@ void OSD::frame_video(Frame& f) {
     // it is fresh, not an age wrapped round to forever.
     {
         const uint64_t t = get_time_us(), last = last_fpv_frame_us_;
-        video_active = (vs == VideoState::LIVE) && (t <= last || t - last < 1500000ULL);
+        video_active = (vs == VideoState::Live) && (t <= last || t - last < 1500000ULL);
     }
 
     // Upload / import latest bg video frame while not fully live (video path only)
@@ -556,9 +521,9 @@ void OSD::frame_wings(Frame& f) {
         // sinks; a blade unfolding into its settings (or the right one into
         // the channel band, which takes the whole bottom) sinks out of the way
         // under them, since what unfolds is that blade.
-        const float lift_l = ui_lift_[0] * 0.06f * frustum_h -
+        const float lift_l = ui_lift_[0] * canopy::kLiftHalfHeights * frustum_h -
                              std::max(ui_open_[0], ui_band_) * 0.9f * frustum_h;
-        const float lift_r = ui_lift_[1] * 0.06f * frustum_h -
+        const float lift_r = ui_lift_[1] * canopy::kLiftHalfHeights * frustum_h -
                              std::max(ui_open_[1], ui_band_) * 0.9f * frustum_h;
         model_l[12] = hud_dx;
         model_l[13] = hud_dy + lift_l;
@@ -582,21 +547,12 @@ void OSD::measure_link(Frame& f) {
     auto& rung = f.rung;
     auto& snr_norm = f.snr_norm;
     auto& quality = f.quality;
-    // The recording, for the canopy's REC and the arena's.
-    if (DvrRecorder::instance().is_recording()) {
-        if (rec_started_us == 0) rec_started_us = get_time_us();
-        canopy.rec_active = menu_rec_mark != 0;   // DVR > REC Mark
-        canopy.rec_secs   = (unsigned)((get_time_us() - rec_started_us) / 1000000ULL);
-    } else {
-        rec_started_us = 0;
-        canopy.rec_failed[0] = '\0';
-        uint64_t at = 0;
-        const std::string why = DvrRecorder::instance().last_failure(&at);
-        if (!why.empty() && get_time_us() - at < 5000000ULL)
-            snprintf(canopy.rec_failed, sizeof(canopy.rec_failed), "%s", why.c_str());
-    }
+    // REC's clock starts with the recording (drawn on the canopy's ARM
+    // line, hud_canopy.cpp).
+    if (!DvrRecorder::instance().is_recording()) rec_started_us = 0;
+    // (ANALOG's HUDs read it too, where HD's canopy, which starts it, is not drawn.)
+    else if (analog_on() && !rec_started_us) rec_started_us = get_time_us();
     {
-        auto pwr_text = [&](char* out, size_t n) { air_pwr_text(link_copy, out, n); };
         // Debounce the badge: the baseband's status RPC blips for a poll or two
         // while the radio reconfigures an MCS change — flashing IDLE for that
         // sub-second reads as "link dropped" when nothing was lost. Only show
@@ -605,7 +561,7 @@ void OSD::measure_link(Frame& f) {
         uint64_t badge_now = get_time_ms();
         if (link_copy.state == 2) last_connected_ms = badge_now;
         connected = (last_connected_ms != 0 &&
-                          badge_now - last_connected_ms < 3000);
+                          badge_now - last_connected_ms < kestrel_ui::arena::kBadgeHoldUs / 1000);
         dim = connected ? 1.0f : 0.50f;
         // The bar is the MCS rung, not SNR. SNR is an input to link quality,
         // not a measure of it: the SNR a link needs rises with its MCS, so the
@@ -618,14 +574,11 @@ void OSD::measure_link(Frame& f) {
         // stock capture we replay installs (see kStockRfSetup) and what section
         // 24 found it accepts. Scaling by raw MCS/12 would make a downshift
         // 12->10 move the bar by 17%; over the rungs it is a clear seventh.
-        const int kMcsRungs = (int)(sizeof(kMcsLadder) / sizeof(kMcsLadder[0]));
-        rung = -1;
-        for (int i = 0; i < kMcsRungs; i++)
-            if (link_copy.rx_mcs_val >= kMcsLadder[i]) rung = i;   // nearest rung at or below
+        rung = kestrel_ui::arena::rung(link_copy.rx_mcs_val);   // nearest rung at or below
         // A working link never shows an empty bar: the lowest rung is 1/7, and
         // "no rung" (an MCS below the ladder, or none reported) is what reads
         // as empty.
-        snr_norm = (rung < 0) ? 0.0f : (float)(rung + 1) / (float)kMcsRungs;
+        snr_norm = kestrel_ui::arena::rung_level(rung);
         // The composite, drawn as a thin second strip inside the same gauge so
         // the two can be watched against each other in real time. The blocks
         // above are what the link IS doing; this is what it is ABOUT to do.
@@ -646,24 +599,13 @@ void OSD::measure_link(Frame& f) {
         // min() of the two: either one alone ruins the picture, and averaging
         // would let a fat SNR margin mask interference - the exact blind spot
         // raw SNR had.
-        quality = 0.0f;
-        if (rung >= 0) {
-            float margin_db     = link_copy.snr - kMcsDownDb[rung];
-            float margin_health = std::max(0.0f, std::min(1.0f, margin_db / 6.0f));
-            float ldpc_health   = 1.0f - std::max(0.0f, std::min(1.0f,
-                                        (link_copy.fec_error - 0.10f) / 0.40f));
-            quality = std::min(margin_health, ldpc_health);
-        }
         // Smoothed once, here, so the strip and the LINK figure below cannot
         // disagree - they are the same measurement shown two ways. Only while
         // connected: a dropped link would otherwise decay the average with
-        // readings that mean nothing.
-        static float quality_ewma = -1.0f;
-        if (connected) {
-            quality_ewma = (quality_ewma < 0.0f) ? quality
-                                                 : 0.9f * quality_ewma + 0.1f * quality;
-            quality = quality_ewma;
-        }
+        // readings that mean nothing. As every receiver has it (ui/arena.hpp).
+        static kestrel_ui::arena::QualityAverage quality_average;
+        quality = quality_average.update(connected,
+            kestrel_ui::arena::link_quality(rung, link_copy.snr, link_copy.fec_error));
         // Range left: what the link can still give up to hold on as the
         // signal fades - its levers and blocks in system/gnd/link_range.hpp,
         // which the native Ascent's canopy reads too.
@@ -673,21 +615,18 @@ void OSD::measure_link(Frame& f) {
         // Video link warning, for the screen-edge glow and the canopy's VIDEO
         // track, off the range left above (the track's own blocks, so the two
         // never disagree): amber at 5-7 of 12, red at 4 or fewer; or no
-        // frame for 400 ms on a link that was delivering them - frozen.
-        int warn = 0;
-        if (connected) {
-            warn = range.warning();
-            const uint64_t t = get_time_us(), last = last_fpv_frame_us_;
-            if (seen_this_link && t > last && t - last > 400000ULL)   // a newer stamp is no freeze
-                warn = 2;
-        }
+        // frame for 400 ms on a link that was delivering them - frozen. As
+        // every receiver judges it (ui/link_warning.hpp), with no hold here.
+        link_warning_.update(get_time_us(), connected, range.blocks < 0 ? -1 : range.warning(), seen_this_link, last_fpv_frame_us_, false);
+        const int warn = link_warning_.level();
         // The canopy reads the same measurements the arena panels draw rather
         // than re-deriving them, so the two layouts can never disagree.
         canopy.link_warn = warn;   // no hold: the blocks and their colour follow the link as it is
         canopy.link_up  = connected;
         canopy.range_norm = range_norm;
         canopy.quality  = quality;
-        pwr_text(canopy.vtx_pwr, sizeof(canopy.vtx_pwr));
+        snprintf(canopy.vtx_pwr, sizeof(canopy.vtx_pwr), "%s",
+                 kestrel_ui::vtx_power_text(link_copy.air_pwr_mw, air_live_dbm(), vtx_low_power).c_str());
         canopy.vrx_pwr[0] = '\0';
         if (const int dbm = gnd_live_dbm(); dbm > 0) {
             const int mw = ar_pwr_mw_from_dbm(dbm);   // the VRX's own stock scale
@@ -700,26 +639,6 @@ void OSD::measure_link(Frame& f) {
         canopy.link_freq_mhz = link_copy.tx_freq;
         canopy.link_bw_idx = link_copy.bw_step;
         canopy.link_mbps = link_copy.state == 2 ? link_copy.rx_data_rate_kbps / 1000.0f : 0.0f;
-        // HUD > Debug Info: the frame our radio runs, read off its state word,
-        // and the mode that length is - each of the six is its own length:
-        // short (2), standard (0), long (1), at 40 MHz and at 20 or narrower.
-        canopy.debug[0] = 0;
-        if (hud_debug) {
-            static const struct { float us; int mode; } kFrames[] = {
-                { 3250.56f, 2 }, { 4233.60f, 0 }, { 5398.40f, 1 },
-                { 4650.88f, 2 }, { 5633.92f, 0 }, { 7964.80f, 1 },
-            };
-            const float T = link_copy.frame_us;
-            const int want = link_copy.frame_mode_asked;
-            int mode = -1;
-            for (const auto& f : kFrames) if (fabsf(T - f.us) < 2.0f) mode = f.mode;
-            const char* name = mode == 2 ? "SHORT" : mode == 0 ? "STANDARD" : mode == 1 ? "LONG" : "?";
-            if (T > 0.0f)
-                snprintf(canopy.debug, sizeof(canopy.debug), "FRAME %.2fms %s%s", T / 1000.0f, name,
-                         mode < 0 || mode == want ? "" : want == 2 ? " (ASKED SHORT)" : " (ASKED STANDARD)");
-            else
-                snprintf(canopy.debug, sizeof(canopy.debug), "FRAME --");
-        }
         // The analog receiver: its signal in place of the link's. The bar
         // and the quality strip are its carrier to noise, the range what is
         // left of it; no rate, width or power (it has none).
@@ -737,10 +656,6 @@ void OSD::measure_link(Frame& f) {
             canopy.link_mbps = 0.0f;
             canopy.vtx_pwr[0] = '\0';
             canopy.vrx_pwr[0] = '\0';
-            if (hud_debug)
-                snprintf(canopy.debug, sizeof(canopy.debug), "ANALOG %s  C/N %.1f dB  ANT %c  DROPPED %llu",
-                         analog_.locked ? (analog_.pal ? "PAL" : "NTSC") : "NO LOCK", analog_.cn_db,
-                         analog_.antenna ? 'B' : 'A', (unsigned long long)analog_.blocks_dropped);
         }
     }
 }
@@ -756,17 +671,8 @@ void OSD::measure_link(Frame& f) {
     // read 500mW while the menu said 25mW.
     //   (A) - auto: the air runs adaptive power capped at the shown level.
 void OSD::air_pwr_text(const gnd::LinkStats& link_copy, char* out, size_t n) const {
-        int cmd_mw = link_copy.air_pwr_mw;
-        if (cmd_mw <= 0) { snprintf(out, n, "--"); return; }
-        const ar_pwr_level &lv = kArPwrLevels[ar_pwr_index(cmd_mw)];
-        int mw = lv.automode ? lv.mw - 1 : lv.mw;   // 501 (auto cap 500) -> 500
-        // What the air unit says it transmits at (an Open8030 air radio),
-        // rather than what it was set to: AUTO moves it. An air radio that
-        // says nothing (the P1 Air's Open8030) while its unit reports standby
-        // is at kestrel-air's standby level, 13 dBm, not the level for flight.
-        if (const int dbm = air_live_dbm(); dbm > 0) mw = ar_air_mw_from_dbm(dbm);
-        else if (vtx_low_power) mw = ar_air_mw_from_dbm(13);
-        const char *aflag = lv.automode ? " (A)" : "";
-        if (mw >= 1000) snprintf(out, n, "%.1fW%s", mw / 1000.0f, aflag);
-        else            snprintf(out, n, "%dmW%s", mw, aflag);
+    // In every receiver's words (ui/right_panel_text.hpp): what the air unit
+    // says it transmits at, else what it was set to; "--" before a level is set.
+    const std::string s = kestrel_ui::vtx_power_text(link_copy.air_pwr_mw, air_live_dbm(), vtx_low_power);
+    snprintf(out, n, "%s", s.empty() ? "--" : s.c_str());
 }

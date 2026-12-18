@@ -18,6 +18,13 @@ extern "C" {
 // 0 with out empty when no display is connected or it sent no usable EDID.
 int screen_id(char *out, size_t n);
 
+// screen_id(), but a connector not yet known to be connected, or holding no
+// EDID, is probed first (an EDID read over HDMI): a connector's status is
+// "unknown" until something probes it, and a DRM bridge's, as the P1 Nano
+// VRX's, keeps the EDID only once its modes are probed - both after a
+// session reads the ID at boot. For a session's start, not a poll.
+int screen_id_probe(char *out, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

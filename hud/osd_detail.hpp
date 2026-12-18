@@ -34,7 +34,9 @@
 // An idle-screen asset's path (osd_set_assets_dir).
 std::string osd_asset(const char* name);
 #include "base/restart.hpp"
-#include "hud/hud_theme.hpp"
+#include "ui/hud_theme.hpp"
+#include "ui/preferences.hpp"
+#include "ui/region_controls.hpp"
 #include "dvr/dvr.hpp"
 #include "hal/wifi_ap.hpp"
 #include "hal/picture.hpp"
@@ -61,9 +63,10 @@ std::string osd_asset(const char* name);
 #include "kestrel_gnd_config.h"
 #include "bsp/bsp.hpp"
 #include "platform/platform.hpp"
+#include "ui/trick_score.hpp"   // HUD > Trick Score, as every receiver keeps it
 
 // The menu's sections, by menu_tab: drawn on the tab strip, named in the log.
-inline constexpr const char* kTabNames[8] = { "VIDEO", "RADIO", "HUD", "DISPLAY", "DVR", "SYSTEM", "INFO", "SERIAL" };
+inline constexpr const char* kTabNames[9] = { "VIDEO", "RADIO", "HUD", "DISPLAY", "DVR", "SYSTEM", "INFO", "SERIAL", "ALERTS" };
 
 // AR8030 RF menu. The rows are Channel (the channel page, where AUTO is the
 // old Channel Hop), TX Power and Standby Mode; MCS, Bandwidth and LNA Mode were
@@ -128,9 +131,7 @@ static const int kArFwCount = 2;
 static const char* kArProfileLabels[] = { "LOW LATENCY", "BALANCED", "QUALITY" };
 static const int kArProfileCount = 3;
 // DISPLAY > Refresh Sync's values (display::RefreshSync::mode).
-static inline const char *refresh_sync_label(int v) {
-    return v == 2 ? "FOLLOW" : v == 1 ? "NUDGE" : "OFF";
-}
+using screen::refresh_sync_label;   // screen/refresh_sync_menu.hpp
 
 // The camera's menu choices (EV, scene, 3D DNR, white balance, rotation,
 // saturation/sharpness/contrast): system/air/camera.hpp, which the native
@@ -154,8 +155,3 @@ static inline int freq_to_channel(int freq) {
 
 // The Video tab's rows: OSD::video_row() (osd_menu_rows.cpp).
 
-// The radio's MCS rungs, and the SNR margin each needs before it steps down
-// (dB; measure_link and the arena's LINK row).
-static const int   kMcsLadder[] = { 1, 2, 5, 7, 8, 10, 12 };
-static const float kMcsDownDb[] =
-    { 0.29f, 0.65f, 1.19f, 2.41f, 4.75f, 9.47f, 14.66f };  // per rung

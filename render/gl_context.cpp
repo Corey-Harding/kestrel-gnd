@@ -1,6 +1,7 @@
 #include "render/gl_context.hpp"
 
 #include <cstdio>
+#include <cstring>
 
 
 // Set from main() when --no-osd is given: skips all EGL/GLES bring-up.
@@ -109,5 +110,42 @@ bool GlContext::init(int drm_fd, bool msaa) {
     }
 
     printf("EGL Context Created\n");
+    return true;
+}
+
+bool GlContext::init_surfaceless() {
+    const char* cext = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+    if (!cext || !strstr(cext, "EGL_MESA_platform_surfaceless")) {
+        fprintf(stderr, "No EGL_MESA_platform_surfaceless\n");
+        return false;
+    }
+    PFNEGLGETPLATFORMDISPLAYEXTPROC getPlatDisp =
+        (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    if (!getPlatDisp) return false;
+    egl_display_ = getPlatDisp(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
+    EGLint major, minor;
+    if (egl_display_ == EGL_NO_DISPLAY || !eglInitialize(egl_display_, &major, &minor)) {
+        fprintf(stderr, "Failed to initialize the surfaceless EGL display (0x%x)\n", eglGetError());
+        return false;
+    }
+    printf("EGL Initialized (surfaceless): %d.%d\n", major, minor);
+    eglBindAPI(EGL_OPENGL_ES_API);
+    const EGLint attribs[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_NONE
+    };
+    EGLint n = 0;
+    if (!eglChooseConfig(egl_display_, attribs, &egl_config_, 1, &n) || n == 0) {
+        fprintf(stderr, "Failed to choose a pbuffer EGL config (0x%x)\n", eglGetError());
+        return false;
+    }
+    const EGLint context_attribs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+    egl_context_ = eglCreateContext(egl_display_, egl_config_, EGL_NO_CONTEXT, context_attribs);
+    if (egl_context_ == EGL_NO_CONTEXT) {
+        fprintf(stderr, "Failed to create EGL context\n");
+        return false;
+    }
     return true;
 }

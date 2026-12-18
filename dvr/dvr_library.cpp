@@ -367,9 +367,69 @@ std::string stamp_of(const Recording& r) {
     return std::string(t);
 }
 
-// Newest first, by the time in the name (YYYYMMDD_HHMMSS): the prefix changed
-// from kestrel_ to fpvOS_, and sorting on the whole name put every new
-// recording below the old ones. A name without one sorts by its mtime.
+bool clock_unset(int64_t unix_time) {
+    return unix_time < 1704067200;   // 2024-01-01
+}
+int64_t number_of(const std::string& name) {
+    const auto at = name.rfind("_n");
+    if (at == std::string::npos) return -1;
+    size_t i = at + 2, digits = 0;
+    int64_t n = 0;
+    while (i < name.size() && isdigit((unsigned char)name[i]) && digits < 12) n = n * 10 + (name[i++] - '0'), ++digits;
+    return digits && i < name.size() && name[i] == '.' ? n : -1;
+}
+int64_t next_number(const std::string& folder) {
+    const std::string kept = folder + "/.recording-number";
+    int64_t n = 0;
+    if (FILE* f = fopen(kept.c_str(), "r")) {
+        long long v = 0;
+        if (fscanf(f, "%lld", &v) == 1 && v > 0) n = v;
+        fclose(f);
+    }
+    // Never below a number already on the card (the file lost, or the card
+    // from another receiver).
+    if (DIR* d = opendir(folder.c_str())) {
+        while (dirent* e = readdir(d)) n = std::max(n, number_of(e->d_name));
+        closedir(d);
+    }
+    ++n;
+    const std::string tmp = kept + ".new";
+    if (FILE* f = fopen(tmp.c_str(), "w")) {
+        fprintf(f, "%lld\n", (long long)n);
+        fflush(f);
+        fsync(fileno(f));
+        fclose(f);
+        rename(tmp.c_str(), kept.c_str());
+    }
+    return n;
+}
+namespace {
+struct Order {
+    int group;            // 0 undated, 1 undated numbered, 2 dated
+    int64_t number;
+    std::string stamp, name;
+    bool operator<(const Order& o) const {
+        if (group != o.group) return group < o.group;
+        if (number != o.number) return number < o.number;
+        if (stamp != o.stamp) return stamp < o.stamp;
+        return name < o.name;
+    }
+};
+Order order_of(const Recording& r) {
+    const std::string s = stamp_of(r);
+    const bool dated = s.compare(0, 4, "2024") >= 0;
+    const int64_t n = number_of(r.name);
+    if (dated) return {2, 0, s, r.name};
+    if (n >= 0) return {1, n, s, r.name};
+    return {0, 0, s, r.name};
+}
+}
+bool older(const Recording& a, const Recording& b) { return order_of(a) < order_of(b); }
+
+// Newest first (older()): by the time in the name (YYYYMMDD_HHMMSS) - the
+// prefix changed from kestrel_ to fpvOS_, and sorting on the whole name put
+// every new recording below the old ones; a name without one by its mtime -
+// and by number where there was no clock.
 std::vector<Recording> list_recordings() {
     std::vector<Recording> recs;
     const std::string folder = dir();
@@ -383,10 +443,7 @@ std::vector<Recording> list_recordings() {
         }
         closedir(d);
     }
-    std::sort(recs.begin(), recs.end(), [](const Recording& a, const Recording& b) {
-        const std::string sa = stamp_of(a), sb = stamp_of(b);
-        return sa != sb ? sa > sb : a.name > b.name;
-    });
+    std::sort(recs.begin(), recs.end(), [](const Recording& a, const Recording& b) { return older(b, a); });
     return recs;
 }
 

@@ -35,6 +35,7 @@ std::shared_ptr<const media::TelemetrySample> StreamPlayer::telemetry_at(uint64_
     if(sample)return sample;
     return std::shared_ptr<const media::TelemetrySample>(before.data,&before.data->sample);
 }
+size_t StreamPlayer::telemetry_held() const {std::lock_guard<std::mutex> lock(mutex_);return telemetry_samples_.size();}
 void StreamPlayer::play(const std::string& name) {
     if(!dvr_lib::safe_name(name) || !dvr_lib::ends_with(name,".mp4"))throw std::invalid_argument("Not a recording filename");
     std::lock_guard<std::mutex> lock(mutex_);
@@ -44,7 +45,10 @@ void StreamPlayer::play(const std::string& name) {
 }
 void StreamPlayer::stop() {
     std::lock_guard<std::mutex> lock(mutex_);
-    ++generation_;paused_=false;requested_.clear();state_.busy=state_.playing=state_.seeking=false;wake_.notify_one();
+    ++generation_;paused_=false;requested_.clear();state_.busy=state_.playing=state_.seeking=false;
+    // The clip's HUD samples and seek index go with it (telemetry_at() finds none).
+    std::deque<PresentedSample>().swap(telemetry_samples_);std::vector<uint64_t>().swap(keyframes_us_);
+    wake_.notify_one();
 }
 void StreamPlayer::pause() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -91,11 +95,26 @@ void StreamPlayer::run() {
             output_.select(false);
             std::lock_guard<std::mutex> lock(mutex_);
             if(generation==generation_)state_.playing=state_.busy=state_.seeking=false;
+            // The clip ended, failed or was stopped: its HUD samples and seek
+            // index go. One played next (play()) starts empty either way.
+            std::deque<PresentedSample>().swap(telemetry_samples_);std::vector<uint64_t>().swap(keyframes_us_);
             ++state_.revision;
         }
         if(!list && file.empty() && remove.empty())continue;
         const auto recordings=dvr_lib::list_recordings();
-        {std::lock_guard<std::mutex> lock(mutex_);state_.recordings=recordings;++state_.revision;
+        std::vector<double> durations;
+        {
+            std::map<std::pair<std::string,uint64_t>,double> kept;
+            for(const auto& r:recordings) {
+                const std::pair<std::string,uint64_t> key{r.name,r.size};
+                auto at=durations_.find(key);
+                const double d=at!=durations_.end()?at->second:
+                    dvr_lib::ends_with(r.name,".mp4")?std::max(0.0,dvr_lib::mp4_duration(directory_+"/"+r.name)):0.0;
+                kept[key]=d;durations.push_back(d);
+            }
+            durations_.swap(kept);
+        }
+        {std::lock_guard<std::mutex> lock(mutex_);state_.recordings=recordings;state_.durations=durations;++state_.revision;
          if(!remove.empty()) {
              state_.deleting=false;++state_.deletion_revision;
              state_.deletion_message=deletion_error?std::string("Delete failed: ")+strerror(deletion_error):"Recording deleted";

@@ -25,6 +25,11 @@ constexpr unsigned max_buffers = 32, packet_bytes = 4 * 1024 * 1024;
 // this count cap only bounds metadata for pathological tiny access units.
 constexpr size_t pending_frames = 128, pending_bytes = 8 * 1024 * 1024;
 constexpr uint64_t pending_age_us = 150000;
+// A picture fed by reference is held in the radio's pool (base/video_pool)
+// while this many buffers stay free for the radio and the DVR, else copied:
+// the DVR's own rule (dvr/recording_target.hpp, kRecordingPoolReserve), so a
+// burst here never leaves the radio without a buffer for the next picture.
+constexpr int pool_reserve = 8;
 constexpr auto output_type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 constexpr auto capture_type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 uint64_t now_us() {
@@ -118,6 +123,40 @@ void queue(int fd, v4l2_buf_type type, unsigned index, size_t size, size_t used,
     checked(fd, VIDIOC_QBUF, &b, "queue buffer");
 }
 } // namespace
+VdecV4l2::Place VdecV4l2::place(unsigned w, unsigned h, int pct) {
+    if (pct >= 100 || pct < 50 || w < 64 || h < 64) return {0, 0, w, h};
+    Place p;
+    p.w = w * unsigned(pct) / 100 & ~15u;
+    p.h = h * unsigned(pct) / 100 & ~1u;
+    p.x = (w - p.w) / 2 & ~63u;
+    p.y = (h - p.h) / 2 & ~1u;
+    return p;
+}
+VdecV4l2::Place VdecV4l2::fit(unsigned w, unsigned h, unsigned screen_w, unsigned screen_h, int pct) {
+    const Place whole{0, 0, w, h};
+    if (!screen_w || !screen_h) screen_w = w, screen_h = h;
+    const Place ui = place(screen_w, screen_h, pct);
+    if (ui.w == screen_w && ui.h == screen_h) return whole;
+    if (w == screen_w && h == screen_h) return ui;
+    // v screen pixels in picture pixels, to the nearest multiple of step;
+    // false when that lands more than 2 screen pixels from v.
+    auto map = [](unsigned v, unsigned pic, unsigned scr, unsigned step, unsigned& out) {
+        const uint64_t n = (uint64_t(v) * pic + scr / 2) / scr;
+        out = unsigned((n + step / 2) / step * step);
+        const int64_t err = int64_t(out) * scr - int64_t(v) * pic;
+        return (err < 0 ? -err : err) <= int64_t(2) * pic;
+    };
+    Place p;
+    if (!map(ui.x, w, screen_w, 64, p.x) || !map(ui.w, w, screen_w, 16, p.w) ||
+        !map(ui.y, h, screen_h, 2, p.y) || !map(ui.h, h, screen_h, 2, p.h) ||
+        p.w < 64 || p.h < 64 || p.x + p.w > w || p.y + p.h > h)
+        return whole;
+    return p;
+}
+// The fpvOS wave5 controls (kernel patches 0037 and the scaler's).
+constexpr uint32_t cid_offset_y = V4L2_CID_CODEC_BASE | 0x1f01, cid_offset_cb = V4L2_CID_CODEC_BASE | 0x1f02,
+                   cid_offset_cr = V4L2_CID_CODEC_BASE | 0x1f03, cid_scale_w = V4L2_CID_CODEC_BASE | 0x1f04,
+                   cid_scale_h = V4L2_CID_CODEC_BASE | 0x1f05;
 VdecV4l2::VdecV4l2(VideoCodec codec, std::string device, std::shared_ptr<hal::FrameSink> sink,
                    std::atomic<bool> *stop, bool offline)
     : offline_(offline), codec_(codec), device_(std::move(device)), sink_(std::move(sink)), stop_(stop),
@@ -134,6 +173,15 @@ void VdecV4l2::wake() {
 void VdecV4l2::cleanup() { quit_ = true; }
 void VdecV4l2::feed_packet_to_decoder(void *data, int len, int64_t pts, uint64_t recv, uint8_t nal,
                                       uint32_t enc, uint32_t proc, bool key) {
+    enqueue(static_cast<const uint8_t *>(data), len, nullptr, pts, recv, nal, enc, proc, key);
+}
+void VdecV4l2::feed_picture(const bus::PictureRef &pic, int64_t pts, uint64_t recv, uint8_t nal,
+                            uint32_t enc, uint32_t proc) {
+    if (pic)
+        enqueue(pic->data(), int(pic->len), &pic, pts, recv, nal, enc, proc, false);
+}
+void VdecV4l2::enqueue(const uint8_t *data, int len, const bus::PictureRef *pic, int64_t pts, uint64_t recv,
+                       uint8_t nal, uint32_t enc, uint32_t proc, bool key) {
     if (len <= 0 || unsigned(len) > packet_bytes || quit_ || failed_)
         return;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -141,7 +189,7 @@ void VdecV4l2::feed_packet_to_decoder(void *data, int len, int64_t pts, uint64_t
     int parameter = hevc ? (nal >= 32 && nal <= 34 ? nal - 32 : -1) : (nal == 7 ? 0 : nal == 8 ? 1 : -1);
     if (parameter >= 0) {
         if (len <= 65536)
-            parameters_[parameter].assign(static_cast<uint8_t *>(data), static_cast<uint8_t *>(data) + len);
+            parameters_[parameter].assign(data, data + len);
         return;
     }
     if (hevc ? nal > 31 : nal != 1 && nal != 5)
@@ -167,9 +215,14 @@ void VdecV4l2::feed_packet_to_decoder(void *data, int len, int64_t pts, uint64_t
         ++dropped_;
         return;
     }
-    p.bytes.insert(p.bytes.end(), static_cast<uint8_t *>(data), static_cast<uint8_t *>(data) + len);
-    size_t bytes = p.bytes.size();
-    for (const auto& queued : packets_) bytes += queued.bytes.size();
+    // The picture's bytes are copied once, into the OUTPUT buffer, when the
+    // pool can spare its buffer until then; else here, as any packet is.
+    if (pic && (*pic)->pool && (*pic)->pool->free_count() >= pool_reserve)
+        p.pic = *pic;
+    else
+        p.bytes.insert(p.bytes.end(), data, data + len);
+    size_t bytes = p.size();
+    for (const auto& queued : packets_) bytes += queued.size();
     const uint64_t age = packets_.empty() ? 0 : now_us() - packets_.front().timing.decode_start_us;
     if (packets_.size() >= pending_frames || bytes > pending_bytes || age > pending_age_us) {
         const auto overflows = ++overflows_;
@@ -183,10 +236,20 @@ void VdecV4l2::feed_packet_to_decoder(void *data, int len, int64_t pts, uint64_t
     }
     p.pts = pts;
     p.timing = {recv, now_us(), enc, proc, key, next_slice_times_};
+    if (p.pic) ++held_;
+    else if (pic) ++copied_;
     packets_.push_back(std::move(p));
     if (packets_.size() > peak_pending_) peak_pending_ = packets_.size();
     ready_ = true;
     wake();
+}
+void VdecV4l2::pause_input(bool on) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (paused_ && !on) {
+        const uint64_t now = now_us();
+        for (auto& p : packets_) p.timing.decode_start_us = now;
+    }
+    paused_ = on;
 }
 void VdecV4l2::run_frame() {
     try {
@@ -228,7 +291,8 @@ void VdecV4l2::decode() {
     std::array<bool, max_buffers> busy{}, held{};
     std::unordered_map<uint64_t, timing_stats> stamps;
     unsigned ncap = 0, stride = 0, coded_height = 0, width = 0, height = 0, left = 0, top = 0;
-    uint64_t last_progress = now_us(), last_report = last_progress;
+    unsigned shown_w = 0, shown_h = 0;   // what each picture is handed on as
+    uint64_t last_progress = now_us(), last_report = last_progress, last_submit = 0;
     while (!*stop_ && !quit_) {
         // Only this thread dequeues and requeues buffers. frame_ref pins each
         // mmap until the presenter releases it; no ioctl runs from a deleter.
@@ -262,14 +326,48 @@ void VdecV4l2::decode() {
                     std::lock_guard<std::mutex> lock(mutex_);
                     if (packets_.empty())
                         break;
+                    // Too old by the time the decoder can take it (it was
+                    // stalled, or nothing came after to push it out): the
+                    // queue goes, as enqueue() does it, and decoding starts
+                    // again at a keyframe - never a picture seconds late.
+                    const uint64_t age = now_us() - packets_.front().timing.decode_start_us;
+                    if (!offline_ && !paused_ && age > pending_age_us) {
+                        const auto overflows = ++overflows_;
+                        if (overflows == 1 || overflows % 10 == 0)
+                            fprintf(stderr, "v4l2: queue stale=%llu pending=%zu oldest=%.1fms; waiting for keyframe\n",
+                                    (unsigned long long)overflows, packets_.size(), age / 1000.0);
+                        if (age > peak_wait_us_) peak_wait_us_ = age;
+                        dropped_ += packets_.size();
+                        packets_.clear();
+                        ready_ = false;
+                        break;
+                    }
                     p = std::move(packets_.front());
                     packets_.pop_front();
                 }
                 const auto wait = now_us() - p.timing.decode_start_us;
                 if (wait > peak_wait_us_) peak_wait_us_ = wait;
-                if (p.bytes.size() > out[i]->size)
-                    throw std::runtime_error("compressed frame exceeds driver buffer");
+                const size_t used = p.size();
+                if (used > out[i]->size) {
+                    // A picture the driver's buffer cannot take is dropped,
+                    // not the decoder: the next keyframe starts it again.
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    const auto oversized = ++oversized_;
+                    if (oversized == 1 || oversized % 10 == 0)
+                        fprintf(stderr, "v4l2: picture of %zu bytes over the %zu-byte buffer dropped (%llu); waiting for keyframe\n",
+                                used, size_t(out[i]->size), (unsigned long long)oversized);
+                    ++dropped_;
+                    dropped_ += packets_.size();
+                    packets_.clear();
+                    ready_ = false;
+                    break;
+                }
+                // Parameter sets first (a keyframe), then the picture: from the
+                // pool where it was held, which this packet then lets go of.
                 memcpy(out[i]->ptr, p.bytes.data(), p.bytes.size());
+                if (p.pic)
+                    memcpy(static_cast<uint8_t *>(out[i]->ptr) + p.bytes.size(), p.pic->data(), p.pic->len);
+                p.pic.reset();
                 // Monotonically unique timestamps associate output with input even
                 // when radio PTS is zero; frame timing remains the original values.
                 uint64_t stamp = uint64_t(p.pts) + 1;
@@ -277,7 +375,15 @@ void VdecV4l2::decode() {
                 if (stamps.size() > 128)
                     stamps.clear();
                 const auto submit = now_us();
-                queue(dev.fd, output_type, i, out[i]->size, p.bytes.size(), stamp);
+                // Whole pictures: every slice of it goes in now (the stats'
+                // Dec wait is the slice waiting for the rest of its picture).
+                slices_to_decoder(p.timing.slices.get(), submit);
+                // Input again after a gap (the link's outage): the decoder had
+                // nothing to make progress with meanwhile, so its stall counts
+                // from now - not a restart at the first picture after it.
+                if (submit - last_submit > 1000000) last_progress = submit;
+                last_submit = submit;
+                queue(dev.fd, output_type, i, out[i]->size, used, stamp);
                 if (ltrace::on()) ltrace::rec(ltrace::kDecPut, submit, uint32_t(p.pts), now_us());
                 busy[i] = true;
                 if (!dev.output_on) {
@@ -331,10 +437,57 @@ void VdecV4l2::decode() {
                 checked(dev.fd, VIDIOC_G_CTRL, &c, "capture buffer minimum");
                 if (c.value < 1 || c.value > int(max_buffers) - 3)
                     throw std::runtime_error("capture pool too large");
+                // Picture Size: the decoder's scaler writes the picture
+                // smaller, centred; the rest of each buffer stays black.
+                const int pct = picture_scale_.load();
+                const unsigned screen_w = screen_w_.load(), screen_h = screen_h_.load();
+                // A screen that cannot shrink: the decoder writes the picture
+                // at the screen's size, the rest of the buffer unseen.
+                const bool shrink = must_shrink(width, height, screen_w, screen_h, screen_scales_down_.load());
+                const Place at = shrink ? place(screen_w, screen_h, pct) : fit(width, height, screen_w, screen_h, pct);
+                bool scaled = (shrink || at.w != width) && !left && !top;
+                if (shrink && !scaled)
+                    printf("v4l2: a %ux%u picture (cropped) is larger than this %ux%u screen, which cannot shrink it - not shown\n",
+                           width, height, screen_w, screen_h);
+                else if (pct < 100 && !scaled)
+                    printf("v4l2: Picture Size %d%%: a %ux%u picture%s cannot sit where the UI is on this screen - full size\n",
+                           pct, width, height, left || top ? " (cropped)" : "");
+                if (scaled) {
+                    const uint32_t chroma = stride * coded_height, row = (at.y / 2) * (stride / 2) + at.x / 2;
+                    const std::pair<uint32_t, int32_t> set[] = {
+                        {cid_scale_w, int32_t(at.w)}, {cid_scale_h, int32_t(at.h)},
+                        {cid_offset_y, int32_t(at.y * stride + at.x)}, {cid_offset_cb, int32_t(chroma + row)},
+                        {cid_offset_cr, int32_t(chroma * 5 / 4 + row)}};
+                    bool ok = true;
+                    for (const auto& s : set) {
+                        v4l2_control k{};
+                        k.id = s.first; k.value = s.second;
+                        if (ioctl_retry(dev.fd, VIDIOC_S_CTRL, &k) < 0) { ok = false; break; }
+                    }
+                    if (!ok) {
+                        // An older kernel: the picture at full size.
+                        for (uint32_t id : {cid_scale_w, cid_scale_h, cid_offset_cb}) {
+                            v4l2_control k{}; k.id = id; ioctl_retry(dev.fd, VIDIOC_S_CTRL, &k);
+                        }
+                        fprintf(stderr, "v4l2: no decoder scaler (%s); Picture Size needs newer fpvOS\n", strerror(errno));
+                        scaled = false;
+                    } else
+                        printf("v4l2: picture %ux%u at %u,%u (Picture Size %d%%%s)\n", at.w, at.h, at.x, at.y,
+                               picture_scale_.load(), shrink ? ", shrunk for the screen" : "");
+                }
+                shown_w = shrink && scaled ? screen_w : width;
+                shown_h = shrink && scaled ? screen_h : height;
+                picture_state_ = pct >= 100 ? 0 : scaled ? 1 : 2;
                 ncap = allocate(dev.fd, capture_type, c.value + (offline_ ? 1 : 3), cap);
                 for (unsigned i = 0; i < ncap; ++i) {
                     if (cap[i]->size < size_t(stride) * coded_height * 3 / 2)
                         throw std::runtime_error("short capture allocation");
+                    if (scaled) {
+                        // Black (BT.601 video range), once: the decoder never writes the border.
+                        auto* px = static_cast<uint8_t*>(cap[i]->ptr);
+                        memset(px, 16, size_t(stride) * coded_height);
+                        memset(px + size_t(stride) * coded_height, 128, size_t(stride) * coded_height / 2);
+                    }
                     queue(dev.fd, capture_type, i, cap[i]->size, 0);
                 }
                 auto t = capture_type;
@@ -376,8 +529,8 @@ void VdecV4l2::decode() {
                 auto frame = std::make_shared<DecodedUnit>();
                 const uint64_t stamp = uint64_t(b.timestamp.tv_sec) * 1000000 + b.timestamp.tv_usec;
                 frame->pts = stamp ? stamp - 1 : 0;
-                frame->width = width;
-                frame->height = height;
+                frame->width = shown_w;
+                frame->height = shown_h;
                 frame->frame_ref = cap[b.index];
                 frame->has_prime_fd = true;
                 frame->prime_fd = cap[b.index]->prime_fd;
@@ -406,6 +559,7 @@ void VdecV4l2::decode() {
                     frame->tx_processing_delay_us = st.tx_processing_delay_us;
                     frame->is_keyframe = st.is_keyframe;
                     frame->slices = st.slices;
+                    slices_decoded(st.slices.get(), frame->dec_end_ts);
                     stamps.erase(at);
                 }
                 if (ltrace::on()) ltrace::rec(ltrace::kDecOut, frame->dec_end_ts, uint32_t(frame->pts), 0);
@@ -416,10 +570,11 @@ void VdecV4l2::decode() {
             }
         if (now_us() - last_report >= 5000000) {
             last_report = now_us();
-            printf("v4l2: decoded=%llu dropped=%llu queue_overflows=%llu capture_errors=%llu peak_pending=%llu peak_wait=%.1fms\n",
+            printf("v4l2: decoded=%llu dropped=%llu queue_overflows=%llu capture_errors=%llu peak_pending=%llu peak_wait=%.1fms held=%llu copied=%llu\n",
                    (unsigned long long)frames_.load(), (unsigned long long)dropped_.load(),
                    (unsigned long long)overflows_.load(), (unsigned long long)capture_errors_.load(),
-                   (unsigned long long)peak_pending_.load(), peak_wait_us_.load() / 1000.0);
+                   (unsigned long long)peak_pending_.load(), peak_wait_us_.load() / 1000.0,
+                   (unsigned long long)held_.load(), (unsigned long long)copied_.load());
         }
         // Silence on RF is normal; a decoder with outstanding work must make progress.
         if(paused_)last_progress=now_us();

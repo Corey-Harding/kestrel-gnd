@@ -28,7 +28,7 @@
 // Cheap to draw: every shape in one batch, then the words (each px_text ends
 // the batch before it).
 #include "hud/osd_detail.hpp"
-#include "hud/hud_theme.hpp"
+#include "ui/hud_theme.hpp"
 #include "system/gnd/analog_channels.hpp"
 #include "region/rule_label.hpp"
 #include "region/zones.hpp"
@@ -102,7 +102,7 @@ void chan_name(int i, char* b, size_t n) {
 
 // Open the page, on the channel tuned.
 void OSD::achan_open() {
-    menu_scan_open = true;
+    achan_open_ = true;
     achan_band_ = 0;
     achan_ch_ = 0;
     achan_scan_sel_ = 0;
@@ -124,7 +124,7 @@ void OSD::achan_key(int key) {
     if (!parts_.analog) return;
     if (back) {
         if (analog_.search_active) parts_.analog->search_cancel();
-        menu_scan_open = false;
+        achan_open_ = false;
         return;
     }
     int found[kChans];

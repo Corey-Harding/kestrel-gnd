@@ -17,6 +17,9 @@
 
 bool wifi_ap_available();         // the fpvOS script is on this system
 bool wifi_ap_on();                // up, or asked to start - what the menu shows
+// Tools only (tools/test/hud_shot): what wifi_ap_on() says, whatever the
+// system has; -1 back to the system's.
+void wifi_ap_test_force(int on);
 void wifi_ap_set(bool on);        // start or stop, in the background
 std::string wifi_ap_describe();   // one line for the menu help
 // For the menu's QR codes: the network as a phone camera joins it

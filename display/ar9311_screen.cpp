@@ -4,6 +4,9 @@
 #include "display/ar9311_screen.hpp"
 #include "display/ascent_kms_mode.hpp"
 #include "display/clock_lock.hpp"
+#include "display/lead_runner.hpp"
+#include "display/sync_verified.hpp"
+#include "base/frame_mode.hpp"
 #include "base/ltrace.hpp"
 #include "base/scheduling_helper.hpp"
 #include <array>
@@ -20,7 +23,6 @@
 #include <drm_fourcc.h>
 #include <drm_mode.h>
 #include <fcntl.h>
-#include <deque>
 #include <map>
 #include <mutex>
 #include <poll.h>
@@ -213,6 +215,7 @@ class Ar9311Screen final : public PlaneScreen {
     }
     enum class Slot { Free, Writing, Ready, Pending, Active };
     int width_, height_;
+    int kms_vtotal_ = 0, kms_hz_ = 0;   // the mode's lines and rate, for when a row is lit
     int fd_ = -1;
     // Match the last decoded source during flush/idle, so changing decoders
     // does not reconfigure the scaler or interrupt the HDMI signal.
@@ -253,6 +256,9 @@ class Ar9311Screen final : public PlaneScreen {
     // dropped and said, not committed (a refused commit ends the session).
     bool any_scale_ = false;
     bool scannable(int w, int h) const {
+        // Shrinking garbles at this mode (AscentMode::scales_down).
+        if (!AscentMode{height_, kms_hz_}.scales_down() && (w > width_ || h > height_))
+            return false;
         if (!any_scale_)
             return (w == 1920 && h == 1080) || (w == width_ && h == height_);
         return w > 0 && h > 0 && !(w & 1) && !(h & 1) && w <= 1920 && h <= 1080 &&
@@ -261,8 +267,9 @@ class Ar9311Screen final : public PlaneScreen {
     std::array<Buffer, 3> ui_{};
     std::array<Slot, 3> slots_{};
     std::array<base::DamageRows, 3> ui_damage_;
+    unsigned ui_x_ = 0, ui_y_ = 0, ui_w_ = 0, ui_h_ = 0;   // place_ui(); 0 x 0: the whole screen
     bool first_overlay_ = true;
-    std::vector<AscentMode> supported_modes_;
+    std::vector<AscentMode> supported_modes_, drivable_modes_, listed_modes_;
     Properties connector_, crtc_, primary_, overlay_;
     uint32_t mode_ = 0;
     bool active_ = false;
@@ -271,12 +278,15 @@ class Ar9311Screen final : public PlaneScreen {
     VideoStats video_stats_;
     uint64_t stats_start_ = 0, stats_frames_ = 0;
     std::vector<float> latency_samples_;
+    std::vector<std::array<float, kLatSlices>> slice_samples_;   // this second's, each slice's (ms)
+    int slice_n_ = 0;                                              // their slice count
     std::condition_variable wake_;
     std::shared_ptr<DecodedUnit> latest_;
     bool done_ = false, video_active_ = false;
     std::atomic<uint64_t> presented_{0};
     std::atomic<bool> failed_{false};
     std::atomic<bool> hold_video_{false};
+    std::atomic<bool> keep_last_{false};   // No Signal > LAST PICTURE
     uint64_t video_updates_ = 0;
     std::atomic<uint64_t> ui_updates_{0};
 
@@ -292,29 +302,212 @@ class Ar9311Screen final : public PlaneScreen {
     // a start begins with; a file of one number is that default.
     static constexpr const char *kTrimSaved = "/var/lib/kestrel/screen-clock-ppb";
     std::map<std::string, long long> saved_rates_;
-    std::string source_, pending_source_;  // pending_source_ under mutex_
-    // In order: while pictures come within kNearUs of the deadline (either
-    // side), jitter puts two in one refresh and none in the next - newest
-    // first loses one and repeats one. Held here instead and shown oldest
-    // first, one a refresh (at most two waiting: one refresh more latency),
-    // until the phase has been clear of the deadline for kClearS seconds.
-    static constexpr double kNearUs = 2500;
-    static constexpr unsigned kClearS = 10;
-    std::deque<std::shared_ptr<DecodedUnit>> held_;  // under mutex_
-    std::atomic<bool> in_order_{false};
-    unsigned in_order_clear_s_ = 0, in_order_s_ = 0;
-    std::atomic<unsigned> held_dropped_{0};
-    void set_in_order(bool on) {
-        if (on == in_order_) return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        in_order_ = on;
-        held_.clear();
-        printf("screen lock: %s\n", on ? "pictures near the deadline - shown in order, one a refresh"
-                                       : "pictures clear of the deadline - newest first again");
+    static std::string rate_key(const std::string &src, int ratio) {
+        return ratio > 1 ? src + ":" + std::to_string(ratio) : src;
     }
+    std::string source_, pending_source_;  // pending_source_ under mutex_
+    // Each commit takes the newest picture decoded, always. (Pictures held
+    // and shown oldest first near the deadline, as here until 2026-12-14,
+    // stayed on once locked - FOLLOW's spread puts a picture within 2.5 ms
+    // of the deadline most seconds - and kept one picture waiting behind
+    // the one shown: a whole refresh more, every picture.)
     std::vector<uint64_t> ready_us_;  // under mutex_
+    // DISPLAY > Refresh Sync (display/sync_verified.hpp), as on the VRX Pro:
+    // FOLLOW is the trim below - the screen follows the camera by its clock -
+    // and runs only where calibration saw the screen take it (follow_ok_);
+    // LEAD the camera follows the screen (display/lead_runner.hpp); OFF
+    // neither. Out of FOLLOW the trim is never moved: held where it is (at
+    // start: none, where FOLLOW will not run). AUTO runs FOLLOW where it was
+    // seen, and LEAD where the trim cannot reach the camera's rate (pinned at
+    // its limit: a camera more than ~0.25% off the screen's refresh) and LEAD
+    // can hold; elsewhere LEAD. Decided once a second (sync_decide), LEAD fed
+    // at every vblank.
+    std::atomic<int> sync_mode_{display::sync_verified::kAuto};
+    std::atomic<bool> follow_ok_{false};
+    std::atomic<int> sync_run_{display::sync_verified::kOff};
+    // Calibrate Screen's FOLLOW step: the trim moved as FOLLOW moves it -
+    // at its slew, a ramp over each second - up and down around where it
+    // was, with no camera needed (calibrate_follow).
+    std::atomic<bool> follow_test_{false};
+    bool follow_testing_ = false;
+    double follow_test_center_ = 0, slew_ppm_per_s_ = 4.0;
+    uint64_t follow_test_start_us_ = 0, follow_test_next_us_ = 0;
+    // On the display's thread at each vblank: true while the test runs (the
+    // lock and LEAD left out).
+    bool follow_test_tick(uint64_t now) {
+        const bool on = follow_test_.load(std::memory_order_relaxed);
+        if (!clock_lock_on_) return on;
+        if (on && !follow_testing_) {
+            follow_testing_ = true;
+            follow_test_center_ = ramp_now(now);
+            follow_test_start_us_ = now;
+            follow_test_next_us_ = 0;
+            printf("screen lock: calibration - FOLLOW's moves made up, %.0f ppm/s around %+.1f ppm\n", slew_ppm_per_s_,
+                   follow_test_center_);
+        }
+        if (!on && follow_testing_) {
+            follow_testing_ = false;
+            ramp_trim(follow_test_center_, now);   // back where it was, at the slew
+            printf("screen lock: calibration - FOLLOW's moves over\n");
+        }
+        if (on && now >= follow_test_next_us_) {
+            follow_test_next_us_ = now + 1000000;
+            // A triangle of 5 s up, 10 s down, 5 s up: +-5 s of slew.
+            const double t = std::fmod(double(now - follow_test_start_us_) / 1e6 + 1.0, 20.0);
+            const double tri = t < 5 ? t : t < 15 ? 10 - t : t - 20;
+            ramp_trim(follow_test_center_ + slew_ppm_per_s_ * tri, now);
+        }
+        write_trim(ramp_now(now));
+        return on;
+    }
+    bool auto_lead_ = false;          // AUTO went to LEAD (until the camera or the mode changes)
+    int auto_lead_fps_ = 0;
+    std::atomic<uint64_t> sync_next_us_{0};   // set_sync_mode clears it from the menu's thread
+    display::LeadRunner lead_{double(kLeadUs), "screen lock"};
+    std::vector<display::LeadRunner::Arrival> lead_in_;   // under mutex_
+    std::atomic<bool> sync_holding_{false};
+    std::atomic<const char*> sync_why_{nullptr};
+    std::atomic<float> sync_camera_fps_{0}, sync_mode_hz_{0};
+    std::atomic<bool> trim_in_step_{false};   // FOLLOW: the trim holds the pictures (1:1 or 2:1)
+    std::atomic<const char*> trim_why_{"waiting for the camera's pictures"};
+    // The camera's frame, us: its mode's named rate (LEAD's in-step check
+    // allows 1%; a 100 fps camera running 100.27 is in step with 100 Hz).
+    static double camera_frame_us() {
+        const int fps = g_camera_fps.load(std::memory_order_relaxed);
+        return fps > 0 ? 1e6 / fps : 0;
+    }
+    bool trim_pinned() const {
+        return clock_lock_on_ && clock_lock_.estimated() &&
+               std::fabs(clock_lock_.base_ppm()) >= display::ClockLock::Config{}.max_trim_ppm * 0.98;
+    }
+    void sync_decide(uint64_t now) {
+        if (now < sync_next_us_) return;
+        sync_next_us_ = now + 1000000;
+        namespace sv = display::sync_verified;
+        const int mode = sync_mode_.load(std::memory_order_relaxed);
+        const bool follow_ok = follow_ok_.load(std::memory_order_relaxed);
+        const double Pc = camera_frame_us();
+        const int fps = g_camera_fps.load(std::memory_order_relaxed);
+        const char *lead_why = nullptr;
+        const bool lead_ok = display::LeadRunner::usable(refresh_us_, Pc, &lead_why);
+        if (mode != sv::kAuto || fps != auto_lead_fps_ || !lead_ok || !follow_ok) auto_lead_ = false;
+        if (mode == sv::kAuto && follow_ok && !auto_lead_ && lead_ok && trim_pinned()) {
+            auto_lead_ = true;
+            auto_lead_fps_ = fps;
+            printf("screen lock: AUTO - the camera is beyond the screen clock's reach (%+.0f ppm): LEAD\n",
+                   clock_lock_.base_ppm());
+        }
+        const int run = mode == sv::kLead ? sv::kLead
+                      : mode == sv::kFollow ? (follow_ok ? sv::kFollow : sv::kOff)
+                      : mode == sv::kAuto ? (follow_ok && !auto_lead_ ? sv::kFollow : sv::kLead)
+                      : sv::kOff;
+        const int was = sync_run_.exchange(run, std::memory_order_relaxed);
+        if (was == sv::kLead && run != sv::kLead) {
+            lead_.stop();
+            if (run == sv::kFollow) clock_lock_.reset();   // the camera back at its own rate: the trim finds it again
+            std::lock_guard<std::mutex> lock(mutex_);
+            lead_in_.clear();
+        }
+        if (was != run) printf("screen lock: Refresh Sync %s\n", run == sv::kLead ? "LEAD" : run == sv::kFollow ? "FOLLOW (the screen's clock)" : "OFF");
+        sync_camera_fps_.store(Pc > 0 ? float(1e6 / Pc) : 0.0f, std::memory_order_relaxed);
+        sync_mode_hz_.store(refresh_us_ > 0 ? float(1e6 / refresh_us_) : 0.0f, std::memory_order_relaxed);
+        if (run == sv::kLead && !lead_ok) {
+            if (lead_.running()) lead_.stop();
+            sync_holding_ = false;
+            sync_why_ = lead_why;
+        } else if (run == sv::kFollow) {
+            const bool in = trim_in_step_.load(std::memory_order_relaxed) && clock_lock_on_ && !trim_pinned();
+            sync_holding_ = in;
+            sync_why_ = !clock_lock_on_ ? "this firmware cannot trim the screen's clock"
+                      : trim_pinned() ? "the camera's rate is beyond the screen clock's reach"
+                      : in ? nullptr : trim_why_.load(std::memory_order_relaxed);
+        } else if (run == sv::kOff) {
+            sync_holding_ = false;
+            sync_why_ = mode == sv::kFollow ? "FOLLOW not seen on this screen: Calibrate Screen" : "off";
+        }
+    }
+    // LEAD's refresh: measured over a long span, the trim held meanwhile
+    // (constant), so it is right to a few ppm - refresh_us_ is a running
+    // estimate, a fraction of a us off at any moment and hundreds of ppm off
+    // while it settles, and LeadLock cannot take that as the clocks' rate.
+    // Counted from LEAD's start; 0 until 5 s of it.
+    uint64_t lead_base_vb_ = 0, lead_prev_vb_ = 0, lead_frames_ = 0;
+    double lead_refresh_us() const {
+        return lead_frames_ >= 300 ? double(lead_prev_vb_ - lead_base_vb_) / double(lead_frames_) : 0;
+    }
+    void lead_count(uint64_t vblank_us) {
+        if (!lead_base_vb_) {
+            lead_base_vb_ = lead_prev_vb_ = vblank_us;
+            lead_frames_ = 0;
+            return;
+        }
+        if (vblank_us <= lead_prev_vb_) return;
+        lead_frames_ += uint64_t(std::max(1.0, std::round(double(vblank_us - lead_prev_vb_) / refresh_us_)));
+        lead_prev_vb_ = vblank_us;
+    }
+    // At each vblank under LEAD: the pictures ready before it.
+    void lead_tick(uint64_t vblank_us, uint64_t now) {
+        if (sync_run_.load(std::memory_order_relaxed) != display::sync_verified::kLead || !refresh_us_) {
+            lead_base_vb_ = 0;
+            return;
+        }
+        lead_count(vblank_us);
+        const double P = lead_refresh_us();
+        const double Pc = camera_frame_us();
+        const char *why = nullptr;
+        if (!P) {
+            // Its pictures meanwhile are of no use: dropped.
+            std::lock_guard<std::mutex> lock(mutex_);
+            lead_in_.clear();
+            sync_holding_ = false;
+            sync_why_ = "measuring the screen's refresh";
+            return;
+        }
+        if (!display::LeadRunner::usable(P, Pc, &why)) {
+            // LEAD picked where it cannot hold: its arrivals are of no use
+            // either, and kept they would reach the runner all at once when
+            // it can (a camera rate change), hundreds of them stale.
+            std::lock_guard<std::mutex> lock(mutex_);
+            lead_in_.clear();
+            return;
+        }
+        std::vector<display::LeadRunner::Arrival> in;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            size_t n = 0;
+            while (n < lead_in_.size() && lead_in_[n].t_us < vblank_us) ++n;
+            in.assign(lead_in_.begin(), lead_in_.begin() + long(n));
+            lead_in_.erase(lead_in_.begin(), lead_in_.begin() + long(n));
+        }
+        lead_.vblank(vblank_us, in, P, Pc, 0, now);
+        sync_holding_ = lead_.held();
+        sync_why_ = lead_.why();
+    }
+
+  public:
+    void set_sync_mode(int mode, bool follow_ok) override {
+        if (mode < 0 || mode > display::sync_verified::kAuto || mode == display::sync_verified::kNudge)
+            mode = display::sync_verified::kAuto;
+        follow_ok_ = follow_ok;
+        sync_mode_ = mode;
+        sync_next_us_ = 0;
+    }
+    bool can_follow() const override { return access(kTrimParam, W_OK) == 0; }
+    void calibrate_follow(bool on) override { follow_test_ = on; }
+    display::RefreshSync sync_status() const override {
+        display::RefreshSync r;
+        r.mode = sync_run_.load(std::memory_order_relaxed);
+        r.mode_hz = sync_mode_hz_.load(std::memory_order_relaxed);
+        r.camera_fps = sync_camera_fps_.load(std::memory_order_relaxed);
+        r.holding = sync_holding_.load(std::memory_order_relaxed);
+        r.why = sync_why_.load(std::memory_order_relaxed);
+        return r;
+    }
+
+  private:
     display::ClockLock clock_lock_;
     std::atomic<bool> clock_lock_on_{false};
+    int lock_ratio_ = 1;
     double refresh_us_ = 0;
     uint64_t lock_next_us_ = 0, lock_log_us_ = 0, lock_saved_us_ = 0, prev_vblank_us_ = 0;
     long long trim_written_ppb_ = LLONG_MIN;
@@ -326,7 +519,77 @@ class Ar9311Screen final : public PlaneScreen {
     unsigned lock_missed_vblanks_ = 0;
     std::atomic<unsigned> lock_replaced_{0};
     bool latest_taken_ = true;  // under mutex_: latest_ was picked up by the loop
+    // The stats screen's (PlaneScreen::take_shown, screen_lock), under mutex_:
+    // each picture as it first went up, the pictures overtaken since the last
+    // one shown, and the lock's last 5 s report.
+    std::vector<ShownPicture> shown_;
+    unsigned skipped_since_shown_ = 0;
+    ScreenLock lock_view_;
 
+    // Under mutex_, just after the flip that put it up: the picture's way
+    // from its capture to the vblank (PlaneScreen::ShownPicture). Kept for
+    // the stats screen to take; a screen nobody reads keeps the newest 4096.
+    void record_shown(const DecodedUnit &f, uint64_t commit_us) {
+        ShownPicture p;
+        const uint64_t vb = last_vblank_us_;
+        p.vblank_us = vb;
+        p.cap_us = f.slices ? f.slices->frame_cap_us : 0;
+        p.key = f.is_keyframe;
+        p.skipped = uint16_t(std::min(skipped_since_shown_, 65535u));
+        skipped_since_shown_ = 0;
+        auto ms = [](uint64_t a, uint64_t b) { return b > a && b - a < 1000000 ? float(b - a) / 1000 : 0.0f; };
+        p.air = f.tx_processing_delay_us != kAirUnknown;
+        if (p.air) {
+            if (f.tx_encode_delay_us < 1000000) p.enc_ms = float(f.tx_encode_delay_us) / 1000;
+            if (f.tx_processing_delay_us < 1000000) p.rf_ms = float(f.tx_processing_delay_us) / 1000;
+        }
+        // Without the radio's clock the air part is one figure (RF): the air
+        // unit's own encoder time from its slice header takes Enc out of it,
+        // and its sensor's readout and exposure give Read and Exp.
+        if (const SliceTimes *st = f.slices.get()) {
+            if (p.air && p.enc_ms <= 0.0f && st->air_enc_us && st->air_enc_us < 1000000) {
+                p.enc_ms = std::min(float(st->air_enc_us) / 1000, p.rf_ms);
+                p.rf_ms -= p.enc_ms;
+            }
+            if (st->exposure_us && st->exposure_us < 1000000) p.exp_ms = float(st->exposure_us) / 1000;
+            // Where its first slice ends: the second's first row where the
+            // slices are timed (any count of them), else as the source learned it.
+            const uint32_t rows = st->timed() ? st->height : st->pic_rows;
+            const uint32_t end = st->timed() && st->n.load() >= 2 ? st->s[1].row : st->split_row.load();
+            if (p.enc_ms > 0.0f && st->readout_us && rows && end && end < rows)
+                p.read_ms = std::min(p.enc_ms, float(uint64_t(st->readout_us) * end / rows) / 1000);
+        }
+        p.dec_ms = ms(f.recv_ts, f.dec_end_ts);
+        p.dec_wait_ms = ms(f.recv_ts, f.dec_start_ts);
+        p.disp_ms = ms(f.dec_end_ts, vb);
+        p.disp_wait_ms = std::min(p.disp_ms, ms(f.dec_end_ts, commit_us));
+        // Timed slice by slice (the radio's clock): each slice from its own
+        // capture to its rows lit, as the VRX Pro's (base/slice_times.hpp) -
+        // the whole picture went up at this vblank. The stages then are the
+        // slowest slice's.
+        if (SliceTimes *st = f.slices.get(); st && st->timed() && vb) {
+            st->shown(vb, 0, st->height);
+            const double period = refresh_us_ > 0 ? refresh_us_ : kms_hz_ > 0 ? 1e6 / kms_hz_ : 0;
+            const int vtotal = kms_vtotal_;
+            auto row_us = [period, vtotal](int r) { return vtotal > 0 ? period * r / vtotal : 0.0; };
+            SliceLatency l;
+            if (period > 0 && slowest_slice(*st, period, height_, row_us, l)) {
+                p.enc_ms = l.enc / 1000.0f; p.rf_ms = l.rf / 1000.0f;
+                p.dec_ms = l.dec / 1000.0f; p.dec_wait_ms = l.dec_wait / 1000.0f;
+                p.disp_ms = l.disp / 1000.0f; p.disp_wait_ms = l.disp_wait / 1000.0f;
+                p.read_ms = l.enc_read / 1000.0f;
+                if (l.exposure) p.exp_ms = l.exposure / 1000.0f;
+                p.air = true;
+                float slice_ms[kLatSlices] = {0, 0, 0, 0};
+                SliceStages sl[kLatSlices];
+                p.nslices = uint8_t(picture_slices(*st, period, height_, row_us, slice_ms, sl,
+                                                   [](int, const SliceLatency&) {}));
+                for (int k = 0; k < p.nslices; k++) p.slices.set(k, slice_ms[k], sl[k]);
+            }
+        }
+        if (shown_.size() >= 4096) shown_.erase(shown_.begin(), shown_.begin() + 1024);
+        shown_.push_back(p);
+    }
     static bool write_text(const char *path, const std::string &text) {
         FILE *f = std::fopen(path, "w");
         if (!f) return false;
@@ -373,7 +636,30 @@ class Ar9311Screen final : public PlaneScreen {
         for (auto it = saved_rates_.begin(); it != saved_rates_.end();)
             it = std::llabs(it->second) <= 2500000 ? std::next(it) : saved_rates_.erase(it);
         if (saved_rates_.count("default")) ppm = saved_rates_["default"] / 1000.0;
-        clock_lock_ = display::ClockLock(ppm);
+        display::ClockLock::Config cfg;
+        // Built-in goggle panels (MIPI-DSI / GM8773C LVDS) have no HDMI LT9611
+        // PCR and track 40 ppm/s cleanly, cutting mode-switch lock time ~10x
+        // (e.g. OS02K10 -500 ppm at 60 fps -> -10 ppm at 120 fps in ~12 s).
+        if (FILE *pf = std::fopen("/proc/device-tree/soc/dsi@8850000/artosyn,display-profile", "r")) {
+            char prof[64] = {};
+            if (std::fgets(prof, sizeof prof, pf) && std::strncmp(prof, "p1-goggle", 9) == 0) {
+                cfg.slew_ppm_per_s = 40.0;
+                cfg.fine_slew_ppm_per_s = 2.0;
+                cfg.max_drift_ppm = 300.0;
+                printf("screen lock: direct goggle panel (%s), slew %.0f ppm/s\n", prof, cfg.slew_ppm_per_s);
+            }
+            std::fclose(pf);
+        }
+        // Where FOLLOW will not run (not seen on this screen, or not picked),
+        // the clock as the mode has it: nothing of FOLLOW's on a screen that
+        // may not take it.
+        {
+            namespace sv = display::sync_verified;
+            const int mode = sync_mode_.load(std::memory_order_relaxed);
+            if (!follow_ok_.load(std::memory_order_relaxed) || mode == sv::kOff || mode == sv::kLead) ppm = 0;
+        }
+        slew_ppm_per_s_ = cfg.slew_ppm_per_s;
+        clock_lock_ = display::ClockLock(cfg, ppm);
         clock_lock_on_ = true;
         ramp_from_ = ramp_to_ = ppm;
         ramp_start_us_ = 0;
@@ -394,6 +680,9 @@ class Ar9311Screen final : public PlaneScreen {
         }
         prev_vblank_us_ = vblank_us;
         const uint64_t now = clock_us();
+        if (follow_test_tick(now)) return;
+        if (refresh_us_) sync_decide(now);
+        lead_tick(vblank_us, now);
         if (clock_lock_on_) write_trim(ramp_now(now));
         if (!clock_lock_on_ || now < lock_next_us_ || !refresh_us_) return;
         lock_next_us_ = now + 1000000;
@@ -423,64 +712,118 @@ class Ar9311Screen final : public PlaneScreen {
             std::lock_guard<std::mutex> lock(mutex_);
             ready.swap(ready_us_);
         }
-        // 1:1 only, with enough pictures to go by.
-        if (ready.size() < 30) { set_in_order(false); return; }
+        // 1:1 (e.g. 60->60) or 2:1 (e.g. 120->60), with enough pictures to go by.
+        if (ready.size() < 30) {
+            trim_in_step_ = false;
+            trim_why_ = "waiting for the camera's pictures";
+            return;
+        }
         const double interval = double(ready.back() - ready.front()) / double(ready.size() - 1);
-        if (std::fabs(interval / refresh_us_ - 1) > 0.03) { set_in_order(false); return; }
+        const int ratio = (interval > 0) ? int(std::lround(refresh_us_ / interval)) : 0;
+        if ((ratio != 1 && ratio != 2) || std::fabs(interval * ratio / refresh_us_ - 1) > 0.03) {
+            trim_in_step_ = false;
+            trim_why_ = "the refresh is not the camera's rate or twice it";
+            return;
+        }
+        trim_in_step_ = true;
         const double P = refresh_us_, V = double(vblank_us);
+        const double period = P / double(ratio);
+        if (ratio != lock_ratio_) {
+            lock_ratio_ = ratio;
+            clock_lock_.set_target_us(ratio == 1 ? 7000.0 : period * 0.50);
+            lock_slacks_.clear();
+            lock_late_ = 0;
+            lock_missed_vblanks_ = 0;
+            const auto it = !source_.empty() ? saved_rates_.find(rate_key(source_, ratio)) : saved_rates_.end();
+            if (it != saved_rates_.end()) {
+                const double sppm = it->second / 1000.0;
+                clock_lock_.expect_rate(sppm);
+                printf("screen lock: ratio %d:1 (frame %.2f us, refresh %.2f us, target %.0f us, saved camera %+.1f ppm)\n",
+                       ratio, interval, P, clock_lock_.target_us(), sppm);
+            } else {
+                clock_lock_.reset();
+                printf("screen lock: ratio %d:1 (frame %.2f us, refresh %.2f us, target %.0f us)\n",
+                       ratio, interval, P, clock_lock_.target_us());
+            }
+        }
         std::vector<double> slacks;
         slacks.reserve(ready.size());
         for (const uint64_t r : ready) {
-            // The first deadline (a vblank less the lead) not before r.
+            // The first deadline (or half-refresh phase for 2:1) not before r.
             const double t = double(r) + double(kLeadUs);
-            const double n = V + std::ceil((t - V) / P) * P;
+            const double n = V + std::ceil((t - V) / period) * period;
             const double slack = n - t;
             slacks.push_back(slack);
             lock_slacks_.push_back(slack);
         }
-        std::vector<double> sorted = slacks;
-        std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
-        const double median = sorted[sorted.size() / 2];
+        double median = 0;
+        if (ratio == 1) {
+            std::vector<double> sorted = slacks;
+            std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+            median = sorted[sorted.size() / 2];
+        } else {
+            // Circular mean avoids bimodal wrap jumps when the 5.6 ms radio TDD
+            // spread straddles the 0 / 8.33 ms boundary.
+            constexpr double kTwoPi = 6.28318530717958647692;
+            double sum_s = 0, sum_c = 0;
+            for (const double x : slacks) {
+                const double ang = kTwoPi * x / period;
+                sum_s += std::sin(ang);
+                sum_c += std::cos(ang);
+            }
+            median = std::atan2(sum_s, sum_c) * (period / kTwoPi);
+            if (median < 0) median += period;
+        }
         // Late: ready past the deadline the slack's median aims at.
-        unsigned near = 0;
-        for (const double x : slacks) {
-            if (std::fabs(x - median) > P / 2) ++lock_late_;
-            if (x < kNearUs || x > P - kNearUs) ++near;
-        }
-        if (near) {
-            in_order_clear_s_ = 0;
-            set_in_order(true);
-        } else if (in_order_ && ++in_order_clear_s_ >= kClearS) {
-            set_in_order(false);
-        }
-        if (in_order_) ++in_order_s_;
-        if (access("/tmp/kestrel-screenlock-off", F_OK) == 0) return;
+        for (const double x : slacks)
+            if (std::fabs(x - median) > period / 2) ++lock_late_;
+        // Held where it is unless FOLLOW runs (OFF; LEAD moves the camera).
+        const bool lock_off = access("/tmp/kestrel-screenlock-off", F_OK) == 0 ||
+                              sync_run_.load(std::memory_order_relaxed) != display::sync_verified::kFollow;
         // Test hook: another target slack.
         if (FILE *f = std::fopen("/tmp/kestrel-screenlock-target-us", "r")) {
             double us = 0;
-            if (std::fscanf(f, "%lf", &us) == 1 && us >= 500 && us <= 14000) clock_lock_.set_target_us(us);
+            if (std::fscanf(f, "%lf", &us) == 1 && us >= 500 && us <= period - 500) clock_lock_.set_target_us(us);
             std::fclose(f);
         }
-        const double ppm = clock_lock_.update(double(now) / 1e6, median, P);
-        ramp_trim(ppm, now);
+        double ppm = clock_lock_.trim_ppm();
+        if (!lock_off) {
+            ppm = clock_lock_.update(double(now) / 1e6, median, period);
+            ramp_trim(ppm, now);
+        }
         if (now >= lock_log_us_) {
             lock_log_us_ = now + 5000000;
             std::sort(lock_slacks_.begin(), lock_slacks_.end());
             const auto at = [&](double q) { return lock_slacks_[size_t(q * double(lock_slacks_.size() - 1))]; };
-            printf("screen lock: slack min %.0f p01 %.0f p05 %.0f p50 %.0f p95 %.0f us (target %.0f), trim %+.1f ppm, camera %+.1f ppm%s, refresh %.2f us, off-median %u, late flips %u, replaced %u, in order %us (held dropped %u)\n",
+            printf("screen lock [%d:1%s]: slack min %.0f p01 %.0f p05 %.0f p50 %.0f p95 %.0f us (target %.0f), trim %+.1f ppm, camera %+.1f ppm%s, refresh %.2f us, off-median %u, late flips %u, replaced %u\n",
+                   ratio, lock_off ? " OFF" : "",
                    lock_slacks_.front(), at(0.01), at(0.05), at(0.5), at(0.95), clock_lock_.target_us(), ppm,
                    clock_lock_.base_ppm(), clock_lock_.estimated() ? "" : " (not yet)", P, lock_late_,
-                   lock_missed_vblanks_, lock_replaced_.exchange(0), in_order_s_, held_dropped_.exchange(0));
+                   lock_missed_vblanks_, lock_replaced_.load());
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                lock_view_.on = true;
+                lock_view_.trim_ppm = float(ppm);
+                lock_view_.camera_ppm = float(clock_lock_.base_ppm());
+                lock_view_.slack_p05_ms = float(at(0.05) / 1000);
+                lock_view_.slack_p50_ms = float(at(0.5) / 1000);
+                lock_view_.target_ms = float(clock_lock_.target_us() / 1000);
+                lock_view_.refresh_us = float(P);
+                lock_view_.late = lock_late_;
+                lock_view_.late_flips = lock_missed_vblanks_;
+                lock_view_.replaced = lock_replaced_.exchange(0);
+                lock_view_.stamp_us = now;
+            }
             lock_missed_vblanks_ = 0;
-            in_order_s_ = 0;
             lock_slacks_.clear();
             lock_late_ = 0;
         }
-        if (clock_lock_.estimated() && clock_lock_.updates() >= 120 && now >= lock_saved_us_) {
+        if (lock_off) return;
+        if (clock_lock_.estimated() && clock_lock_.updates() >= 60 && now >= lock_saved_us_) {
             lock_saved_us_ = now + 60000000;
             const long long ppb = std::llround(clock_lock_.base_ppm() * 1000);
-            saved_rates_["default"] = ppb;
-            if (!source_.empty()) saved_rates_[source_] = ppb;
+            if (lock_ratio_ == 1) saved_rates_["default"] = ppb;
+            if (!source_.empty()) saved_rates_[rate_key(source_, lock_ratio_)] = ppb;
             std::string text;
             for (const auto &[key, value] : saved_rates_) text += key + " " + std::to_string(value) + "\n";
             write_text(kTrimSaved, text);
@@ -616,7 +959,8 @@ class Ar9311Screen final : public PlaneScreen {
     }
 
   public:
-    Ar9311Screen(const std::string &device, bool force, std::atomic<bool> *stop, int width, int height, int hz) : width_(width), height_(height), ui_damage_{{{width,height},{width,height},{width,height}}}, stop_(stop) {
+    Ar9311Screen(const std::string &device, bool force, std::atomic<bool> *stop, int width, int height, int hz,
+                 const std::vector<int> &extra_modes) : width_(width), height_(height), ui_damage_{{{width,height},{width,height},{width,height}}}, stop_(stop) {
         try {
             if (!AscentMode{height,hz}.valid() || AscentMode{height,hz}.width()!=width)
                 throw std::invalid_argument("Unsupported Ascent screen mode");
@@ -693,6 +1037,7 @@ class Ar9311Screen final : public PlaneScreen {
             if (!primary_.id || !overlay_.id)
                 throw std::runtime_error("fpvOS needs YUV primary and ARGB hardware overlay planes");
             auto m=ascent_kms_mode({height,hz});
+            kms_vtotal_ = m.vtotal; kms_hz_ = hz;
             drm_mode_create_blob blob{};
             blob.data = uintptr_t(&m);
             blob.length = sizeof(m);
@@ -712,24 +1057,34 @@ class Ar9311Screen final : public PlaneScreen {
             }
             // EDID alone does not prove that installed firmware can drive a
             // mode. TEST_ONLY also checks the fixed 1080p-to-720p video path.
-            // --force-display permits this probe without a valid EDID.
+            // Every mode is probed (Calibrate Screen tries the ones the EDID
+            // leaves out); one is offered if the EDID lists it, calibration
+            // saw it shown or is trying it (extra_modes), or --force-display.
             for(const auto mode:ascent_modes) {
                 auto candidate=ascent_kms_mode(mode);
                 const bool advertised=std::any_of(modes.begin(),modes.begin()+c.count_modes,[&](const auto& edid) {
                     return same_ascent_timing(edid,candidate);
                 });
-                if(!force && !advertised) continue;
+                const bool allowed=force || advertised ||
+                    std::find(extra_modes.begin(),extra_modes.end(),mode.id())!=extra_modes.end();
+                if(advertised) listed_modes_.push_back(mode);
                 drm_mode_create_blob probe{};
                 probe.data=uintptr_t(&candidate); probe.length=sizeof(candidate);
                 ctl(fd_,DRM_IOCTL_MODE_CREATEPROPBLOB,&probe,"HDMI capability probe");
                 Atomic test;
-                test.plane(primary_,crtc_.id,black_.fb,1920,1080,mode.width(),mode.height);
+                // Where the VO cannot shrink, the video stays the screen's size.
+                if(mode.scales_down())
+                    test.plane(primary_,crtc_.id,black_.fb,1920,1080,mode.width(),mode.height);
+                else
+                    test.plane(primary_,crtc_.id,blank_fb(mode.width(),mode.height),mode.width(),mode.height,mode.width(),mode.height);
                 test.plane(overlay_,crtc_.id,0,mode.width(),mode.height,mode.width(),mode.height);
                 test.add(connector_,{{"CRTC_ID",crtc_.id}});
                 test.add(crtc_,{{"MODE_ID",probe.blob_id},{"ACTIVE",1}});
                 if(test.commit(fd_,DRM_MODE_ATOMIC_ALLOW_MODESET|DRM_MODE_ATOMIC_TEST_ONLY)) {
-                    supported_modes_.push_back(mode);
-                    printf("display: supported HDMI mode %s%s\n",mode.name().c_str(),advertised?"":" (forced)");
+                    drivable_modes_.push_back(mode);
+                    if(allowed) supported_modes_.push_back(mode);
+                    printf("display: supported HDMI mode %s%s\n",mode.name().c_str(),
+                           advertised?"":allowed?(force?" (forced)":" (calibrated)"):" (not listed)");
                 } else {
                     fprintf(stderr,"display: firmware rejected %s: %s\n",mode.name().c_str(),strerror(errno));
                 }
@@ -779,16 +1134,29 @@ class Ar9311Screen final : public PlaneScreen {
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (latest_ && !latest_taken_ && !in_order_) ++lock_replaced_;
-            if (in_order_) {
-                held_.push_back(frame);
-                while (held_.size() > 2) { held_.pop_front(); ++held_dropped_; }
-            }
+            if (latest_ && !latest_taken_) { ++lock_replaced_; ++skipped_since_shown_; }
+            const uint64_t air_cap_us = frame->slices ? frame->slices->air_cap_us : 0;
             latest_ = std::move(frame);
             latest_taken_ = false;
-            if (clock_lock_on_ && ready_us_.size() < 1024) ready_us_.push_back(clock_us());
+            const uint64_t ready = clock_us();
+            if (clock_lock_on_ && ready_us_.size() < 1024) ready_us_.push_back(ready);
+            // LEAD: when it was ready, with its capture on the air unit's clock.
+            if (sync_run_.load(std::memory_order_relaxed) == display::sync_verified::kLead && lead_in_.size() < 1024)
+                lead_in_.push_back({ready, air_cap_us});
         }
         wake_.notify_all();
+    }
+    void take_shown(std::vector<ShownPicture> &out) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        out.insert(out.end(), shown_.begin(), shown_.end());
+        shown_.clear();
+    }
+    ScreenLock screen_lock() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ScreenLock l = lock_view_;
+        l.on = l.on && clock_lock_on_ && access("/tmp/kestrel-screenlock-off", F_OK) != 0;
+        if (!l.refresh_us) l.refresh_us = float(refresh_us_);
+        return l;
     }
     void set_source(const std::string &id) override {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -797,16 +1165,29 @@ class Ar9311Screen final : public PlaneScreen {
     void request_flush() override {
         std::unique_lock<std::mutex> lock(mutex_);
         latest_.reset();
-        held_.clear();
         wake_.notify_all();
         wake_.wait(lock, [this] { return done_ || !video_active_; });
     }
     void overlay(const uint32_t *argb, unsigned width, unsigned height) override {
         overlay_damage(argb, width, height, {{0, 0, int(width), int(height)}});
     }
+    bool place_ui(unsigned x, unsigned y, unsigned w, unsigned h) override {
+        if (!w || !h || x + w > unsigned(width_) || y + h > unsigned(height_) || !first_overlay_) return false;
+        ui_x_ = x; ui_y_ = y; ui_w_ = w; ui_h_ = h;
+        for (auto& dirty : ui_damage_) dirty = base::DamageRows(int(w), int(h));
+        // Outside the UI nothing is ever drawn again: the bootstrap buffer's
+        // opaque black there would hide the picture whenever it is shown
+        // (the other two are clear).
+        for (int row = 0; row < height_; ++row) {
+            auto* px = reinterpret_cast<uint32_t*>(ui_[0].pixels + row * ui_[0].pitch);
+            if (unsigned(row) < y || unsigned(row) >= y + h) std::fill(px, px + width_, 0u);
+            else { std::fill(px, px + x, 0u); std::fill(px + x + w, px + width_, 0u); }
+        }
+        return true;
+    }
     void overlay_damage(const uint32_t *argb, unsigned width, unsigned height,
                         const std::vector<base::Damage>& damage) override {
-        if (!argb || width != unsigned(width_) || height != unsigned(height_))
+        if (!argb || width != (ui_w_ ? ui_w_ : unsigned(width_)) || height != (ui_h_ ? ui_h_ : unsigned(height_)))
             throw std::invalid_argument("UI plane geometry");
         // This state belongs exclusively to the UI producer. Even a dropped
         // update must remain dirty in every buffer until its next upload.
@@ -841,7 +1222,7 @@ class Ar9311Screen final : public PlaneScreen {
         for (unsigned row = 0; row < height; ++row) {
             const auto [left, right] = dirty.rows()[row];
             if (left < right)
-                memcpy(b.pixels + row * b.pitch + left * 4, argb + row * width + left, (right - left) * 4);
+                memcpy(b.pixels + (row + ui_y_) * b.pitch + (left + ui_x_) * 4, argb + row * width + left, (right - left) * 4);
         }
         dirty.clear();
         {
@@ -856,12 +1237,19 @@ class Ar9311Screen final : public PlaneScreen {
     bool supports_mode(AscentMode mode) const override {
         return std::find(supported_modes_.begin(),supported_modes_.end(),mode)!=supported_modes_.end();
     }
+    bool can_drive(AscentMode mode) const override {
+        return std::find(drivable_modes_.begin(),drivable_modes_.end(),mode)!=drivable_modes_.end();
+    }
+    bool lists_mode(AscentMode mode) const override {
+        return std::find(listed_modes_.begin(),listed_modes_.end(),mode)!=listed_modes_.end();
+    }
     VideoStats video_stats() const override {
         std::lock_guard<std::mutex> lock(mutex_); return video_stats_;
     }
     uint64_t presented() const override { return presented_.load(); }
     uint64_t overlay_presented() const override { return ui_updates_.load(); }
     void hold_video(bool on) override { hold_video_=on;wake_.notify_all(); }
+    void keep_last_picture(bool on) override { keep_last_=on;wake_.notify_all(); }
     bool failed() const override { return failed_.load(); }
     void run() override {
         Shown showing, pending;
@@ -887,7 +1275,9 @@ class Ar9311Screen final : public PlaneScreen {
             initial.add(crtc_, {{"MODE_ID", mode_}, {"ACTIVE", 1}});
             initial.commit(fd_, DRM_MODE_ATOMIC_ALLOW_MODESET);
             active_ = true;
-            if(height_==720) {
+            // Not where the VO cannot shrink (720p100/120): the video
+            // stays at 720p there, the decoder shrinking (scales_down).
+            if(height_==720 && AscentMode{height_, kms_hz_}.scales_down()) {
                 Atomic prepare;
                 prepare.plane(primary_,crtc_.id,black_.fb,1920,1080,width_,height_);
                 prepare.plane(overlay_,crtc_.id,ui_[0].fb,width_,height_,width_,height_);
@@ -899,9 +1289,8 @@ class Ar9311Screen final : public PlaneScreen {
                 std::shared_ptr<DecodedUnit> frame;
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
-                    // In order: the oldest held picture, else nothing new.
-                    frame = !in_order_ ? latest_ : held_.empty() ? showing.frame : held_.front();
-                    if (!hold_video_ && frame && frame->dec_end_ts && clock_us() - frame->dec_end_ts > 2000000)
+                    frame = latest_;   // the newest picture, always
+                    if (!hold_video_ && !keep_last_ && frame && frame->dec_end_ts && clock_us() - frame->dec_end_ts > 2000000)
                         frame.reset();
                     next_ui = active_ui;
                     // Anything new goes up just before the vblank, with
@@ -915,7 +1304,6 @@ class Ar9311Screen final : public PlaneScreen {
                         }
                     }
                     if (frame && frame == latest_) latest_taken_ = true;  // committed now
-                    if (in_order_ && !held_.empty() && frame == held_.front()) held_.pop_front();
                     for (int i = 0; i < 3; ++i)
                         if (slots_[i] == Slot::Ready) {
                             next_ui = i;
@@ -953,6 +1341,7 @@ class Ar9311Screen final : public PlaneScreen {
                 // wait_flip did anyway.
                 const uint32_t flags = DRM_MODE_PAGE_FLIP_EVENT |
                     (geometry_changed ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0);
+                const uint64_t commit_us = clock_us();
                 a.commit(fd_, flags, ++cookie);
                 wait_flip(cookie, video_fb);
                 clock_lock_tick(last_vblank_us_);
@@ -974,12 +1363,21 @@ class Ar9311Screen final : public PlaneScreen {
                         slots_[active_ui] = Slot::Active;
                     video_active_ = bool(showing.frame);
                     if (video_changed && frame) {
+                        record_shown(*frame, commit_us);
                         const uint64_t stamp = clock_us();
                         if (!stats_start_) stats_start_ = stamp;
                         ++stats_frames_;
+                        // Each slice's figure (record_shown), for the second's
+                        // medians; a change of layout starts them again.
+                        if (const ShownPicture &sp = shown_.back(); sp.nslices >= 2) {
+                            if (sp.nslices != slice_n_) { slice_samples_.clear(); slice_n_ = sp.nslices; }
+                            std::array<float, kLatSlices> v{};
+                            for (int k = 0; k < sp.nslices; k++) v[size_t(k)] = sp.slices.total(k);
+                            slice_samples_.push_back(v);
+                        }
                         if (frame->recv_ts && stamp >= frame->recv_ts && frame->tx_processing_delay_us != kAirUnknown)
                             latency_samples_.push_back(float(stamp - frame->recv_ts + uint64_t(frame->tx_encode_delay_us) + frame->tx_processing_delay_us) / 1000);
-                        video_stats_.stamp_us = stamp;video_stats_.pts_us=frame->pts;
+                        video_stats_.stamp_us = stamp;video_stats_.pts_us=frame->pts;++video_stats_.frames;
                         video_stats_.rejected_us = 0;
                         video_stats_.width = frame->width; video_stats_.height = frame->height;
                         if (stamp - stats_start_ >= 1000000) {
@@ -990,11 +1388,22 @@ class Ar9311Screen final : public PlaneScreen {
                                 std::nth_element(latency_samples_.begin(), middle, latency_samples_.end());
                                 video_stats_.latency_ms = *middle;
                             }
-                            latency_samples_.clear(); stats_frames_ = 0; stats_start_ = stamp;
+                            video_stats_.nslices = 0;
+                            if (!slice_samples_.empty()) {
+                                std::vector<float> col(slice_samples_.size());
+                                for (int k = 0; k < slice_n_; k++) {
+                                    for (size_t i = 0; i < col.size(); i++) col[i] = slice_samples_[i][size_t(k)];
+                                    auto mid = col.begin() + col.size() / 2;
+                                    std::nth_element(col.begin(), mid, col.end());
+                                    video_stats_.slice_ms[k] = *mid;
+                                }
+                                video_stats_.nslices = slice_n_;
+                            }
+                            latency_samples_.clear(); slice_samples_.clear(); stats_frames_ = 0; stats_start_ = stamp;
                         }
                     } else if (video_changed) {
                         const auto rejected = video_stats_;
-                        video_stats_ = {}; stats_start_ = stats_frames_ = 0; latency_samples_.clear();
+                        video_stats_ = {}; stats_start_ = stats_frames_ = 0; latency_samples_.clear(); slice_samples_.clear();
                         video_stats_.rejected_us = rejected.rejected_us;
                         video_stats_.rejected_width = rejected.rejected_width;
                         video_stats_.rejected_height = rejected.rejected_height;
@@ -1024,7 +1433,6 @@ class Ar9311Screen final : public PlaneScreen {
             done_ = true;
             video_active_ = false;
             latest_.reset();
-            held_.clear();
         }
         wake_.notify_all();
         printf("display: video updates=%llu UI updates=%llu hardware composition\n",
@@ -1032,9 +1440,10 @@ class Ar9311Screen final : public PlaneScreen {
     }
 };
 } // namespace
-std::shared_ptr<PlaneScreen> make_ar9311_screen(const std::string &path, bool force, std::atomic<bool> *stop, int width, int height, int hz) {
+std::shared_ptr<PlaneScreen> make_ar9311_screen(const std::string &path, bool force, std::atomic<bool> *stop, int width, int height, int hz,
+                                                 const std::vector<int> &extra_modes) {
     try {
-        return std::make_shared<Ar9311Screen>(path, force, stop, width, height, hz);
+        return std::make_shared<Ar9311Screen>(path, force, stop, width, height, hz, extra_modes);
     } catch (const std::exception& e) {
         throw ScreenError(e.what());
     }

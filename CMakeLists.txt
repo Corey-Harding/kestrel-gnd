@@ -17,7 +17,10 @@ if(KESTREL_LVGL_TOOLS_ONLY)
     if(KESTREL_TESTS)
         enable_testing()
     endif()
-    add_subdirectory(hud/lvgl)
+    include(ui/sources.cmake)
+    kestrel_ui_library()
+    kestrel_ui_tests()
+    add_subdirectory(ui_lvgl)
     return()
 endif()
 
@@ -193,22 +196,45 @@ kestrel_module(analog FOLDERS analog DEPS hal system
     LIBS ${_ar8030_libs} pthread m)
 # The box's backends, each picked here: a file per box (KESTREL_BOARD), and
 # what the boxes with KMS and GLES share.
-kestrel_module(platform FOLDERS platform DEPS hal bsp render display
-    SOURCES platform/caps.cpp platform/kms_gles.cpp platform/gles_hud_layer.cpp ${KESTREL_PLATFORM_SRC}
-    LIBS ${GFX_LIBRARIES} ${DRM_LIBRARIES})
+kestrel_module(platform FOLDERS platform DEPS hal bsp render display system
+    SOURCES platform/caps.cpp platform/kms_gles.cpp platform/gles_hud_layer.cpp platform/supply.cpp platform/temperature.cpp platform/pwm_beeper.cpp platform/box_beeper.cpp ${KESTREL_PLATFORM_SRC}
+            ${KESTREL_PANEL_SRC} platform/rc_buttons.cpp
+    LIBS ${GFX_LIBRARIES} ${DRM_LIBRARIES} ${CAIRO_LIBRARIES})
 kestrel_module(dvr FOLDERS dvr DEPS platform system
-    SOURCES dvr/h264_cfr.cpp dvr/hevc_repair.cpp dvr/dvr.cpp dvr/dvr_sink.cpp dvr/writer.cpp dvr/mp4.cpp
+    SOURCES dvr/camera_track.cpp dvr/h264_cfr.cpp dvr/hevc_repair.cpp dvr/dvr.cpp dvr/dvr_sink.cpp dvr/writer.cpp dvr/mp4.cpp
             dvr/dvr_library.cpp dvr/dvr_recover.cpp)
-kestrel_module(hud FOLDERS hud icons DEPS bsp render msp display platform dvr region system
-    SOURCES hud/gallery.cpp hud/gallery_stats.cpp hud/osd_gallery.cpp hud/osd_screen.cpp
-            hud/osd_images.cpp hud/osd_frame.cpp hud/osd_video.cpp hud/osd_radio.cpp hud/osd_menu_rows.cpp hud/osd_keys.cpp
+# The UI's model (ui/): the menu, the HUD's data and what it looks like,
+# engine-independent - no GPU, no toolkit. Two engines draw it, each on its
+# own GPU path and neither built on the other: the VRX Pro's (hud/, through
+# render::Canvas, GLES behind it in render/) and the AR9311s' on LVGL
+# (ui_lvgl/, built by cmake/ascent.cmake; listed here so this build's layers
+# test keeps it off the VRX Pro's engine).
+include(ui/sources.cmake)
+kestrel_module(ui FOLDERS ui DEPS system region motion
+    SOURCES ${KESTREL_UI_SRC})
+target_compile_options(kg_ui PRIVATE -Wall -Wextra -Wpedantic)
+# What every receiver's screen menus say alike (Refresh Sync, Calibrate
+# Screen), made from what its display reports: headers only.
+kestrel_module(screen FOLDERS screen DEPS display ui)
+kestrel_module(hud FOLDERS hud icons DEPS ui screen bsp render msp display platform dvr region system
+    SOURCES hud/gallery.cpp hud/osd_gallery.cpp hud/osd_screen.cpp
+            hud/osd_images.cpp hud/osd_frame.cpp hud/osd_video.cpp hud/osd_radio.cpp hud/osd_menu_rows.cpp hud/osd_calibrate.cpp hud/osd_prompt.cpp hud/osd_keys.cpp hud/osd_ui.cpp
             hud/hud_idle.cpp hud/hud_analog.cpp hud/hud_strip.cpp hud/hud_arena.cpp hud/hud_betaflight.cpp hud/hud_tricks.cpp hud/hud_trick_library.cpp
-            hud/osd_channel.cpp hud/osd_analog.cpp hud/osd.cpp hud/hud_canopy.cpp hud/hud_lock.cpp hud/hud_theme.cpp
+            hud/osd_channel.cpp hud/osd_analog.cpp hud/osd.cpp hud/hud_canopy.cpp hud/hud_lock.cpp
             hud/hud_menu.cpp hud/vec_icons.cpp hud/bg_video.cpp hud/link_view.cpp hud/analog_rows.cpp
     LIBS kg_version ${GFX_LIBRARIES} ${CAIRO_LIBRARIES} ${DRM_LIBRARIES} ${FFMPEG_LIBRARIES})
-kestrel_module(web FOLDERS web DEPS hud
+kestrel_module(ui_lvgl FOLDERS ui_lvgl DEPS ui)
+# Every receiver's web server: the DVR recordings over HTTP, for the fpvOS
+# Companion (httpd/server.hpp); the AR9311s' build (cmake/ascent.cmake) uses
+# it as it is.
+kestrel_module(httpd FOLDERS httpd DEPS dvr
+    SOURCES httpd/server.cpp)
+# The VRX Pro's own on it: the page and its live view.
+kestrel_module(web FOLDERS web DEPS hud httpd
     SOURCES web/webstream.cpp)
-kestrel_module(app FOLDERS app DEPS web radio analog)
+# app/ holds both mains: main.cpp on the VRX Pro's engine (through web),
+# ascent_main.cpp on the AR9311s' LVGL one.
+kestrel_module(app FOLDERS app DEPS web radio ui_lvgl analog)
 kestrel_module(splash FOLDERS splash DEPS display)
 
 # kestrel-gnd: main and the wiring, on every part.
@@ -262,6 +288,7 @@ install(TARGETS ${TARGET} kestrel-splash
 option(KESTREL_TESTS "Build the unit tests (run them with ctest)" OFF)
 if(KESTREL_TESTS)
     enable_testing()
+    kestrel_ui_tests()
     # Each part includes only from the parts it is built on (KESTREL_LAYERS).
     string(REPLACE ";" "\n" _layers "${KESTREL_LAYERS}")
     file(WRITE ${PROJECT_BINARY_DIR}/layers.txt "${_layers}\n")
@@ -300,23 +327,39 @@ if(KESTREL_TESTS)
     endfunction()
     # Both boxes' facts, whichever this build is for.
     kestrel_test(bsp_test base SOURCES bsp/board.cpp bsp/vrx_pro.cpp bsp/pc.cpp)
+    # Every box's supply and beeper, and the reader and beeper they share.
+    kestrel_test(board_feedback_test base SOURCES bsp/vrx_pro.cpp bsp/pc.cpp bsp/ascent.cpp bsp/p1_goggle.cpp
+                 platform/supply.cpp platform/temperature.cpp platform/pwm_beeper.cpp platform/box_beeper.cpp)
     kestrel_test(hal_test hal)
     kestrel_test(canvas_test render)
     kestrel_test(platform_test platform)
+    kestrel_test(rc_buttons_test)   # platform/rc_buttons.hpp's frames and levels: header only
+    kestrel_test(battery_alarm_test)
     kestrel_test(air_clock_test radio)
     kestrel_test(display_lock_test)
-    kestrel_test(gallery_stats_test hud)
+    kestrel_test(lead_lock_test)      # display/lead_lock.hpp, lock_target.hpp: header only
+    kestrel_test(std_modes_test)      # display/kms/std_modes.h: header only
+    kestrel_test(edid_caps_test)      # display/kms/edid_caps.h: header only
+    kestrel_test(sync_verified_test)  # display/sync_verified.hpp: header only
+    kestrel_test(calibration_test)  # display/calibration.hpp: header only
+    kestrel_test(refresh_sync_menu_test)  # screen/refresh_sync_menu.hpp: header only
+    kestrel_test(gallery_stats_test ui)
     kestrel_test(link_view_test hud)
+    # The DVR recordings over HTTP: the HUD sidecar, CORS for the fpvOS Companion.
+    kestrel_test(web_dvr_test httpd)
     # The analog receiver: its menu rows, its channel plan, its side of the
     # box (a stand-in system: no radio, /sys or /proc) and the kept mode.
     kestrel_test(analog_rows_test hud)
     kestrel_test(analog_channels_test)
     kestrel_test(analog_receiver_test analog)
     kestrel_test(power_test)   # system/air/power.hpp: header only
+    kestrel_test(uplink_power_test)   # system/gnd/uplink_power.hpp: header only
     kestrel_test(ar8030_policy_test base)   # the saved RF policy both launchers load
     kestrel_test(bus_test base)
     kestrel_test(settings_test base)
     kestrel_test(hevc_repair_test dvr)
+    kestrel_test(dvr_split_test dvr base)
+    kestrel_test(recording_number_test dvr ui)   # recordings made with no clock keep their order   # a new file when the stream's parameter sets change (fpvOS#35)
     kestrel_test(model_test radio)
     kestrel_test(mode_pick_test)
     kestrel_test(sky_modes_test radio)   # the modes an air unit lists (its info's modes=)
@@ -333,6 +376,7 @@ if(KESTREL_TESTS)
     kestrel_test(tricks_test motion)
     kestrel_test(msp_telem_test msp)
     kestrel_test(msp_osd_hide_test msp)
+    kestrel_test(msp_osd_idle_test msp)   # set_idle: the idle screen clears the canvas
     kestrel_test(msp_osd_lq_test msp)
     kestrel_test(msp_osd_fcimu_test msp)
 endif()

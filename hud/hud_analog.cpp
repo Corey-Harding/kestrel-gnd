@@ -15,8 +15,8 @@
 // draw_analog_canopy); the clock is the top strip's (HUD > Clock).
 // Not over the idle screen, which says ANALOG itself, nor with the menu open.
 #include "hud/osd_detail.hpp"
-#include "hud/hud_theme.hpp"
-#include "render/software/canopy.hpp"
+#include "ui/hud_theme.hpp"
+#include "ui/canopy.hpp"
 #include "hud/vec_icons.hpp"
 #include "system/gnd/analog_channels.hpp"
 
@@ -26,7 +26,7 @@
 
 void OSD::draw_analog_hud(Frame& f) {
     if (!analog_on() || analog_.mode != gnd::ANALOG_ON) return;
-    if (analog_hud != kAnalogHudWings || menu_open || f.vs == VideoState::BACKGROUND) return;
+    if (analog_hud != kAnalogHudWings || menu_open || f.vs == VideoState::Background) return;
 
     const HudTheme& TT = hud_theme_current();
     const float fh = f.frustum_h, fw = f.frustum_w, u = osd_vars.ui_scale;
@@ -136,9 +136,10 @@ void OSD::draw_analog_hud(Frame& f) {
         gauge(true, YB(row[4]), analog_.steady_pct / 100.0f, lc);
         text_l("LOCK", YB(row[5]), lab, lc);
     }
-    // REC above the left wing, as above the canopy's left rail (DVR > REC Mark).
-    if (f.canopy.rec_active) {
-        snprintf(b, sizeof b, "%u:%02u", f.canopy.rec_secs / 60, f.canopy.rec_secs % 60);
+    // REC above the left wing, as above the canopy's left rail (ALERTS > Recording SCREEN).
+    if (DvrRecorder::instance().is_recording() && prefs_.rec_indicator && rec_started_us) {
+        const unsigned secs = (unsigned)((get_time_us() - rec_started_us) / 1000000ULL);
+        snprintf(b, sizeof b, "%u:%02u", secs / 60, secs % 60);
         const float d = mid * 0.7f, y = YB(top + kGap);
         rect(el, y, el + d, y + d, kRec, 1.0f);
         canvas_->text(b, el + d + mid * 0.4f, y, mid, false, kRec[0], kRec[1], kRec[2]);

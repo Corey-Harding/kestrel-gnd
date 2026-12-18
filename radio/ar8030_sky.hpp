@@ -29,14 +29,16 @@
 // The air unit acknowledges each command with a frame carrying the same cmd
 // byte, the ack flag, and a one-byte status (0 = accepted).
 namespace sky {
-struct PeriodStatus { bool temperature_valid; int temperature_c; bool low_power; };
+struct PeriodStatus { bool temperature_valid; int temperature_c; bool low_power; bool camera_hot; };
 // cmd 0x05, including the command byte, already validated to at least 34 bytes.
-// fpvOS ground/reports.c uses signed degrees (127 = unavailable) and flags;
-// stock uses unsigned degrees and the empirically calibrated standby field.
+// fpvOS ground/reports.c uses signed degrees (127 = unavailable) and flags
+// (bit 3: the camera off for heat, kestrel-air's app/thermal.h); stock uses
+// unsigned degrees and the empirically calibrated standby field.
 inline PeriodStatus period_status(const uint8_t* payload, bool fpvos) {
     return {!fpvos || payload[1] != 127,
             fpvos ? int(int8_t(payload[1])) : int(payload[1]),
-            fpvos ? (payload[29] & 1) != 0 : ((unsigned(payload[29]) << 8) | payload[30]) >= 780};
+            fpvos ? (payload[29] & 1) != 0 : ((unsigned(payload[29]) << 8) | payload[30]) >= 780,
+            fpvos && (payload[29] & 8) != 0};
 }
 
 
@@ -91,6 +93,9 @@ enum Cmd : uint8_t {
                                    // strips=N/M in its info
     CMD_KA_ANTIFLICKER    = 0x45,  // u8 Hz, the mains frequency its exposure avoids the flicker of: 50 or 60,
                                    // 0 = off - kestrel-air that says antiflicker=1 in its info
+    CMD_KA_CAM_LOCK       = 0x46,  // u8 on, u32 a frame (us x 256), u32 a capture time on its clock (us, low
+                                   // 32 bits): its camera's frames held on that grid (DISPLAY > Refresh
+                                   // Sync LEAD) - kestrel-air that says camlock=F in its info
 };
 
 // The FPV-channel (ch0) video modes this camera accepts, taken from the mode
@@ -117,6 +122,11 @@ int default_fpv_mode_index();
 // for them (anything after the rate is skipped). One the list has not is left
 // out.
 uint32_t modes_of(const std::string& list);
+// Each mode's field of view where the air unit says it: kestrel-air's info's
+// fov=, "WxH@fps:P" comma-separated (P: the share of its sensor's width the
+// picture shows, percent), by the size and rate SET_CHN_RES asks for. One
+// entry a mode of kFpvModes, 0 where not said (or not 1-100).
+std::vector<uint8_t> fov_of(const std::string& list);
 // What to ask an air unit that runs these modes for, in place of one of this
 // size it does not run: the fastest it runs of the size (the P1 Air: 720p90
 // for 720p100, 1080p60 for 1080p100), else the default where it runs it, else

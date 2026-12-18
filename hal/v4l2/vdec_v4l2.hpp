@@ -16,21 +16,61 @@ class VdecV4l2 final : public Vdec {
     ~VdecV4l2();
     void feed_packet_to_decoder(void *, int, int64_t, uint64_t, uint8_t, uint32_t, uint32_t,
                                 bool = false) override;
+    // Queued by reference while the pool has room to spare, else copied.
+    void feed_picture(const bus::PictureRef &, int64_t, uint64_t, uint8_t, uint32_t, uint32_t) override;
     void run_frame() override;
     void cleanup() override;
     bool keyframe_in() const override { return ready_.load(); }
     uint64_t last_frame_us() const override { return last_frame_us_.load(); }
     uint64_t frames() const { return frames_.load(); }
     uint64_t dropped() const { return dropped_.load(); }
+    uint64_t held() const { return held_.load(); }       // pictures queued by reference
+    uint64_t copied() const { return copied_.load(); }   // pictures fed by reference but copied
     bool failed() const override { return failed_.load(); }
-    void pause_input(bool on) override { paused_=on; }
+    // Resuming restamps what waited: a pause is not age (the stale rule).
+    void pause_input(bool on) override;
+    // Picture Size, % (60..100): the decoder's own scaler (Wave521C, fpvOS
+    // wave5 controls) writes each picture this much smaller in a black
+    // full-size buffer, where the UI is on a screen_w x screen_h screen (the
+    // screen scales the buffer to itself). Read when the decoded stream
+    // starts; 100, or no exact place for it (fit): full size.
+    // scales_down false (AscentMode::scales_down): the screen cannot shrink
+    // what it shows, so a picture larger than the screen is written at the
+    // screen's size (Picture Size's place within it) in the buffer's top
+    // left, and handed on as a screen-sized picture.
+    void set_picture_size(unsigned screen_w, unsigned screen_h, int pct, bool scales_down = true) {
+        screen_w_ = screen_w; screen_h_ = screen_h; picture_scale_ = pct; screen_scales_down_ = scales_down;
+    }
+    // Where the UI goes on a w x h screen at pct: x a multiple of 64 and y
+    // of 2, w of 16, h of 2 (a picture the screen's size is placed there).
+    struct Place { unsigned x = 0, y = 0, w = 0, h = 0; };
+    static Place place(unsigned w, unsigned h, int pct);
+    // Where a w x h picture goes so that, scaled to the screen, it lands on
+    // place(screen_w, screen_h, pct) within 2 screen pixels with the
+    // decoder's alignment (x of 64, w of 16, y and h of 2); the whole w x h
+    // when it cannot (the picture full size under the smaller UI).
+    static Place fit(unsigned w, unsigned h, unsigned screen_w, unsigned screen_h, int pct);
+    // Whether a w x h picture is written at the screen's size instead (a
+    // screen that cannot shrink it: set_picture_size's scales_down).
+    static bool must_shrink(unsigned w, unsigned h, unsigned screen_w, unsigned screen_h, bool scales_down) {
+        return !scales_down && screen_w && screen_h && (w > screen_w || h > screen_h);
+    }
+    // The last decoded stream's Picture Size: 0 none asked, 1 scaled, 2 full
+    // size although asked (no exact place, a cropped stream, no scaler).
+    static int picture_state() { return picture_state_.load(); }
 
   private:
+    // What goes into one OUTPUT buffer: bytes (a keyframe's parameter sets,
+    // then the picture where it was copied), then pic's picture where held.
     struct Packet {
         std::vector<uint8_t> bytes;
+        bus::PictureRef pic;
         int64_t pts = 0;
         timing_stats timing{};
+        size_t size() const { return bytes.size() + (pic ? pic->len : 0); }
     };
+    void enqueue(const uint8_t *data, int len, const bus::PictureRef *pic, int64_t pts, uint64_t recv,
+                 uint8_t nal, uint32_t enc, uint32_t proc, bool key);
     void decode();
     bool offline_;
     VideoCodec codec_;
@@ -46,6 +86,11 @@ class VdecV4l2 final : public Vdec {
     std::array<std::vector<uint8_t>, 3> parameters_;
     std::atomic<bool> ready_{false}, failed_{false}, quit_{false};
     std::atomic<bool> paused_{false};
+    std::atomic<int> picture_scale_{100};
+    std::atomic<unsigned> screen_w_{0}, screen_h_{0};
+    std::atomic<bool> screen_scales_down_{true};
+    static inline std::atomic<int> picture_state_{0};
     std::atomic<uint64_t> frames_{0}, dropped_{0}, last_frame_us_{0};
-    std::atomic<uint64_t> overflows_{0}, capture_errors_{0}, peak_pending_{0}, peak_wait_us_{0};
+    std::atomic<uint64_t> overflows_{0}, oversized_{0}, capture_errors_{0}, peak_pending_{0}, peak_wait_us_{0};
+    std::atomic<uint64_t> held_{0}, copied_{0};
 };

@@ -49,6 +49,48 @@ struct SupplyAdc {
     int average;
 };
 
+// The box's supply as the kernel already gives it, in millivolts: a hwmon
+// device found by its name, and the input file in it. offset_mv is taken off
+// after. A box whose kernel has neither leaves name empty.
+// The SoC's temperature, in millidegrees: a fixed sysfs file (a thermal
+// zone), or a hwmon device found by its name and the input file in it. A box
+// with neither leaves both empty.
+struct Temperature {
+    const char *path;           // "/sys/class/thermal/thermal_zone0/temp"
+    const char *hwmon;          // hwmon "name": "ar9311_temp"
+    const char *input;          // "temp1_input"
+};
+
+struct SupplyHwmon {
+    const char *name;           // hwmon "name": "vin_hwmon", "ar9311_temp"
+    const char *input;          // "in1_input", "in0_input"
+    int offset_mv;
+};
+
+// A beeper on one PWM channel, driven through sysfs: the controller as its
+// device is named (/sys/class/pwm/pwmchipN/device), a channel, the tone's
+// period and the duty cycle that sets its loudness. alert_period_ns, when
+// set, is the higher pitch of the critical alarm. A box without one leaves
+// controller empty, and so does one whose device tree lacks the controller.
+struct BeeperPwm {
+    const char *controller;
+    unsigned channel;
+    unsigned period_ns;
+    unsigned duty_pct;
+    unsigned alert_period_ns;
+};
+
+// The box's beeper. A box whose variants wire it differently (the VRX Pro2)
+// names the ADC channel that tells them apart and, for a pin voltage in
+// [variant_min_mv, variant_max_mv), the beeper that variant has instead.
+struct Beeper {
+    BeeperPwm  pwm;
+    AdcChannel variant_adc;
+    int        variant_min_mv;
+    int        variant_max_mv;
+    BeeperPwm  variant_pwm;
+};
+
 struct Radio {
     // The Open8030 radio firmware this box uploads when Open8030 is chosen;
     // its presence on the unit is what makes Open8030 selectable.
@@ -57,13 +99,34 @@ struct Radio {
     int default_max_bw_mhz = 40;
 };
 
+// A radio's key input (platform/rc_buttons.hpp): one pin, read either by its
+// UART or as a GPIO.
+struct RemotePort {
+    const char *uart;          // its tty, e.g. /dev/ttyS0
+    const char *uart_device;   // the UART's platform device, rebound to give it the pin back
+    const char *uart_driver;   // and that device's driver, in /sys/bus/platform/drivers
+    const char *gpiochip;      // the pin as a GPIO: its chip
+    int gpio_line;             // and its line on that chip
+    int gpio_tx_line;          // the TX pin's line, for haptics back to the radio; -1 for none
+};
+
 struct Board {
     const char *name;
     AdcLadder   buttons;        // front panel
     AdcButton   bind;           // the bind key
     SupplyAdc   supply;         // battery / input voltage
-    const char *thermal_zone;   // the SoC's temperature, millidegrees
+    Temperature temperature;    // the SoC's (platform/temperature.hpp)
     Radio       radio;
+    // The supply where the kernel gives it (platform/supply.hpp reads these,
+    // in order, when `supply` above has no ADC path), and the beeper
+    // (platform/pwm_beeper.hpp). One runtime serves every unit of a family:
+    // a unit without the hwmon device or the PWM controller has none.
+    SupplyHwmon supply_hwmon[2];
+    Beeper      beeper;
+    // The pin a radio's keys come in on (platform/rc_buttons.hpp): its UART,
+    // for CRSF or SBUS, and the same pin as a GPIO, to time PPM's edges.
+    // All null where the box has none.
+    RemotePort  remote;
 };
 
 // Counts on `adc` to millivolts at the pin.

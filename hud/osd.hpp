@@ -1,7 +1,10 @@
 #ifndef OSD_H
 #define OSD_H
 
+#include "display/screen_profile.hpp"
+#include "display/calibration.hpp"
 #include <atomic>
+#include <climits>
 #include <deque>
 #include <vector>
 #include <mutex>
@@ -19,15 +22,29 @@
 #include <functional>
 #include "system/air/power.hpp"
 #include "utils/math_utils.hpp"
+#include "ui/idle_screen.hpp"
+#include "ui/prompt.hpp"
+#include "screen/refresh_sync_menu.hpp"
+#include "ui/battery_alarm.hpp"
+#include "ui/frame_rate.hpp"
+#include "ui/record_on_arm.hpp"
+#include "ui/canopy.hpp"
+#include "ui/remote_config.hpp"
 #include "msp/msp_osd.hpp"
 #include "hud/bg_video.hpp"
 #include "hud/gallery.hpp"
-#include "hud/gallery_stats.hpp"
+#include "ui/gallery_stats.hpp"
 #include "hud/link_view.hpp"
 #include "hud/analog_rows.hpp"
 #include "hud/parts.hpp"
 #include "render/canvas.hpp"
 #include "motion/trick_moves.hpp"
+#include "ui/menu_rows.hpp"
+#include "ui/arena.hpp"
+#include "ui/video_reveal.hpp"
+#include "ui/receiver_controls.hpp"
+#include "ui/controller.hpp"
+#include "ui/format_card_flow.hpp"
 
 namespace render { class CanvasGles; }
 
@@ -175,33 +192,18 @@ class OSD : public display::VideoListener {
         float wrap_depth = 3.2f;
 
         // --- Background video + warp-zoom transition ---
-        enum class VideoState { BACKGROUND, TRANSITION, LIVE };
-        // Written by the renderer (BACKGROUND -> TRANSITION, under osd_mutex)
-        // and the HUD; the renderer reads it without the lock.
-        std::atomic<VideoState> video_state_{VideoState::BACKGROUND};
+        // When the warp-zoom into live video starts and how it runs, as every
+        // receiver has it (ui/video_reveal.hpp). The renderer feeds it pictures
+        // (under osd_mutex while Background), the HUD ticks it under osd_mutex;
+        // its state is read without the lock.
+        using VideoState = kestrel_ui::VideoReveal::State;
+        kestrel_ui::VideoReveal reveal_;
         std::atomic<uint64_t> last_fpv_frame_us_{0};   // last frame notify timestamp (the renderer)
-        uint64_t   transition_start_us_  = 0;   // when warp zoom started
         uint64_t   last_bg_signal_us_    = 0;   // throttles idle bg-video redraws
-        // The fpvOS warp-zoom into live video. Was disabled at 0 (974c86e):
-        // it was written for a handoff out of the idle title, and the
-        // acquiring screen claimed the same 450ms window, so the two fought
-        // over it. Fixed properly now - acquiring and holding both exclude
-        // VideoState::TRANSITION (render_frame) instead of the warp being turned
-        // off - so this can carry the real duration again.
-        static constexpr float TRANSITION_DURATION_US = 450000.0f;
-        // The first connection's warp waits for the video to pass this rate
-        // (or 2 below the Max Bitrate cap, if lower), or for the timeout after
-        // its first clean picture (notify_video_frame).
-        static constexpr float    kRevealMbps      = 5.0f;
-        static constexpr uint64_t kRevealTimeoutUs = 5000000;
-        uint64_t reveal_wait_us_ = 0;   // the first clean picture of the wait, 0 = none yet
         // DISPLAY > No Signal (base::NoSignal). IDLE SCREEN: the picture gone
         // for kNoSignalIdleAfterUs takes the HUD back to the idle screen
-        // (frame_video), and the next keyframe warps it in again at once -
-        // idle_return_: no wait for the bitrate, which is the first
-        // connection's (notify_video_frame).
+        // (frame_video), and the next keyframe warps it in again at once.
         std::atomic<int> no_signal_{base::kNoSignalIdle};
-        bool idle_return_ = false;
 
         BgVideoPlayer* bg_player_ = nullptr;
 
@@ -344,9 +346,6 @@ class OSD : public display::VideoListener {
         // workstation. Every other screen can be captured off the DRM plane.
         bool menu_open_at_start = false;
         int menu_index = 0;
-        int menu_video_mode = 0; // index into video_mode_names (or the built-in list)
-        int menu_cam_flip = 0;   // camera rotation: 0 = upright, 1 = 180
-        int menu_cam_focus = 0;  // Focus Mode (sky cmd 0x0E, CMD_SET_CHN_FOCUS)
         // When the video source supplies its own mode list (the AR8030 camera
         // has a different one from the ArtLynk air unit), the VIDEO tab shows
         // these labels and cycles over them instead of the built-in four.
@@ -357,14 +356,10 @@ class OSD : public display::VideoListener {
         std::atomic<bool> air_modes_said_{false};
         std::atomic<uint32_t> air_modes_{0};
         // The camera rows the air unit applies (air::UnitState::cam_settings,
-        // bit n for video_row n); the others are greyed.
+        // bit n for the camera row n: 1 Rotate, 2 Scene ... 9 Focus).
         std::atomic<uint16_t> air_cam_{0xffff};
         bool cam_row_ok(int row) const { return row < 1 || row > 9 || (air_cam_.load() >> row & 1); }
-        // VIDEO: the row the handlers number a listed index as - Max Bitrate
-        // (10), Strips (12) and Max Exposure (11) right after Video Mode, the
-        // last two listed only where they can be had, then the camera rows
-        // 1-9; -1 past them.
-        int video_row(int shown) const;
+        kestrel_ui::VideoCaps video_caps() const;
         std::atomic<bool> air_stock_{false};
         // AR8030 camera menu: the VIDEO tab shows the camera's own settings
         // instead of the kestrel-air encoder knobs, which do not apply here.
@@ -380,76 +375,42 @@ class OSD : public display::VideoListener {
         std::atomic<int> link_distance_raw{-1};
         // The distance shown (gnd::RadioState::dist_m), metres: -1 none.
         int  dist_m_ = -1;
-        // Wall-clock readout, top centre. The time itself comes from the
-        // pcf8563 at boot (see /etc/init.d/S36rtc); this only displays
-        // whatever the system clock says.
-        // 0 = off, 1 = 12-hour ("3:11 PM"), 2 = 24-hour ("15:11").
-        // Two independent questions: clock_show is WHEN (0 off, 1 idle only,
-        // 2 always), clock_mode is WHAT FORMAT (1 = 12H, 2 = 24H).
-        // Which colour theme the HUD draws in. See hud_theme.hpp - the index
-        // is into that table, and is clamped on load.
-        int  hud_theme_idx = 0;
-        int  menu_hud_theme = 0;
-        int  clock_show = 1;
-        int  menu_clock_show = 1;
-        int  clock_mode = 2;
-        int  menu_clock_mode = 2;
-        // Which overlay is drawn over the video. One setting where there
-        // were three (detail level, layout, MSP on/off) whose combinations
-        // mostly did not exist: the canopy has one level, only the arena
-        // panels have a fuller one. Persisted as hud_layout; the old keys
-        // are migrated once at load.
-        // Listed in the order the value column cycles through: OFF first,
-        // since it is where a pilot who wants only their own FC's OSD lands
-        // fastest, then the two overlays from plainest to fullest. The
-        // ordinals are display order, not a default - see where hud_style is
-        // initialised and migrated for what a fresh goggle actually starts on.
+        // The HUD's preferences, as every receiver keeps them
+        // (kestrel_ui::UiPreferences, ui/preferences.hpp): read here, by the
+        // drawing and the menu alike, taken only by prefs_take and saved only
+        // by ui_save. Among them: the colour theme (hud_theme.hpp), HUD Style
+        // (the overlay over the video, HudStyle below), Betaflight's own OSD,
+        // the canopy's voltage per cell or for the pack, the clock (OFF, IDLE
+        // 12H/24H, ON 12H/24H - the time is the system clock's, from the
+        // pcf8563 at boot), Dynamic HUD, Debug, the link's screen-edge
+        // warning, and ALERTS: the craft's and the goggle's own low battery
+        // (its Battery Type, Cells, Voltage Offset), and the beeper's sounds.
+        kestrel_ui::UiPreferences prefs_;
+        // The fpvOS configurator's changes to them (ui/remote_config.hpp):
+        // looked for each frame (frame_timers), the canopy's spots only.
+        std::unique_ptr<kestrel_ui::remote_config::Watcher> configurator_;
+        // HUD Style's values, in the order the menu cycles through them: OFF
+        // first, since it is where a pilot who wants only their own FC's OSD
+        // lands fastest, then the two overlays from plainest to fullest.
         enum HudStyle { kHudOff = 0, kHudCanopy, kHudArena, kHudArenaFull, kHudStyleCount };
-        int  hud_style = kHudCanopy;
-        int  menu_hud_style = kHudCanopy;
+        // DVR > Format, as every receiver runs it (ui/format_card_flow.hpp).
+        kestrel_ui::FormatCardFlow<dvr::format_card::Card> format_card_;
         // HUD Style in ANALOG (hud::setting::hud_analog): its own, so HD's stays as it is.
         enum AnalogHud { kAnalogHudOff = 0, kAnalogHudCanopy, kAnalogHudWings, kAnalogHudCount };
         int  analog_hud = kAnalogHudCanopy;
-        int  menu_analog_hud = kAnalogHudCanopy;
-        // Betaflight's own OSD canvas, drawn whole over whichever style is on.
-        bool bf_osd = true;
-        bool menu_bf_osd = true;
-        // Canopy headline voltage: 0 per cell, 1 whole pack. Per cell by
-        // default - it is the same number on every pack size, where a pack
-        // reading means nothing until you know the cell count.
-        int  volt_mode = 0;
-        int  menu_volt_mode = 0;
-        int  menu_wifi_ap = 0;     // SYSTEM > WiFi AP (fpvos-wifi)
-        // DVR > Format Card (dvr/format_card.hpp): what the firmware would
-        // erase, read on first showing; armed by a first Enter for 5 s; how
-        // the last format went (it restarts us), shown on the row.
-        bool        format_checked_ = false, formatting_ = false;
-        uint64_t    format_armed_ms_ = 0, format_armed_at_ms_ = 0;
-        dvr::format_card::Result format_info_;
-        std::string format_result_;
-        void        format_card_enter();
         // The analog receiver (parts_.analog), as sync_radio() last took it.
         // RADIO > Receiver switches the box between HD and ANALOG; while it
-        // is ANALOG, RADIO lists the analog receiver's rows instead, the HUD
-        // shows its signal, and RADIO > Channel opens the analog channel page.
+        // is ANALOG, the air unit's tabs are the analog receiver's (VIDEO its
+        // picture, RADIO its radio, INFO its signal: hud/analog_rows.hpp), the
+        // HUD shows its signal, and RADIO > Channel opens the analog channel page.
         gnd::AnalogState analog_{};
         uint32_t    analog_synced_ = 0;
-        int         analog_seen_mode_ = -1;   // the mode an_rows_ was last seeded from
-        // RADIO's analog rows as the menu holds them (Receiver: Enter applies;
-        // the rest live, saved by the receiver), taken from it once it is up.
-        hud::AnalogRows an_rows_;
         std::string analog_result_;           // why a switch was refused
         bool analog_on() const { return parts_.analog && analog_.mode != gnd::ANALOG_OFF; }
         bool analog_offered() const { return parts_.analog && analog_.installed; }
-        // The air unit's tabs while ANALOG are the analog receiver's
-        // (analog_items): VIDEO its picture, RADIO its radio, INFO its
-        // signal. Their rows beyond hud::AnalogRows': INFO's readings and
-        // VIDEO's Reset Picture; SYSTEM gets Diagnostic Capture at its end.
-        static constexpr int kAnInfoSignal = 70, kAnInfoAntenna = 71, kAnInfoDrops = 72, kAnInfoColour = 73;
-        static constexpr int kAnPictureReset = 62;
-        bool analog_tab(int tab) const { return analog_on() && (tab == 0 || tab == 1 || tab == kTabAirInfo); }
+        // What the shared menu offers while ANALOG (ui/menu_caps.hpp).
+        kestrel_ui::AnalogCaps analog_caps() const;
         uint64_t    an_reset_us_ = 0;         // Reset Picture pressed (its row says RESET for a moment)
-        uint32_t    an_follow_sig_ = 0;       // the receiver's settings last followed (sync_radio)
         // DISPLAY > No Signal IDLE SCREEN in ANALOG: no picture for 1.5 s, and
         // the HUD goes back to the idle screen - the receiver has
         // put nothing on screen since 1 s - until a picture warps in again
@@ -459,7 +420,7 @@ class OSD : public display::VideoListener {
             return analog_on() && no_signal_.load(std::memory_order_relaxed) == base::kNoSignalIdle && analog_unlocked_us_ &&
                    now_us >= analog_unlocked_us_ + 1500000;
         }
-        void        analog_switch();          // RADIO > Receiver's Enter
+        void        analog_switch(bool want);   // RADIO > Receiver, on OK
         // The HUD's thread at normal priority, off core 0, while analog runs:
         // the receiver's tracking thread has core 0 (it must not wait), and
         // the HUD's redraws there would hold it up. On the HUD's thread only.
@@ -474,8 +435,10 @@ class OSD : public display::VideoListener {
         int         dvr_resume_ = 0, dvr_resume_to_ = 0;
         uint64_t    dvr_resume_us_ = 0;
         void        analog_dvr();
+        int         dvr_on_loss_ = 0;         // DVR > When Signal Lost: 0 KEEP, 1 PAUSE (dvr::setting::dvr_on_loss)
         // ---- the analog channel page (osd_analog.cpp): RADIO > Channel while
-        // ANALOG, in the same band the HD page unfolds into ----
+        // ANALOG (its OK), in the same band the HD page unfolds into ----
+        bool     achan_open_ = false;
         int      achan_band_ = 0, achan_ch_ = 0;   // the cursor; band -1 is the SCAN row
         int      achan_scan_sel_ = 0;              // on the SCAN row: 0 SCAN itself, k the k-th picture found, by frequency
         int      achan_mhz_ = 0;                   // the cursor's frequency: Up/Down land on the nearest channel to it
@@ -484,9 +447,6 @@ class OSD : public display::VideoListener {
         void achan_open();
         void achan_key(int key);
         bool draw_analog_band(int W, int H, float band_x, float band_y, float band_w, float band_hp, float t);
-        // DISPLAY > Screen Mode: 0 is Auto, then the connector's modes as
-        // screen_modes() lists them. -1 until first read from screen_mode.
-        int  menu_screen_mode = -1;
         std::string screen_id_;
         bool        screen_confirm_ = false;          // a mode on trial, asking
         std::string screen_confirm_mode_;             // it: "WxH@R", or "auto"
@@ -499,7 +459,14 @@ class OSD : public display::VideoListener {
         int         sync_confirm_prev_ = 0;          // the kept value
         uint64_t    sync_confirm_deadline_ms_ = 0;
         int         sync_confirm_left_s();
-        struct ScreenModeOpt { int w, h, hz; };
+        // unlisted: a standard timing the screen does not list (Display::unlisted_modes).
+        // fast: drawn at the screen's fastest listed speed (Display::unlisted_modes).
+        struct ScreenModeOpt {
+            int w, h, hz; bool unlisted = false; bool fast = false; float scan_ms = 0;
+            unsigned fast_base = 0;   // FAST from that listed rate (0: the fastest)
+            // As Screen Mode saves it (display/mode_key.h).
+            std::string key() const;
+        };
         // Made only on the HUD's thread under osd_mutex (refill_screen_modes),
         // read there unlocked while drawing and under the lock by the keys.
         std::vector<ScreenModeOpt> screen_modes_;
@@ -507,14 +474,73 @@ class OSD : public display::VideoListener {
         const std::vector<ScreenModeOpt>& screen_modes();
         void refill_screen_modes();
         int  screen_mode_saved();              // screen_mode's menu index
-        int  screen_mode_menu();               // menu_screen_mode, read in
         std::string screen_mode_label(int idx);
-        // Last sysfs read of this board's SoC temperature, cached by the top
-        // status row so the canopy panel does not read thermal_zone0 again.
+        // DISPLAY > Calibrate Screen, run over the picture (hud/osd_calibrate.cpp).
+        void request_calibration();
+        std::unique_ptr<display::CalibrationRun> cal_run_;
+        uint64_t cal_step_ms_ = 0;             // the step began, steady ms
+        int cal_left_said_ = -1;               // the countdown last drawn
+        int cal_camera_fps_ = 0;
+        std::string cal_size_;                 // "1920x1080": the size it was started at, the one it picks at
+        bool cal_follow_sim_ = false;          // FOLLOW tried to made-up pictures (none coming)
+        bool cal_follow_on_ = false;           // FOLLOW on (its mode held first)
+        void calibration_follow_on();
+        int cal_sync_was_ = 0;                 // Refresh Sync before it (stopped: back to it)
+        std::string cal_summary_;              // what it found, on its row
+        std::atomic<int> cal_tone_{-1};        // a beep for the front panel's thread (take_cal_tone)
+        static constexpr int kCalToneCue = 0, kCalToneStop = 1, kCalToneNo = 2, kCalToneDone = 4;   // PanelTone's
+        void calibration_begin_step();
+        void calibration_answer(bool yes, const char* how);
+        bool calibration_key(int key);
+        void calibration_tick();
+        kestrel_ui::Prompt calibration_prompt();
+        void end_calibration(bool save);
+        void end_calibration_stuck();          // the check after a no not passed: nothing saved
+        // Before it runs, what it does, in the middle of the screen with the
+        // menu shut (cal_intro_): from the row, from Refresh Sync with no mode
+        // in step with the camera (once a screen), or by itself on a new
+        // screen (startup_cal_offer, gone after kCalOfferMs). Enter runs it.
+        bool        cal_intro_ = false;
+        std::string cal_intro_reason_;          // why it is offered (may be empty)
+        uint64_t    cal_intro_deadline_ms_ = 0; // gone by itself then (0: never)
+        bool        cal_menu_was_open_ = false; // the menu back as it was after
+        uint64_t    cal_intro_ms_ = 0;          // opened, steady ms
+        static constexpr uint64_t kCalIntroGuardMs = 1000;   // Enter taken after
+        void open_cal_intro(const std::string& reason, uint64_t deadline_ms);
+        std::unique_ptr<display::CalibrationRun> cal_plan_;   // the steps the intro lists, run on its Enter
+        std::vector<std::string> cal_skipped_;  // the intro: modes a past run left this screen stuck at
+        bool cal_retry_ = false;                // ... tried this time too (RIGHT)
+        // What it found, or that it stopped: a panel until a key or 30 s.
+        kestrel_ui::Prompt cal_result_;
+        uint64_t           cal_result_until_ms_ = 0;
+        void close_cal_panel();
+        void toggle_cal_retry();
+        // The panel in the middle of the screen (hud/osd_prompt.cpp): the one
+        // asking now, its keys (true: taken), and drawn over everything.
+        kestrel_ui::Prompt prompt_now();
+        bool prompt_key(int key);
+        void draw_prompt(int W, int H);
+        uint64_t cal_offer_video_ms_ = 0;      // pictures since, steady ms (0: none)
+        int      cal_offer_fps_checked_ = 0;   // looked at this run (the rate then): once a run
+        static constexpr uint64_t kCalOfferMs = 20000;
+        display::ScreenProfile profile();      // this screen's calibration (display/screen_profile.hpp)
+        bool cal_offered(int fps);
+        void cal_mark_offered(int fps);
+        void startup_cal_offer(int arm);
+        // The menu is open on the row `id` (ui/menu_rows.hpp), not changing it.
+        bool ui_row_selected(const char* id);
+        screen::SyncFacts sync_facts();        // DISPLAY > Refresh Sync's row (screen/refresh_sync_menu.hpp)
+        // This board's SoC temperature as the top status row last read it
+        // (platform/temperature.hpp), so the canopy panel does not read it
+        // again: in degrees (the last good reading), and in millidegrees
+        // (INT_MIN, platform::TemperatureReader::none, while there is none).
         float vrx_temp_cached_ = 0.0f;
+        int vrx_temp_md_ = INT_MIN;
         // Same reason as vrx_temp_cached_: sampled on the status row's timer
         // so the canopy panel does not re-read the ADC every frame.
         float vrx_volts_cached_ = 0.0f;
+        bool test_local_ = false;   // test_set_local()
+        kestrel_ui::BatteryAlarms battery_alarms_;   // battery_alarm(): the front buttons' thread only
         bool     hud_wifi_on_ = false;      // wifi_ap_on(), read once a second for the HUD
         uint64_t hud_wifi_us_ = 0;
         // Arm-transition wipe: the frame line is redrawn in the new state's
@@ -522,9 +548,14 @@ class OSD : public display::VideoListener {
         // "nothing seen yet", which starts settled rather than animating.
         int      canopy_arm_prev_   = -2;
         uint64_t canopy_arm_change_ = 0;
-        // When video actually arrived, so the lock animation plays on the real
-        // event rather than on a timer. Zero while still acquiring.
-        uint64_t lock_locked_us_ = 0;
+        uint64_t canopy_warn_since_ = 0;   // the pack warning's start (kestrel_ui::pack_warning_since)
+        uint64_t canopy_heat_since_ = 0;   // the VTX heat warning's start (canopy::vtx_heat_since)
+        // The left blade's state word as last drawn at rest, and as it was when
+        // the arm state last changed: the word the wipe takes over.
+        char     canopy_tag_shown_[24] = {0};
+        char     canopy_tag_old_[24] = {0};
+        // The SAG track's 10 s average of the cell (ui/hud_battery.hpp).
+        kestrel_ui::CellSag canopy_sag_;
         // Link-acquired sweep. Zero until the radio has linked at least once,
         // which is also what says "do not draw the panels yet".
         bool     canopy_link_prev_  = false;
@@ -553,7 +584,7 @@ class OSD : public display::VideoListener {
         // looks connected and then reassembles itself. Holding the drop gets
         // the flicker protection instead: a link that blinks never leaves
         // CONNECTED, so there is no rebuild to suppress.
-        static constexpr uint64_t kLinkDropHoldUs = 1500000;   // 1.5s of silence
+        static constexpr uint64_t kLinkDropHoldUs = canopy::kLinkDropHoldUs;   // 1.5s of silence
         uint64_t hud_raw_down_us_ = 0;
         bool     hud_connected_   = false;
         // When the current connection began, and how many frames have been
@@ -567,18 +598,14 @@ class OSD : public display::VideoListener {
         // connection - and then the picture froze anyway, because that frame was
         // the whole of the backlog. Ten frames is a fifth of a second of real
         // video at 60fps and nothing a stray frame can fake.
-        static constexpr unsigned kFramesForVideo = 10;
+
         uint64_t hud_connected_since_us_ = 0;
-        std::atomic<unsigned> frames_since_connect_{0};   // the renderer counts, the HUD resets
+        // Pictures shown (the renderer counts), and the count when the HUD
+        // last saw an aircraft connect: kFramesForVideo since then is video on
+        // this link (the link warning's evidence).
+        static constexpr uint64_t kFramesForVideo = 10;
+        std::atomic<uint64_t> video_frames_{0}, connect_frames_{0};
         int  dist_shown() const { return dist_m_; }   // metres, -1 no ranging
-        // The acquiring screen runs for at least this long from the link edge,
-        // the same edge the canopy's rebuild sweep fires on. Without it the
-        // screen is hostage to how fast the air unit dumps its startup buffer:
-        // frames captured 16.7ms apart arrive 0-4ms apart, so ten of them land
-        // inside a few milliseconds and the screen is gone before it is seen.
-        static constexpr uint64_t kLockMinUs  = 1200000;   // 1.2s on screen
-        static constexpr uint64_t kLockFadeUs = 400000;    // last 0.4s fades
-        uint64_t lock_hold_until_us_ = 0;
         render::ImageId clock_tex = 0;   // canopy icons are vectors now (vec_icons.hpp)
         // Set by the radio, read by the HUD: atomics, no lock.
         std::atomic<float> vtx_cpu_c{0.0f};   // air-side SoC, cmd 0x05 byte 1
@@ -586,38 +613,17 @@ class OSD : public display::VideoListener {
         std::atomic<float> air_delay_ms{0.0f};    // air capture -> ground arrival
         std::atomic<bool>  air_delay_valid{false};
         std::atomic<bool>  vtx_temp_valid{false};
-        int menu_ar_power = 500;   // mW, stock's encoding (see kArPwrLevels)
-        int menu_ar_chan  = -1;   // -1 = AUTO
-        bool menu_ar_hop  = true;  // channel hopping (AUTO/ACS)
+        std::atomic<bool>  vtx_camera_hot{false};   // its camera off for heat (cmd 0x05 byte 29 bit 3)
+        std::atomic<bool>  vtx_fpvos{false};        // an fpvOS air unit: its heat protection (canopy::vtx_heat_warning)
         uint64_t serial_tab_us_ = 0;   // the SERIAL tab's last redraw
         uint64_t serial_rate_us_ = 0;  // its rates: the last counts, a second apart
         uint32_t serial_prev_ = 0;
         uint32_t serial_prev_bytes_ = 0;
         float    serial_bps_ = 0;               // bytes a second
         float    serial_rate_ = 0;             // frames a second
-        int menu_ar_maxbr = 0;     // index into kArMaxBrVals (0 = AUTO, no cap)
-        int menu_ar_maxexp = 8;    // index into kArMaxExpVals (8 = OFF)
-        int menu_ar_antiflicker = 0;   // index into kArAntiFlickerVals (0 = OFF)
-        int menu_ar_strips = 1;    // index into kArStripsVals (1 = 2 strips)
-        int menu_ar_maxbw = 4;     // index into kArMaxBwVals (0 = AUTO, 4 = 40 MHz)
-        int menu_ar_frame = 0;     // index into kArFrameVals (0 = SHORT, mode 2)
-        int menu_ar_maxmcs = 0;    // RADIO > Max MCS: 0 AUTO, n = MCS n-1 (Open8030)
-        int menu_ar_steady = 0;    // RADIO > Steady Latency: 0 OFF, 1 ON (Open8030)
-        int menu_ar_fw = 0;        // RADIO > VRX Radio Firmware: 0 STOCK, 1 OPEN8030
-        int menu_ar_profile = 1;   // RADIO > Link Profile: 0 LOW LATENCY, 1 BALANCED, 2 QUALITY (Open8030)
-        int menu_cam_ev       = 3;  // index into kEvSteps below (3 = 0.0 EV)
-        int menu_cam_sat      = 0;
-        int menu_cam_contrast = 0;  // 0-15: the config packs it into a nibble
-        int menu_cam_sharp    = 0;
-        int menu_cam_scene    = 0;
-        int menu_cam_wb       = 0;
-        int menu_cam_3dnr     = 0;   // index into kDnrVals
         bool menu_scan_open = false;   // AR8030 > Channel: the channel page is open
         int  menu_scan_sel = 0;        // its cursor: 0 AUTO, r + 1 the r-th channel by frequency
         std::atomic<bool> air_standby{false};   // as REPORTED by the air unit (TLV 0x12)
-        bool menu_ar_standby = false;  // the menu's value: seeded from air_standby,
-                                       // toggled to force standby on/off (momentary,
-                                       // never persisted - the air still overrides it)
         // Whether the VTX is ACTUALLY drawing standby power, inferred from
         // bytes 29-30 of the cmd 0x05 VTX telemetry frame rather than from
         // the TLV 0x12 standby report above - which was confirmed stuck
@@ -626,17 +632,11 @@ class OSD : public display::VideoListener {
         // 47C->64C in lockstep). See ar8030_link.cpp and
         // vtx-standby-detection-via-cmd05-bytes2930.md.
         std::atomic<bool> vtx_low_power{false};
-        int  menu_brightness = 50;     // HDMI connector brightness, 0..100
         // 30 s max-hold energy per radio channel index, and when it was last set
         // (0: never). As many as gnd::ScanSample carries: at 32 the radio's 42
         // channels wrote past the end of both arrays.
         int      scan_peak_dbm[64] = {0};
         uint64_t scan_peak_ts[64]  = {0};
-        int menu_fec_idx = 0; // Index into [1:1, 8:10, 8:12, 8:14, 1:2]
-        int menu_ack = 0; // 0: OFF, 1: ON
-        int menu_chan_auto = 1; // 1: AUTO channel hop, 0: FORCE fixed channel
-        int menu_stbc = 1; // 0: OFF, 1: ON
-        int menu_ldpc = 1; // 0: OFF, 1: ON
         
         // Track what has been applied/received to only send diffs
         int applied_video_mode = -1;
@@ -651,108 +651,39 @@ class OSD : public display::VideoListener {
         int applied_stbc = -1;
         int applied_ldpc = -1;
         int applied_pkt_size_idx = -1;
-        int menu_pkt_repeat = 0;
         int applied_pkt_repeat = -1;
-        float menu_ui_scale = 1.0f;
         float applied_ui_scale = -1.0f;
-        int menu_picture_scale = 100;   // whole-picture scale, percent (100 = full)
-        int menu_frame_mode = 0;        // FrameMode (frame_mode.hpp)
-        int menu_refresh_sync = 0;      // display::RefreshSync's mode, for the screen in use
-        int menu_sync_slice = 1;        // ... its slice: 1 or 2
-        int menu_sync_margin = 0;       // ... its margin, ms: 0..4
-
         int menu_tab = 0; // 0: Video, 1: RF
 
         bool show_all_adapters = false; // Default OFF
         bool bg_video_enabled = true;   // Default ON — use background.mp4
-        // Reactive HUD intensity: 0=OFF 1=SMALL 2=MEDIUM 3=EXTREME.
-        // MEDIUM is the tuned default (see kBankGain/kMaxOffset in msp_osd).
-        int  hud_reactivity = 2;
-        bool hud_debug = false;   // HUD > Debug Info: a line of radio details under the right panel
         // The trick HUD's effects (hud_tricks.cpp): sparks and embers in flight between frames, and
         // which landing, bank and new best they were last fired for.
         struct TrickSpark { float x, y, vx, vy, age, life, size, c[3]; int kind; };
         std::vector<TrickSpark> fx_sparks_;
         int64_t  fx_trick_ms_ = 0, fx_bank_ms_ = 0, fx_best_ms_ = 0, fx_ember_ms_ = 0;
         uint64_t fx_us_ = 0;
-        int trick_mode_ = 1;     // HUD > Trick Score, a motion::Tricks::Mode: OFF, AUTO, ON (motion/tricks.hpp, hud_tricks.cpp)
         uint32_t last_tricks_ver_ = 0;   // Tricks::version() last drawn (run)
 
-        // A row is "modified but not committed" from the moment left/right
-        // changes it until Enter applies it. Tracked as a flag per row rather
-        // than by diffing against the applied value: several rows have no
-        // committed twin to compare with, and a few (Overscan, MSP OSD) preview
-        // live, so equality would not mean "saved" for them anyway.
-        // kMenuRows is the most rows a tab may hold - it sizes menu_dirty[][] - not
-// how many are on screen at once. The list scrolls, so raising this costs one
-// bool per row and nothing else.
         // VIDEO, AR8030, HUD, DISPLAY, DVR, SYSTEM. DVR sits next to DISPLAY
         // because it is a thing you set; SYSTEM is last because it is a thing
         // you read.
         // INFO (6) and SERIAL (7) came later: they are the air unit's, listed after RADIO on its
         // blade (ui_side_tabs: SERIAL, then INFO), and numbered last so no other tab moves.
-        static const int kMenuTabs = 8, kMenuRows = 48;
+        static const int kMenuTabs = 9;   // ALERTS (8) last, so no other tab moves
         static const int kTabDvr = 4, kTabSystem = 5, kTabAirInfo = 6, kTabAirSerial = 7;
-        // DISPLAY rows, in the order they are listed. The tab is dispatched
-        // by row in half a dozen places, so the order lives here once and the
-        // dispatchers name the row rather than count to it. Refresh Sync and
-        // Sync Margin are listed only where the frame length can be set, Sync
-        // Margin only while Refresh Sync is NUDGE or FOLLOW, and Sync To not at
-        // all (hidden, its setting still read): the rows after them close up,
-        // so a listed index goes through disp_row(). Screen Mode, before them,
-        // never moves (its pending choice is menu_dirty[3][kDispScreenMode]).
-        enum DisplayRow {
-            kDispTheme = 0, kDispBgVideo, kDispPicture, kDispUiScale, kDispBrightness, kDispNoSignal,
-            kDispHdrAdvanced, kDispScreenMode, kDispRefreshSync, kDispSyncMargin, kDispFrameMode,
-            kDispSyncSlice
-        };
-        // SYSTEM rows, headers included, in the order they are listed.
-        enum SysRow {
-            kSysBuild = 0, kSysVersion, kSysDecoder, kSysWifi,
-            kSysHdrZone, kSysLicence, kSysArea, kSysCountry, kSysTimezone
-        };
-        int  menu_licence_ = 0;   // SYSTEM > Amateur Licence's mirror (zones::licensed())
         int  arm_seen_ = -1;      // the arm state last frame (frame_timers closes the menu on arming)
-        // One step on the Area, Country or Timezone row: the zone it lands on.
-        // Timezone is only listed for a country with more than one zone.
-        int  menu_step_zone(int row, int dir);
-        // HUD rows, in the order they are listed.
-        enum HudRow {
-            kHudRowStyle = 0, kHudRowBfOsd, kHudRowVoltage, kHudRowClock, kHudRowDynamic,
-            kHudRowTricks, kHudRowLibrary, kHudRowDebug
-        };
-        std::vector<int> hud_rows() const;   // the rows listed, by HudRow (osd_menu_rows.cpp)
-        // A row's help line, which for a few rows depends on the value it is
-        // showing; everything else gets its MenuItem::help back.
-        const char* menu_help_text(int tab, int i, const char* fallback);
-        // The HUD tab lists Canopy Voltage only with the canopy up, which moves the rows after it:
-        // the HudRow a listed row is, whatever is shown above it.
-        int hud_row(int shown) const;
-        // DISPLAY: the DisplayRow a listed index is, rows not listed skipped.
-        int disp_row(int shown) const;
-        // Amber line below a row's help, shown whatever its value; nullptr for none.
-        const char* menu_help_warning(int tab, int i);
-        bool menu_dirty[kMenuTabs][kMenuRows] = {};
-        void menu_mark_dirty(bool on);
-        // The committed value of a dirty row, as text, taken the moment the
-        // arrows first move it. The value column shows "Pending: from -> to"
-        // from this, and a row walked back to this text is clean again -
-        // text equality is the one test that needs no per-row table.
-        char menu_pending_from[kMenuTabs][kMenuRows][32] = {};
-        void menu_plain_value(int tab, int i, char* out, size_t cap);
-        // "menu: HUD > HUD Style: ARENA" in the log: a row opened to change it
-        // (how "edit"), and what was then applied ("live", "enter").
-        void menu_log_applied(const char* how);
+        kestrel_ui::RecordOnArm rec_on_arm_;   // DVR > Record on Arm, driven by frame_timers
+        int rec_ask_ = 0;                      // its ask, under osd_mutex (take_rec_on_arm)
+        std::string rec_ask_file_;
+        // The HUD tab: the rows every receiver lists (ui/menu_rows.hpp), on prefs_.
+        kestrel_ui::HudCaps hud_caps() const;
+        static kestrel_ui::UiPreferences hud_defaults();   // a fresh VRX Pro's
+        // prefs_ from `p`: HUD Style in range, and the theme drawn in.
+        void prefs_take(const kestrel_ui::UiPreferences& p);
+        kestrel_ui::DisplayCaps disp_caps() const;
+        kestrel_ui::DvrCaps dvr_caps() const;
         bool menu_show_all_adapters = false;
-        bool menu_bg_video = true;
-        int  menu_no_signal = base::kNoSignalIdle;
-        int  menu_hud_reactivity = 2;
-        bool menu_hud_debug = false;
-        int menu_trick_mode_ = 1;
-        // DVR Source row: 0 FPV, 1 SCREEN at 30 captures/s, 2 SCREEN at 60.
-        int  menu_dvr_source = 0;
-        int  menu_rec_mark = 1, menu_dvr_on_loss = 0;   // DVR > REC Mark, When Signal Lost (applied as stepped)
-        int  dvr_source_now() const;
         // What the menu asked of the link's parts, shown until each has
         // carried it out (hud/link_view.hpp).
         hud::Asked asked_;
@@ -777,65 +708,8 @@ class OSD : public display::VideoListener {
         render::ImageId live_ext_tex_ = 0;
         render::ImageId live_video_tex_ = 0;
 
-        // A row's possible values, discovered rather than declared.
-        //
-        // Returns how many it found and which one is current. A row whose
-        // handler cycles - almost all of them - is enumerated by stepping it
-        // and reading the value back; one that does not cycle inside the cap
-        // (a number with a range, say) reports 0 and is shown as a bare value.
-        static constexpr int kMenuOptMax = 12;
-        static constexpr int kMenuOptLen = 28;
-        int  menu_options(int tab, int index, char out[kMenuOptMax][kMenuOptLen], int* cur);
-        // The values either side of the current one, for a row that is a range
-        // rather than a set. Fills 2*span+1 entries with the centre at [span];
-        // an entry past the end of the range is left empty.
-        static constexpr int kMenuLadderSpan = 4;   // 9 entries; the draw shows what fits
-        int  menu_range_ladder(int tab, int index, int span,
-                               char out[kMenuOptMax][kMenuOptLen]);
-        // The ladder for whichever row is selected, worked out on the thread
-        // that owns the menu state and read by the one that draws it. Both
-        // ways of finding a row's values step the row's own handler, which is
-        // a write - doing that from the render thread raced every keypress.
-        void menu_refresh_options();
-        char menu_lad_[kMenuOptMax][kMenuOptLen] = {};
-        int  menu_lad_n_   = 0;
-        int  menu_lad_cur_ = 0;    // where the value in force sits in menu_lad_
-        int  menu_lad_tab_ = -1;
-        int  menu_lad_idx_ = -1;
-        // One press on a row that holds a set. Wraps for the arrows; stops at
-        // the ends while a row is being enumerated (menu_stepping_).
-        int  menu_step(int v, int dir, int n) const;
-        // Enumeration steps real handlers, so it is done once per row rather
-        // than per frame, and the answer is kept until the selection moves.
-        int  menu_opt_tab_ = -1, menu_opt_idx_ = -1, menu_opt_n_ = 0, menu_opt_cur_ = 0;
-        char menu_opt_[kMenuOptMax][kMenuOptLen] = {};
         // Which column has focus: 0 section, 1 setting, 2 value.
         int  menu_focus = 1;
-        // The row being changed (focus 2): its tab and label. OK and the
-        // arrows act on it only while it is still the row under the cursor
-        // (menu_edit_row_intact).
-        int  menu_edit_tab_ = -1;
-        std::string menu_edit_label_;
-        bool menu_edit_row_intact() const;
-        // True while a walk is enumerating a row's values by stepping its own
-        // handler. The step has to move the menu's mirror of the setting -
-        // that is what the walk reads back - but it must not apply it to the
-        // HUD or write it to the file on the way past.
-        bool menu_stepping_ = false;
-        // Rows that take effect the moment the arrows move them. Those are
-        // written to the settings file there and then, and never wear the
-        // pending mark: there is nothing left for Enter to apply.
-        bool menu_row_applies_live(int tab, int index) const;
-        // The menu has never been opened this boot, so the first open picks
-        // where to start rather than resuming a selection nobody made.
-        bool menu_first_open_ = true;
-
-        // One left/right step on a row, without a keypress. See the definition.
-        int  menu_first_selectable_row(int tab);
-        void menu_apply_change(int tab, int index, int dir);
-        // What one row's value reads as. See the definition.
-        void menu_value_text(int tab, int i, char* out, size_t cap);
-
         // ---- the canopy is the settings (render_frame, hud_menu.cpp) ----
         // OK on the live picture wakes the canopy: its two blades lift, and
         // Left/Right picks one. The left blade shows the goggle and the pilot,
@@ -857,32 +731,31 @@ class OSD : public display::VideoListener {
         uint64_t menu_anim_us_ = 0;
         // The sections each side holds, in order (menu_tab numbers); VIDEO is
         // left out while nothing is linked.
+        std::atomic<bool> has_beeper_{false};
         std::vector<int> ui_side_tabs(int side) const;
         // The picture's rectangle and where each blade is, in pixels.
         void ui_blade_rect(int side, int W, int H, float fh, float& x, float& y, float& w, float& h);
         // (draw_canopy_ui and draw_canopy_pick are with draw_canopy_hud: they
         // take its CanopyIn for the panel matrices.)
-        void draw_side_panel(int side, float x, float y, float w, float h, float u);
+        void draw_side_panel(int side, float x, float y, float w, float h, float u, const kestrel_ui::MenuView& v);
 
         // ---- the trick library (hud_trick_library.cpp): HUD > Trick Library, a page over the
-        // picture - each trick, a quad flying it, how it is flown, how often it has landed ----
+        // picture - each trick, a quad flying it, how it is flown, how often it has landed.
+        // Its keys are the model's (Controller::key, library_*): these follow it (ui_to_osd).
         bool     lib_open_ = false;
         int      lib_sel_ = 0;
         float    ui_lib_ = 0.0f;                 // its page, eased in and out
         uint64_t lib_t0_us_ = 0;                 // when the chosen trick's animation started
         std::vector<std::vector<motion::MovePose>> lib_paths_;   // each trick flown, 60 poses a second
-        void lib_open();
-        void lib_close();
-        void lib_key(int key);
         // Draws the page in the picture's rectangle (pixels), t its fade in.
         void draw_trick_library(int W, int H, float x, float y, float w, float h, float t);
         // ---- the channel page (osd_channel.cpp) ----
         int  chan_order_[64] = {};      // radio channel indices by frequency
         int  chan_order_n_ = 0;
+        // Opened and closed as the model's page is (ui_to_osd); its keys and
+        // what OK does are the model's (Controller::key, ui_own_apply).
         void chan_open();
         void chan_close();
-        void chan_key(int key);
-        int  chan_quietest() const;
         int  chan_bw_mhz() const;
         int  chan_tx_mw() const;
         // Draws the band in the rectangle (pixels); true while something on it
@@ -894,16 +767,9 @@ class OSD : public display::VideoListener {
         float    chan_bar_[64] = {}, chan_peak_[64] = {};        // dBm, by radio channel index
         bool     chan_bars_set_ = false;
         uint64_t chan_anim_us_ = 0, chan_shown_us_ = 0;
-        uint64_t chan_auto_refused_us_ = 0;   // OK on AUTO where it is not offered: its line says why, 3 s
         int      chan_shown_now_[64] = {}, chan_shown_peak_[64] = {};
         int      chan_shown_snr_ = 0, chan_shown_mcs_ = 0;
         bool     chan_shown_linked_ = false;
-        // SYSTEM > Time Zone (zones.hpp): the menu's mirror of the zone in force
-        // (-1 not set), walked by its Area / Country / Timezone rows, and the
-        // zones::generation() it was last seeded from.
-        int      menu_zone_ = -1;
-        uint32_t menu_zone_gen_ = 0;
-
         // ---- pixel-space pages (osd_screen.cpp) ----
         int   px_W_ = 0, px_H_ = 0;
         float px_cx_ = 0, px_cy_ = 0, px_sc_ = 1, px_a_ = 1;
@@ -1023,7 +889,6 @@ class OSD : public display::VideoListener {
             int   v_w = 0, v_h = 0, fps = 0;
             float mbps = 0.0f;
             float link_mbps = 0.0f;      // what the link carries at its MCS now (the radio's figure), 0 = unknown
-            char  debug[64] = {0};       // HUD > Debug Info's line under the right panel, "" = none
             bool  have_lat = false;
             float lat_med_ms = 0.0f;
             // SPLIT: each slice of the picture on its own, top to bottom (0: none).
@@ -1031,14 +896,11 @@ class OSD : public display::VideoListener {
             float lat_slice_ms[kLatSlices] = {0, 0, 0, 0};
             bool  vtx_temp_valid = false;
             float vtx_temp_c = 0.0f;
+            bool  vtx_camera_hot = false;   // its camera off for heat
+            bool  vtx_fpvos = false;        // an fpvOS air unit (kestrel-air)
             // Live standby, not the TLV enable/disable setting - see
             // OSD::vtx_low_power and ar8030-power-and-standby-verified.md.
             bool  vtx_low_power = false;
-            bool  rec_active = false;
-            unsigned rec_secs = 0;
-            // REC gone off by itself, the card no longer taking it: what the
-            // DVR said ("CARD FULL"), shown where REC was for 5 s; "" else.
-            char  rec_failed[16] = {0};
             // Left panel
             BfTelem bf;
             float vrx_temp_c = 0.0f;
@@ -1095,11 +957,10 @@ class OSD : public display::VideoListener {
             float bg_r = 0.005f, bg_g = 0.015f, bg_b = 0.04f;   // deep midnight blue
             // The video (frame_video) and the lock (draw_backdrop).
             uint64_t now_us = 0;
-            VideoState vs = VideoState::BACKGROUND, prev_vs = VideoState::BACKGROUND;
+            VideoState vs = VideoState::Background, prev_vs = VideoState::Background;
             float trans_t = 0.0f;
             bool  video_active = false;
-            bool  seen_this_link = false, acquiring = false, holding = false, lock_screen = false;
-            float lock_fade = 0.0f;
+            bool  seen_this_link = false;
             // The arena panels' layout (draw_arena_left).
             float panel_width = 0.0f, panel_height = 0.0f, slant_offset_x = 0.0f, slant_offset_y = 0.0f;
             float bx = 0.0f, rx = 0.0f, bg_bx = 0.0f, bg_rx = 0.0f, panel_bottom_y = 0.0f;
@@ -1109,6 +970,7 @@ class OSD : public display::VideoListener {
             float dim = 1.0f;
             int   rung = -1;                     // the MCS rung (kMcsLadder), -1 none
             float snr_norm = 0.0f, quality = 0.0f;
+            kestrel_ui::arena::View arena;       // what the arena panels say (draw_arena_left)
         };
         bool frame_begin(Frame& f);              // false: the gallery drew this frame
         void frame_take(Frame& f);
@@ -1116,6 +978,7 @@ class OSD : public display::VideoListener {
         void frame_video(Frame& f);
         void frame_wings(Frame& f);              // the side panels' matrices
         void measure_link(Frame& f);
+        kestrel_ui::arena::View arena_view(Frame& f);   // hud_arena.cpp
         void air_pwr_text(const gnd::LinkStats& link, char* out, size_t n) const;
         void draw_backdrop(Frame& f);            // hud_idle.cpp
         void draw_idle_title(Frame& f);
@@ -1141,13 +1004,19 @@ class OSD : public display::VideoListener {
         // flash the screen edge.
         float link_edge_a_     = 0.0f;   // edge glow intensity, faded 0..1
         int   link_edge_shown_ = 0;      // level whose colour the glow wears
+        canopy::EdgeBreath link_edge_breath_;   // the glow's breath, from the warning's start
         uint64_t link_edge_ts_ = 0;      // last glow update, for the fade
         // Repaint at ~30 Hz while the link is up or the glow is moving: frames
         // normally drive the repaint, and a stall - the thing being warned
         // about - is exactly when they stop.
         bool  link_watch_      = false;
-        bool  link_edge_on_    = true;   // settings: link_edge_warning
+        // The video link's warning (osd_frame.cpp), as every receiver judges it:
+        // no hold, the blocks and their colour follow the link as it is.
+        kestrel_ui::LinkWarning link_warning_{0, 3000000};
         uint64_t loop_start_us_ = 0;     // when the last frame began, for pacing
+        // SYSTEM > FPS Counter (ui/frame_rate.hpp): the HUD's frames, counted by
+        // run() and drawn top right by draw_top_strip(); the OSD thread only.
+        kestrel_ui::FrameRate frame_rate_;
         // Render pacing (see OSD::run). An animation asked for another frame
         // (drawn 16.7 ms after the last one started, not at once); new MSP
         // data arrived (redrawn only if what the HUD shows from it changed).
@@ -1176,7 +1045,26 @@ class OSD : public display::VideoListener {
         // The Back button (and Esc on a keyboard). On the live picture it opens
         // the gallery; with the menu open it closes it, as M does.
         static constexpr int kKeyBack = 0x105;
+        // A key from a keyboard or the evdev keys (WASD, arrows, Enter, M, Back).
         void handle_key(int key);
+        // A key as every receiver's UI takes it (the front panel's, via
+        // platform::NativePanel).
+        void handle_key(kestrel_ui::Key k);
+        // The low-battery alarm, as every receiver sounds it
+        // (ui/battery_alarm.hpp): this box's supply, calibrated and judged by
+        // HUD > Battery Type and Cells, and the quad's (its FC's batt_alert).
+        // The tone the front buttons' thread plays now: 0 none, 1 low, 2 critical.
+        int battery_alarm(uint64_t now_us);
+        // ALERTS: the box has a beeper (the front panel's thread says so,
+        // app/input.cpp), and whether a sound of `kind` (ui/beeps.hpp) is on.
+        void set_has_beeper(bool on) { has_beeper_.store(on, std::memory_order_relaxed); }
+        // Calibrate Screen's beep to play now (platform::PanelTone's value), -1 none.
+        int take_cal_tone();
+        bool beep_on(int kind);
+        // DVR > Record on Arm's ask of the recorder, taken by the front
+        // panel's thread (app/input.cpp), which records and beeps as REC does:
+        // 0 nothing, 1 start, 2 stop `file` (only if it is still the one open).
+        int take_rec_on_arm(std::string& file);
         void set_ui_scale(float v);
         void set_decoder_name(std::string name) { decoder_name = name; }
         // The screen in use (display/screen_id.h, "" if none) and the settings
@@ -1190,45 +1078,12 @@ class OSD : public display::VideoListener {
         std::string get_decoder_name() const { return decoder_name; }
         // The air unit takes the Max Bandwidth cap (kestrel-air with the feature).
         std::atomic<bool> air_max_bw_{false};
-        // RF tab contents for the AR8030, built from rf_caps: {label, field id}.
-        std::vector<std::pair<const char*, int>> ar_rf_items() const;
+        kestrel_ui::RadioCaps radio_caps() const;
 
-        // One source of truth for the menu rows. Both the renderer and the
-        // key handler use this, so a row cannot be added or removed without the
-        // navigation bounds following - removing the Reboot row previously left
-        // a hardcoded count of 7 against 6 rows, letting the cursor land on a
-        // row that did not exist.
-        // help is what the setting does, in a line. Several of these are not
-        // self-evident from a two-word label - "Voltage: PER CELL" does not say
-        // why you would want that - and the menu has the room to say so.
-        // Empty is fine; the line is simply not drawn.
-        // type: 0 a reading, 1 a setting, 2 a section header, 3 an action.
-        // An action has no values to walk; the value column shows what Enter
-        // does (hint) and, for one that runs a while, how it is going.
-        // type: 0 a reading, 1 a setting, 2 a group's name, 3 an action, 4 a reading
-        // whose label is the text, wrapped at ", " over as many lines as it takes.
-        // off: a setting the linked air unit does not take (the stock air app),
-        // listed as a reading and drawn dimmed; its help says why.
-        struct MenuItem { const char* label; int type; const char* help = nullptr;
-                          const char* hint = nullptr; bool off = false; };
-        // The analog receiver's tabs (analog_tab): their rows by id, each
-        // row's item, and what a step, Enter and the value column do.
-        std::vector<std::pair<const char*, int>> analog_items(int tab) const;
-        MenuItem analog_item(const char* label, int id) const;
-        void analog_row_change(int id, int dir);
-        void analog_row_value(int id, char* buf, size_t cap) const;
-        void analog_row_enter(int id);
-        int  sys_diag_row() const;   // SYSTEM's Diagnostic Capture while ANALOG, else -1
-        void menu_action_status(int tab, int i, char* hint, size_t hcap,
-                                char* status, size_t scap);
-        std::vector<MenuItem> menu_items(int tab) const;
-        MenuItem video_mode_item() const;
-        static const char* menu_intern(const std::string& s);
         void set_video_mode_names(const std::vector<std::string>& n, int current,
                                   const std::vector<uint16_t>& needs = {}) {
             video_mode_names = n;
             video_mode_needs = needs;
-            if (current >= 0 && current < (int)n.size()) menu_video_mode = current;
         }
         // A mode the air unit runs: one its info lists, or its features give.
         bool video_mode_ok(int i) const {
@@ -1238,6 +1093,37 @@ class OSD : public display::VideoListener {
         }
         int get_drift_request() { int d = drift_request; drift_request = 0; return d; }
     private:
+        // ---- the menu on the model every receiver shares (ui/, osd_ui.cpp) ----
+        kestrel_ui::Model ui_;
+        kestrel_ui::Controller ui_ctl_{ui_};
+        uint64_t ui_refreshed_us_ = 0;            // ui_update's last, while the menu is drawn
+        std::unique_ptr<kestrel_ui::ReceiverControls> ui_rc_;
+        size_t ui_rc_modes_ = 0;                  // the video modes ui_rc_ was made with
+        // The model's backend from this receiver now: the shared controls,
+        // this receiver's own rows, its caps and the UI's preferences.
+        void ui_update(uint64_t now);
+        // A change to a row (Controller::apply_receiver), and the UI's
+        // preferences taken and saved (Controller::save_preferences).
+        std::string ui_apply(const std::string& id, int value);
+        void ui_save(const kestrel_ui::UiPreferences& p);
+        // This receiver's own rows (osd_menu_rows.cpp): each as a control, and
+        // a change to one (false: not one of them). A player to start or stop
+        // is left for whoever holds osd_mutex to do once it is let go.
+        void ui_own_controls(kestrel_ui::BackendState& b);
+        bool ui_own_apply(const std::string& id, int value);
+        // The id of the row under the cursor ("" none).
+        std::string ui_selected_id();
+        bool ui_player_start_ = false, ui_player_stop_ = false;
+        // A key into the model (and the menu: lines the bench's menu walker reads).
+        void ui_key(kestrel_ui::Key k);
+        // The model's menu into the fields the canopy's motion and the rest of
+        // the OSD read (menu_open, ui_stage_, ui_side_, menu_tab, menu_index,
+        // menu_focus), and what the OSD changed itself back into the model
+        // (closed on arming, opened by --menu or a screen mode's question).
+        void ui_to_osd();
+        void ui_from_osd();
+        // The menu woken: what it shows read in again from what is in force.
+        void menu_seed_on_open();
         // ---- the parts, as the HUD reads them (watched in the constructor) ----
         // Our radio, the air unit's radio, its encoder, the unit itself and its
         // camera wake the HUD when they change; our radio's scans and video
@@ -1275,13 +1161,6 @@ class OSD : public display::VideoListener {
         // unit's settings into the menu - and the renderer's latency samples,
         // before anything reads them.
         void sync_radio();
-        // The camera rows from the config restored and pushed, or as the air
-        // unit reports it: raw wire values in, the index lookups into the
-        // label tables in the .cpp, where those tables live. Under osd_mutex.
-        void apply_camera_config(int ev_x10, int sat, int contrast, int sharp,
-                                 int scene, int awb, int angle,
-                                 int dnr3d, int focus);
-        void apply_camera_dnr(int dnr3d);
         void apply_chan_scan(const gnd::ScanSample& sc);
         void log_csv_row();                        // a link CSV row, each second (under osd_mutex)
         void* csv_fp = nullptr;                    // FILE* for /tmp/kestrel-adapt.csv (lazy-opened)
@@ -1307,6 +1186,26 @@ class OSD : public display::VideoListener {
         void test_init();
         void test_frame();
         void set_frame_hook(std::function<void(int w, int h)> fn) { frame_hook_ = std::move(fn); }
+        // Its preferences taken whole, as the menu takes them, with no saving
+        // and nothing they set going (the card's logs).
+        void test_take_prefs(const kestrel_ui::UiPreferences& p) { prefs_take(p); }
+        // The renderer's measured picture rate (update_stats), for tools with no
+        // renderer.
+        void test_set_framerate(int fps) { osd_vars.current_framerate = fps; }
+        // The latency history forgotten: the next scene's figures alone.
+        void test_clear_latency() { osd_vars.latency_ring.clear(); }
+        // The flight controller's figures as given (nullptr: its own again).
+        void test_set_telem(const BfTelem* t) { msp_osd.test_set_telem(t); }
+        // The flight controller's screen and what was read off it gone, as
+        // when an aircraft goes away - nothing heard by it.
+        void test_reset_fc_screen() { msp_osd.reset_screen(); }
+        void test_freeze_telem() { msp_osd.test_freeze_telem(); }
+        void test_silence_telem() { msp_osd.test_silence_telem(); }
+        // This box's own temperature and supply, in place of its readers'.
+        void test_set_local(float temp_c, float volts) {
+            test_local_ = true;
+            vrx_temp_md_ = (int)(temp_c * 1000.0f); vrx_temp_cached_ = temp_c; vrx_volts_cached_ = volts;
+        }
 
     
 };

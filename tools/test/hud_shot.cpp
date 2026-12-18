@@ -4,7 +4,7 @@
 // pressed as the buttons would, and each screen it draws written to OUTDIR as
 // a PNG, with a digest of its pixels:
 //
-//   hud_shot OUTDIR [canopy | arena | arena_full | off] [render node]
+//   hud_shot OUTDIR [canopy | arena | arena_full | off | scenes] [render node]
 //
 // canopy (the default) takes the idle screen, the HUD, every tab of the
 // menu and the channel page, and with HUD_SHOT_DVR the gallery; the other
@@ -12,17 +12,34 @@
 // tricks: a trick landed, a combo, the flight's card. The render node is
 // /dev/dri/renderD128 unless given.
 //
+// canopy then draws, and scenes draws alone, the UI simulator's scenes
+// (ui/sim_scenes.hpp: the same states kestrel-ui-shot draws on the AR9311s'
+// LVGL engine), each as sim_<name>.png and sim_<name>.pam - the frame as the
+// HUD hands it to the display, premultiplied RGBA with its alpha, which the
+// sheet (tools/ui_sim_sheet.cpp, tools/ui_sim.sh) needs: the VRX Pro's live
+// screen drops pixels of alpha 0 over the video, its screen recording keeps
+// them.
+//
+// With no render node (a container, a Mac's VM) - or HUD_SHOT_SURFACELESS set
+// - it draws on Mesa's software rasteriser instead (llvmpipe, EGL's
+// surfaceless platform, the frames in a pbuffer): the same GLES code, close
+// to the goggle's pictures but not the same pixels (the rasteriser's own
+// rounding and blending). HUD_SHOT_HEIGHT=720 draws a 1280x720 screen in
+// place of 1920x1080.
+//
 // Not a ctest: it needs a GPU, and its pictures are this machine's (its
 // fonts, its driver). What it is for is a change to how the HUD is drawn
 // that should change nothing: the same digests before and after, on the
 // same machine. The animations run on the clock, so each screen is taken
 // once they have settled.
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <string>
@@ -34,6 +51,8 @@
 
 #include "base/settings.hpp"
 #include "display/drm.hpp"
+#include "display/settings.hpp"
+#include "dvr/dvr.hpp"
 #include "dvr/dvr_library.hpp"
 #include "kestrel_gnd_config.h"
 #include "platform/platform.hpp"
@@ -41,10 +60,14 @@
 #include "base/time_util.h"
 #include "hud/osd.hpp"
 #include "hud/parts.hpp"
+#include "tools/test/fake_parts.hpp"
 #include "motion/tricks.hpp"
 #include "hud/settings.hpp"
 #include "region/zones.hpp"
 #include "render/gl_context.hpp"
+#include "hal/wifi_ap.hpp"
+#include "ui/sim_scenes.hpp"
+#include "ui/clock.hpp"
 
 // The version SYSTEM shows, the same in every build: the stamp's own would
 // put a new build time on that tab each build (the library's is not linked
@@ -65,6 +88,40 @@ uint64_t fnv(const std::vector<uint8_t>& v) {
     return h;
 }
 
+// The frame as it is, premultiplied RGBA with its alpha (PAM, as
+// kestrel-ui-shot's Display::dump writes, though that one's is straight).
+void write_pam(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) { perror(path.c_str()); return; }
+    fprintf(f, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", g_w, g_h);
+    fwrite(g_pixels.data(), 1, g_pixels.size(), f);
+    fclose(f);
+}
+
+// The HUD's layer with no display: a pbuffer the size of the screen, on the
+// surfaceless EGL display (GlContext::init_surfaceless). Its frames are read
+// by the frame hook before present(), and go nowhere.
+class PbufferLayer final : public display::HudLayer {
+public:
+    PbufferLayer(int w, int h) : w_(w), h_(h) {}
+    ~PbufferLayer() override {
+        if (surface_ != EGL_NO_SURFACE) eglDestroySurface(GlContext::instance().display(), surface_);
+    }
+    bool init() override {
+        const EGLint a[] = { EGL_WIDTH, w_, EGL_HEIGHT, h_, EGL_NONE };
+        surface_ = eglCreatePbufferSurface(GlContext::instance().display(), GlContext::instance().config(), a);
+        if (surface_ == EGL_NO_SURFACE) { fprintf(stderr, "no pbuffer (0x%x)\n", eglGetError()); return false; }
+        return true;
+    }
+    void begin() override {
+        eglMakeCurrent(GlContext::instance().display(), surface_, surface_, GlContext::instance().context());
+    }
+    void present(const display::Tile&) override { glFinish(); }
+private:
+    int w_, h_;
+    EGLSurface surface_ = EGL_NO_SURFACE;
+};
+
 void write_png(const std::string& path) {
     // Over black, as the screen shows it with no picture behind: the frame is
     // premultiplied RGBA, so its colour is what it adds. cairo's RGB24 is
@@ -82,90 +139,7 @@ void write_png(const std::string& path) {
     cairo_surface_destroy(s);
 }
 
-// The parts the HUD shows (system/), as plain fakes: each holds the state it
-// is given and wakes its watcher, and numbers what it is asked without
-// carrying it out - nothing here is a radio. All on this one thread.
-uint32_t g_seq = 0;
-Ticket ask(int value) { return Ticket{++g_seq, value}; }
-
-template <class I> class Fake : public I {
-public:
-    using S = decltype(std::declval<const I&>().state());
-    S s{};
-    S state() const override { return s; }
-    uint32_t version() const override { return v_; }
-    void watch(bus::Waker* w) override { w_ = w; }
-    void publish() { v_++; if (w_) w_->poke(); }
-protected:
-    uint32_t v_ = 0;
-    bus::Waker* w_ = nullptr;
-};
-struct FakeCamera : Fake<air::Camera> {
-    Ticket set(air::CameraField, int v) override { return ask(v); }
-    Ticket set_mode(int i) override { return ask(i); }
-};
-struct FakeEncoder : Fake<air::Encoder> {
-    Ticket set_max_bitrate(int kbps) override { return ask(kbps); }
-    Ticket set_max_exposure(int us) override { return ask(us); }
-    Ticket set_antiflicker(int hz) override { return ask(hz); }
-    Ticket set_strips(int n) override { return ask(n); }
-};
-struct FakeAirRadio : Fake<air::Radio> {
-    Ticket set_tx_power(int mw) override { return ask(mw); }
-    bool take_resend(air::Resend&) override { return false; }
-    uint64_t resends_dropped() const override { return 0; }
-};
-struct FakeUnit : Fake<air::Unit> {
-    Ticket set_standby(bool on) override { return ask(on); }
-    Ticket set_logs(bool on) override { return ask(on); }
-};
-struct FakeFc : air::Fc {
-    std::deque<air::FcChunk> q;
-    bus::Waker* w = nullptr;
-    bool take(air::FcChunk& c) override {
-        if (q.empty()) return false;
-        c = q.front();
-        q.pop_front();
-        return true;
-    }
-    bool pending() const override { return !q.empty(); }
-    uint64_t dropped() const override { return 0; }
-    void watch(bus::Waker* x) override { w = x; }
-    void push(const air::FcChunk& c) {
-        const bool was_empty = q.empty();
-        q.push_back(c);
-        if (was_empty && w) w->poke();
-    }
-};
-struct FakeRadio : Fake<gnd::Radio> {
-    std::deque<gnd::ScanSample> scans;
-    std::deque<float> rates;
-    Ticket set_firmware(int firmware) override { return ask(firmware); }
-    Ticket set_link_profile(int profile) override { return ask(profile); }
-    Ticket set_frame(int mode) override { return ask(mode); }
-    Ticket set_max_mcs(int mcs) override { return ask(mcs); }
-    Ticket set_max_bandwidth(int mhz) override { return ask(mhz); }
-    Ticket set_steady(bool on) override { return ask(on); }
-    Ticket set_channel(int) override { return ask(0); }
-    Ticket set_channel_auto(bool hop) override { return ask(hop); }
-    void search_channels() override {}
-    void scan_screen(bool) override {}
-    void bind() override {}
-    void region_changed() override {}
-    bool take_scan(gnd::ScanSample& sc) override { return take(scans, sc); }
-    bool take_rate(float& mbps) override { return take(rates, mbps); }
-    uint64_t dropped() const override { return 0; }
-    void scan(const gnd::ScanSample& sc) { scans.push_back(sc); if (w_) w_->poke(); }
-    void rate(float mbps) { rates.push_back(mbps); if (w_) w_->poke(); }
-private:
-    template <class T> static bool take(std::deque<T>& q, T& out) {
-        if (q.empty()) return false;
-        out = q.front();
-        q.pop_front();
-        return true;
-    }
-};
-struct FakeTiming : Fake<gnd::Timing> {};
+using namespace fake_parts;
 
 struct Rig {
     FakeCamera camera;
@@ -181,7 +155,14 @@ struct Rig {
     OSD* osd = nullptr;
     std::string out;
     int shots = 0;
+    // Each picture's latency (video()): its stages scaled to lat_ms, and
+    // strips > 1 timed strip by strip.
+    float lat_ms = 26.0f;
+    int strips = 0;
+    float strip_ms[kLatSlices] = {0, 0, 0, 0};
+    bool video_on = true;   // pictures arriving (a scene's link lost: none)
 
+    uint64_t scanned_ms_ = 0;
     void frames(int ms) {
         const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
         while (std::chrono::steady_clock::now() < end) {
@@ -193,12 +174,44 @@ struct Rig {
     void video(int ms) {
         const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
         int n = 0;
+        // The rate the renderer would measure: 60 while pictures arrive.
+        osd->test_set_framerate(video_on ? 60 : 0);
         while (std::chrono::steady_clock::now() < end) {
-            if (n % 60 == 0) radio.rate(st.video_mbps);   // the radio's, each second
+            // The radio's report, fresh each frame (ReceiverControls counts a
+            // link 6 s old as gone).
+            if (st.link.active) { st.link.last_update_ms = kestrel_ui::monotonic_us() / 1000; radio.publish(); }
+            // The radio's channel scan while linked, as the AR9311 sim's
+            // (RADIO > Channel opens on one).
+            const uint64_t now_ms = kestrel_ui::monotonic_us() / 1000;
+            if (st.link.state == gnd::kLinkUp && now_ms - scanned_ms_ >= 500) {
+                scanned_ms_ = now_ms;
+                radio.scan(sim_scan(now_ms, st.link.tx_freq));
+            }
+            if (!video_on) { osd->test_frame(); std::this_thread::sleep_for(std::chrono::milliseconds(16)); continue; }
+            if (n % 60 == 0) {
+                radio.rate(st.video_mbps);   // the radio's, each second
+                // The renderer's latency statistics, each second, from the
+                // same stages as the pictures' below; and the air's part of
+                // it (gnd::Timing), so ARENA shows capture to scan-out, as
+                // the AR9311 sim's does.
+                const float k = lat_ms / 26.0f;
+                latency_stats ls{};
+                ls.proc_latency.avg = 4.0f * k; ls.tx_latency.avg = 9.0f * k;
+                ls.decoding_latency.avg = 5.0f * k; ls.display_latency.avg = 8.0f * k;
+                ls.total_latency.avg = ls.total_latency.max = lat_ms;
+                osd->update_stats(60, ls);
+                timing.s.air_delay_ms = 13.0f * k; timing.s.air_delay_valid = true;
+                timing.publish();
+            }
             osd->notify_video_frame(n++ % 30 == 0);
             LatencyFrame lf{};
-            lf.processing_ms = 4.0f; lf.net_ms = 9.0f; lf.dec_ms = 5.0f; lf.disp_ms = 8.0f;
+            const float k = lat_ms / 26.0f;
+            lf.processing_ms = 4.0f * k; lf.net_ms = 9.0f * k; lf.dec_ms = 5.0f * k; lf.disp_ms = 8.0f * k;
             lf.pace_ms = 16.7f; lf.video_mbps = 18.0f; lf.rf_mbps = 24.0f;
+            if (strips > 1) {
+                lf.nslices = (uint8_t)strips;
+                for (int i = 0; i < strips && i < kLatSlices; i++) lf.slice_ms[i] = strip_ms[i];
+            }
             osd->add_latency_frame(lf);
             osd->test_frame();
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
@@ -217,6 +230,18 @@ struct Rig {
         snprintf(path, sizeof(path), "%s/%02d_%s.png", out.c_str(), shots++, name);
         write_png(path);
         printf("%016llx %s\n", (unsigned long long)fnv(g_pixels), name);
+        fflush(stdout);
+    }
+    // A scene of the simulator's (ui/sim_scenes.hpp): sim_<name>.png and .pam.
+    void scene_shot(const char* name, int settle_ms) {
+        if (settle_ms > 0) video(settle_ms);
+        g_want = true;
+        osd->test_frame();
+        g_want = false;
+        const std::string base = out + "/sim_" + name;
+        write_png(base + ".png");
+        write_pam(base + ".pam");
+        printf("%016llx sim_%s\n", (unsigned long long)fnv(g_pixels), name);
         fflush(stdout);
     }
     void publish() {
@@ -254,16 +279,25 @@ struct Rig {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // DISPLAY > Refresh Sync, as the VRX Pro has it (platform/pc.cpp): before
+    // anything asks platform::caps().
+    setenv("KESTREL_SIM_REFRESH_SYNC", "1", 1);
     if (argc < 2) {
-        fprintf(stderr, "usage: %s OUTDIR [canopy|arena|arena_full|off] [render node]\n", argv[0]);
+        fprintf(stderr, "usage: %s OUTDIR [canopy|arena|arena_full|off|scenes] [render node]\n", argv[0]);
         return 2;
     }
     const std::string style = argc > 2 ? argv[2] : "canopy";
     const char* node = argc > 3 ? argv[3] : "/dev/dri/renderD128";
-    const int overlay = style == "off" ? 0 : style == "canopy" ? 1 : style == "arena" ? 2 : style == "arena_full" ? 3 : -1;
+    const bool scenes_only = style == "scenes";
+    const int overlay = style == "off" ? 0 : (style == "canopy" || scenes_only) ? 1 : style == "arena" ? 2 : style == "arena_full" ? 3 : -1;
     if (overlay < 0) { fprintf(stderr, "unknown style %s\n", style.c_str()); return 2; }
-    const int fd = open(node, O_RDWR | O_CLOEXEC);
-    if (fd < 0) { perror(node); return 1; }
+    const char* hs = getenv("HUD_SHOT_HEIGHT");
+    const int screen_h = hs && atoi(hs) == 720 ? 720 : 1080, screen_w = screen_h == 720 ? 1280 : 1920;
+    // The render node, or failing that (or asked) Mesa's software rasteriser.
+    const int fd = getenv("HUD_SHOT_SURFACELESS") ? -1 : open(node, O_RDWR | O_CLOEXEC);
+    const bool surfaceless = fd < 0;
+    if (surfaceless && !getenv("HUD_SHOT_SURFACELESS"))
+        fprintf(stderr, "%s: %s - drawing on the software rasteriser (surfaceless EGL)\n", node, strerror(errno));
 
     // The settings it starts with: what the goggle has by default, but the
     // clock (which would differ between two runs), the background clip and
@@ -282,16 +316,30 @@ int main(int argc, char** argv) {
     auto dev = std::make_shared<DrmDevice>(settings);
     dev->drm_fd = fd;
     dev->output_list = new modeset_output();
-    dev->output_list->mode.hdisplay = 1920;
-    dev->output_list->mode.vdisplay = 1080;
+    dev->output_list->mode.hdisplay = screen_w;
+    dev->output_list->mode.vdisplay = screen_h;
     dev->output_list->mode.vrefresh = 60;
-    if (!GlContext::instance().init(fd, false)) return 1;
+    // What a 1080p60 screen lists (display/drm.hpp's test_modes): Screen
+    // Mode, Calibrate Screen and Refresh Sync read it as the VRX Pro's.
+    // Refresh Sync as main.cpp starts it (platform/kms_gles.cpp): the saved
+    // value, AUTO by default (display/settings.hpp).
+    dev->set_sync_mode(settings.get(display::setting::display_lock("")));
+    dev->test_modes = {{screen_w, screen_h, 60}, {screen_w, screen_h, 50}, {screen_w, screen_h, 30},
+                       {1280, 720, 60}, {1280, 720, 50}};
+    if (surfaceless ? !GlContext::instance().init_surfaceless() : !GlContext::instance().init(fd, false)) return 1;
+    if (surfaceless) printf("GL renderer: %s\n", "(surfaceless)");
 
     Rig r;
     r.out = argv[1];
     std::atomic<bool> stop{false};
-    OSD osd(r.parts, settings, dev, platform::make_canvas(), platform::make_hud_layer(*dev), 1000, &stop, false);
+    std::unique_ptr<display::HudLayer> layer;
+    if (surfaceless) layer.reset(new PbufferLayer(screen_w, screen_h));
+    else layer = platform::make_hud_layer(*dev);
+    OSD osd(r.parts, settings, dev, platform::make_canvas(), std::move(layer), 1000, &stop, false);
     r.osd = &osd;
+    // The VRX Pro's buzzer, as app/input.cpp says it has one: ALERTS'
+    // sounds, as the AR9311 sim's (menu_caps beeper).
+    osd.set_has_beeper(true);
     osd.set_frame_hook([](int w, int h) {
         if (!g_want) return;
         g_w = w; g_h = h;
@@ -313,6 +361,171 @@ int main(int argc, char** argv) {
     }
     osd.test_init();
 
+    if (scenes_only) {
+        // The simulator's scenes, each from the state the one before left:
+        // the menu folded, then the scene's link, flight, recording, icons,
+        // latency and menu tab set, and a settled frame taken.
+        using kestrel_ui::sim::Link;
+        const int kRight = 0x103, kLeft = 0x104, kOk = 13, kBack = OSD::kKeyBack;
+        bool menu_open = false, picker_only = false;
+        const int kDown = 0x102;
+        osd.set_video_resolution(1920, 1080);
+        for (const auto& sc : kestrel_ui::sim::scenes()) {
+            // Back out of it: a tab, then the picker (the picker alone: once).
+            if (menu_open) { r.key(kBack); if (!picker_only) r.key(kBack); menu_open = false; picker_only = false; }
+            // Arm state and recording let go for a frame (ui/sim_scenes.hpp).
+            {
+                BfTelem t;
+                // With no air unit, none heard - not the scrape of an earlier
+                // scene's FC screen (betaflight_osd's DISARMED and ACRO).
+                if (sc.link != Link::None) osd.test_set_telem(&t); else osd.test_silence_telem();
+                DvrRecorder::instance().test_force_recording(false);
+                // The flight controller's screen cleared - over the link, so
+                // only with an air unit there: with none, the clear would be
+                // the flight controller heard, and an idle scene would show
+                // the panels of an aircraft that never was.
+                // With none, the screen and what was read off it are let go
+                // as when an aircraft goes away (MspOsd::reset_screen), or an
+                // earlier scene's text (DISARMED, ACRO) is what it reads.
+                if (sc.link != Link::None) r.fc_screen({});
+                else osd.test_reset_fc_screen();
+                r.frames(50);
+            }
+            // The scene starts on the clock's 400 ms grid (ui/sim_scenes.hpp):
+            // the HUD's clock (get_time_us, CLOCK_MONOTONIC) waited for.
+            {
+                const uint64_t phase = kestrel_ui::monotonic_us() % kestrel_ui::sim::kPhaseUs;
+                if (phase) std::this_thread::sleep_for(std::chrono::microseconds(kestrel_ui::sim::kPhaseUs - phase));
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            auto elapsed = [&] {
+                return (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            };
+            // The scene's state put on the parts (first: all of it; a step's
+            // later: what a step changes, the latency kept unless it moved).
+            auto put = [&](const kestrel_ui::sim::Scene& s, const kestrel_ui::sim::Scene* was) {
+                const bool up = s.link == Link::Up;
+                // A step closing the picker: BACK, as a pilot.
+                if (was && was->menu_pick >= 0 && s.menu_pick < 0 && picker_only) {
+                    osd.handle_key(kBack); menu_open = picker_only = false;
+                }
+                // The picture's size as the decoder last gave it
+                // (display/renderer.cpp): none before a picture, kept through
+                // a loss - as the AR9311 sim's backend.video.
+                const bool pictures = up && !s.camera_hot;   // the camera off for heat: none
+                if (pictures) osd.set_video_resolution(1920, 1080);
+                else if (!was) osd.set_video_resolution(0, 0);
+                r.st.link.state = up ? gnd::kLinkUp : 0;
+                // The radio reporting (active, stamped each frame: video()),
+                // as the AR9311 sim's: its menus' rows need it for an air unit.
+                r.st.link.active = s.link != Link::None;
+                r.st.link.last_update_ms = kestrel_ui::monotonic_us() / 1000;
+                r.st.link.snr = s.snr_db;
+                r.st.link.mcs = r.st.link.rx_mcs_val = s.mcs_index();
+                r.st.link.rx_data_rate_kbps = (uint32_t)(s.link_mbps * 1000.0f);
+                r.st.link.tx_freq = r.st.link.rx_freq = s.freq_mhz;
+                r.st.link.bw_step = s.bw_step();
+                r.st.link.air_pwr_mw = s.air_mw;
+                r.st.link.gains_cur = s.gains_cur; r.st.link.gains_max = s.gains_max;
+                r.st.link.fec_error = s.fec_error;
+                r.st.video_mbps = pictures ? s.video_mbps : 0.0f;
+                r.st.dist_m = up ? s.dist_m : -1;
+                r.st.rf_caps = gnd::RF_CAP_POWER | gnd::RF_CAP_MCS | gnd::RF_CAP_BW | gnd::RF_CAP_CHAN;
+                r.st.max_bw_mhz = 40;   // a receiver's own default (bsp.hpp), as the AR9311 sim's
+                const bool known = s.link != Link::None;
+                r.air.info.version = r.air.info.kestrel = known;
+                r.air.vtx_temp_valid = known;
+                r.air.vtx_cpu_c = s.vtx_c;
+                r.air.vtx_camera_hot = known && s.camera_hot;
+                r.air.low_power = s.standby;
+                if (!was || was->p1_fov != s.p1_fov) {
+                    sim_p1_fov(r.camera.s, r.air, s.p1_fov);
+                    r.camera.publish();
+                }
+                r.video_on = pictures;
+                r.lat_ms = s.latency_ms;
+                r.strips = s.strips;
+                for (int i = 0; i < kLatSlices; i++) r.strip_ms[i] = s.strip_ms[i];
+                if (!was || was->latency_ms != s.latency_ms || was->strips != s.strips) osd.test_clear_latency();
+                osd.test_set_local(s.vrx_temp_c, s.vrx_volts);
+                if (s.link == Link::Lost) {
+                    // The flight controller's telemetry came over the link:
+                    // it stops, its last values left to age (as the AR9311
+                    // sim's flight stamp does).
+                    osd.test_freeze_telem();
+                } else if (known) {
+                    BfTelem t;
+                    t.arm = s.arm;
+                    t.have_timer = s.timer_s >= 0; t.timer_s = s.timer_s < 0 ? 0 : s.timer_s;
+                    t.have_cell_v = s.cell_v > 0; t.cell_v = s.cell_v;
+                    t.have_amps = s.amps > 0; t.amps = s.amps;
+                    t.batt_alert = s.batt_alert;
+                    osd.test_set_telem(&t);
+                } else {
+                    osd.test_silence_telem();
+                }
+                DvrRecorder::instance().test_force_recording(s.recording);
+                wifi_ap_test_force(s.wifi);
+                if (!was || was->theme != s.theme || was->hud != s.hud ||
+                    was->bf_osd != s.bf_osd || was->debug != s.debug)
+                    osd.test_take_prefs(s.prefs());
+                if (!s.bf_text.empty() && (!was || was->bf_text != s.bf_text)) {
+                    std::vector<std::pair<std::pair<int, int>, std::string>> lines;
+                    for (const auto& l : s.bf_text) lines.push_back({l.first, l.second});
+                    r.fc_screen(lines);
+                }
+                r.publish();
+            };
+            kestrel_ui::sim::Scene state = sc.at(0);
+            size_t applied = sc.steps_by(0);
+            put(state, nullptr);
+            // Pictures until ms from the start, each step put on at its time.
+            auto run_to = [&](int ms) {
+                for (;;) {
+                    const int now_ms = elapsed();
+                    if (sc.steps_by(now_ms) != applied) {
+                        applied = sc.steps_by(now_ms);
+                        const auto next = sc.at(now_ms);
+                        put(next, &state);
+                        state = next;
+                    }
+                    if (now_ms >= ms) return;
+                    int until = ms;
+                    for (const auto& st : sc.steps) if (st.at_ms > now_ms && st.at_ms < until) until = st.at_ms;
+                    r.video(std::max(1, until - now_ms));
+                }
+            };
+            r.video(300);
+            if (sc.menu_tab < 0 && sc.menu_pick >= 0) {
+                // The picker alone: OK, then the side.
+                r.key(kOk, 150);
+                r.key(sc.menu_pick == 0 ? kLeft : kRight, 300);
+                menu_open = picker_only = true;
+            }
+            if (sc.menu_tab >= 0) {
+                // From the picker, as a pilot: OK, the side, OK, to its first tab, then along.
+                const std::vector<int> tabs = sc.ground_tab() ? std::vector<int>{2, 3, 4, 8, 5}
+                                                              : std::vector<int>{0, 1, 7, 6};
+                r.key(kOk, 150);
+                r.key(sc.ground_tab() ? kLeft : kRight, 150);
+                r.key(kOk, 150);
+                for (int i = 0; i < 5; i++) r.key(kLeft, 60);
+                for (size_t i = 0; i < tabs.size() && tabs[i] != sc.menu_tab; i++) r.key(kRight, 60);
+                for (int i = 0; i < sc.menu_row; i++) r.key(kDown, 60);
+                menu_open = true;
+            }
+            // Taken at its shot times from the start (whatever the frames cost here).
+            const auto times = sc.shot_times();
+            for (size_t i = 0; i < times.size(); i++) {
+                run_to(times[i]);
+                r.scene_shot(sc.shot_name(i).c_str(), 0);
+            }
+        }
+        DvrRecorder::instance().test_force_recording(false);
+        stop = true;
+        return 0;
+    }
+
     // No air unit yet: the idle screen.
     r.publish();
     r.frames(500);
@@ -332,6 +545,7 @@ int main(int argc, char** argv) {
     r.air.vtx_temp_valid = true;
     r.air.vtx_cpu_c = 55.0f;
     r.st.rf_caps = gnd::RF_CAP_POWER | gnd::RF_CAP_MCS | gnd::RF_CAP_BW | gnd::RF_CAP_CHAN;
+    r.st.max_bw_mhz = 40;   // a receiver's own default (bsp.hpp), as the AR9311 sim's
     r.publish();
     osd.set_video_resolution(1920, 1080);
     // The FC's own screen over it (HUD > Betaflight OSD).
@@ -416,7 +630,7 @@ int main(int argc, char** argv) {
             sc.power_dbm[i] = -95 + 7 * (i % 4);
             sc.usable[i] = 1;
         }
-        sc.last_update_ms = 1;
+        sc.last_update_ms = kestrel_ui::monotonic_us() / 1000;   // fresh: the page opens on one
         r.radio.scan(sc);
     }
     r.key(kOk, 800);
@@ -432,8 +646,7 @@ int main(int argc, char** argv) {
         r.shot(name);
         r.key(kRight);
     }
-    r.key(kBack);
-    r.key(kBack);
+    r.key(kBack);                   // a tab's Back closes the canopy: a second would open the gallery
     r.shot("live_after_menu");
     weak_link();
 
@@ -449,6 +662,12 @@ int main(int argc, char** argv) {
         r.shot("gallery_live");
         r.key(kLeft, 1200);
         r.shot("gallery_recording");
+        // Down on a recording: the delete question, CANCEL lit, then DELETE.
+        r.key(kDown, 800);
+        r.shot("gallery_delete");
+        r.key(kRight, 400);
+        r.shot("gallery_delete_lit");
+        r.key(kBack, 800);
         r.key(kRight, 1200);
         r.key(kRight, 1200);
         r.shot("gallery_stats_tile");

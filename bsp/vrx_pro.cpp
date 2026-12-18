@@ -39,8 +39,26 @@ static const Board kVrxPro = {
     // ar_ldy_gnd (read at 0xa7ee8, scaled at 0x98678): pin mV = raw * 1800 /
     // 1024, mean of 10 samples, * 16 - 300. Full scale 28.5 V covers 1S-6S.
     { { "/sys/bus/iio/devices/iio:device0/in_voltage5_raw", 1800, 1024 }, 16, 300, 10 },
-    "/sys/class/thermal/thermal_zone0/temp",
+    { "/sys/class/thermal/thermal_zone0/temp", "", "" },
     { "/lib/firmware/open8030-vrxpro-usb.img" },
+    // No hwmon: the supply is the ADC channel above.
+    { { "", "", 0 }, { "", "", 0 } },
+    // The buzzer, as stock's /ar8030soc/pwm_ctl.sh sets it (18.21.10):
+    // pwmchip3 (fe6e0020.pwm) at 250 us, half duty - and pwmchip4
+    // (fe700010.pwm) on the VRX Pro2, which fpv_boardtype -product tells
+    // apart by SARADC channel 2 at 0.15 V a level: level 2 is the Pro2
+    // ("ascent vrx v2"; a Pro2 reads raw 183-185 there, 0.32-0.33 V, and
+    // channel 1 reads near 0 on both).
+    { { "fe6e0020.pwm", 0, 250000, 50, 0 },
+      { "/sys/bus/iio/devices/iio:device0/in_voltage2_raw", 1800, 1024 }, 300, 450,
+      { "fe700010.pwm", 0, 250000, 50, 0 } },
+    // uart0 (GPIO0_C0 RX, GPIO0_C1 TX), the one UART the tree enables
+    // besides uart2, the console (ttyFIQ0): the port stock's VRX-UART
+    // feature opens as /dev/ttyS0. A radio's keys come in on its RX: CRSF or
+    // SBUS through the UART, PPM timed on the same pin as GPIO0_C0
+    // (gpiochip0, the GPIO0 bank at fdd60000, line 16).
+    // TX, GPIO0_C1 (line 17), sends the radio its haptics.
+    { "/dev/ttyS0", "fdd50000.serial", "dw-apb-uart", "/dev/gpiochip0", 16, 17 },
 };
 
 const Board &vrx_pro() { return kVrxPro; }

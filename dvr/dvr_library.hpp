@@ -50,4 +50,17 @@ std::vector<Recording> list_recordings();
 // The "YYYYMMDD_HHMMSS" in a recording's name, or its mtime in that form.
 std::string stamp_of(const Recording& r);
 
+// Receivers with no clock: the time reads as 1970 (or 2017) after every boot,
+// so the time in a name does not order recordings made on different days. A
+// recording made while the clock reads before 2024 also gets a number that
+// only grows, "_nNNNNNN" in its name, kept on the card in <dir>/.recording-number
+// (and never below the highest one there), and those order by it.
+bool clock_unset(int64_t unix_time);
+int64_t number_of(const std::string& name);          // -1: none
+int64_t next_number(const std::string& folder);      // the next, and keeps it
+// Whether a was recorded before b: those without a date (made with no clock)
+// first - the unnumbered by their time, then the numbered by number - then
+// the dated by date. A total order (sorting needs one).
+bool older(const Recording& a, const Recording& b);
+
 } // namespace dvr_lib

@@ -23,6 +23,7 @@ int main() {
         saved.set(radio::setting::ar8030_max_mcs, 8);
         saved.set(radio::setting::ar8030_steady, 1);
         saved.set(radio::setting::ar8030_chan_mhz, 5839);
+        saved.set(radio::setting::ar8030_frame_mode, 0);
         saved.flush();
     }
     Settings reloaded;
@@ -31,7 +32,7 @@ int main() {
     Ar8030Config cfg;
     ar8030_load_policy(cfg, reloaded);
     if (cfg.max_bw_mhz != 20 || cfg.max_mcs != 8 || cfg.steady != 1 ||
-        cfg.chan_fixed_mhz != 5839 || cfg.chan_hop != 0) return 2;
+        cfg.chan_fixed_mhz != 5839 || cfg.chan_hop != 0 || cfg.frame_mode != 0) return 2;
     Settings defaults;
     ar8030_load_policy(cfg, defaults, 20);
     if (cfg.max_bw_mhz != 20) return 5;
@@ -41,11 +42,14 @@ int main() {
     automatic.set(radio::setting::ar8030_max_bw_mhz, 0);
     ar8030_load_policy(cfg, automatic);
     if (cfg.max_bw_mhz != 0 || cfg.max_mcs != -1 || cfg.steady != 0 ||
-        cfg.chan_fixed_mhz != 0) return 3;
+        cfg.chan_fixed_mhz != 0 || cfg.frame_mode != 2) return 3;
     automatic.set(radio::setting::ar8030_max_bw_mhz, -10);
     automatic.set(radio::setting::ar8030_max_mcs, 99);
     automatic.set(radio::setting::ar8030_chan_mhz, 100);
     ar8030_load_policy(cfg, automatic);
     if (cfg.max_bw_mhz != 40 || cfg.max_mcs != -1 || cfg.chan_fixed_mhz != 0) return 4;
-    std::puts("Persisted radio policy restored and validated");
+    // Channels are judged against the band at 20 MHz, or a narrower cap.
+    if (radio::region_bw_mhz(0) != 20 || radio::region_bw_mhz(40) != 20 || radio::region_bw_mhz(20) != 20 ||
+        radio::region_bw_mhz(10) != 10 || radio::region_bw_mhz(5) != 5) return 5;
+    std::puts("Persisted radio policy restored and validated, channels judged at 20 MHz");
 }

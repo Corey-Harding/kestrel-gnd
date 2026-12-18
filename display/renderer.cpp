@@ -451,7 +451,7 @@ void Renderer::queue_frame(std::shared_ptr<DecodedUnit> du) {
             for (int i = 0; i < n; i++) last_in = std::max(last_in, du->slices->s[i].in_us.load(std::memory_order_relaxed));
         }
         l->note_unit(du->pts, du->early, get_time_us(), last_in, halves_live_.load(std::memory_order_relaxed),
-                     du->slices ? du->slices->frame_cap_us : 0);
+                     du->slices ? du->slices->frame_cap_us : 0, du->slices ? du->slices->air_cap_us : 0);
     }
     decoded_unit_queue->put(DataMsg<std::shared_ptr<DecodedUnit>>(id, du));
 }
@@ -1459,7 +1459,7 @@ void Renderer::update_stats(DecodedUnit *du, uint64_t display_start_ts) {
     // pieces as one, the display figure that of the last flip.
     // Also without flips that report vblanks (FrontBuffer, Disable): there the
     // slices' rows are never marked up, so the picture is timed whole.
-    if (du && (!du->slices || render_mode != Atomic) && (int64_t)du->pts != last_whole_sample_pts_) {
+    if (du && (!du->slices || !du->slices->timed() || render_mode != Atomic) && (int64_t)du->pts != last_whole_sample_pts_) {
         last_whole_sample_pts_ = (int64_t)du->pts;
         samples_whole_++;
         uint64_t dec_lat = du->dec_end_ts > du->recv_ts ? du->dec_end_ts - du->recv_ts : 0;
@@ -1498,6 +1498,7 @@ void Renderer::update_stats(DecodedUnit *du, uint64_t display_start_ts) {
     std::vector<SliceFlip> fresh;
     dev->take_slice_flips(fresh);
     for (auto& f : fresh) {
+        if (!f.slices->timed()) continue;   // only the air unit's stamp: timed whole, above
         bool known = false;
         for (auto& w : slice_wait_) if (w.slices == f.slices) known = true;
         // Up again after its sample was taken (a re-flip keeping it on screen).
@@ -1541,29 +1542,10 @@ void Renderer::update_stats(DecodedUnit *du, uint64_t display_start_ts) {
         // here.
         float slice_ms[kLatSlices] = {0, 0, 0, 0};
         SliceStages sl[kLatSlices];
-        int nslices = 0;
-        if (n >= 1) {
-            const int m = std::min(n, kLatSlices);
-            bool all = true;
-            for (int k = 0; k < m; k++) {
-                const int i = m == n ? k : (int)std::lround((double)k * (n - 1) / (m - 1));
-                SliceLatency e;
-                if (!slice_latency(st, i, period, rows, row_us, e)) { all = false; continue; }
-                slice_ms[k] = e.total() / 1000.0f;
-                sl[k].off = st.s[i].cap_us > st.frame_cap_us ? (st.s[i].cap_us - st.frame_cap_us) / 1000.0f : 0.0f;
-                sl[k].enc = e.enc / 1000.0f;
-                sl[k].rf = e.rf / 1000.0f;
-                sl[k].dec = e.dec / 1000.0f;
-                sl[k].dec_wait = e.dec_wait / 1000.0f;
-                sl[k].disp = e.disp / 1000.0f;
-                sl[k].disp_wait = e.disp_wait / 1000.0f;
-                sl[k].enc_read = e.enc_read / 1000.0f;
-                sl[k].exp = e.exposure / 1000.0f;
-                if (i == 0) slice_log_.v[0].push_back(e);
-                if (i == n - 1) slice_log_.v[1].push_back(e);
-            }
-            nslices = all ? m : 0;
-        }
+        const int nslices = picture_slices(st, period, rows, row_us, slice_ms, sl, [&](int i, const SliceLatency& e) {
+            if (i == 0) slice_log_.v[0].push_back(e);
+            if (i == n - 1) slice_log_.v[1].push_back(e);
+        });
         if (slowest_slice(st, period, rows, row_us, l, &which)) {
             add_latency_sample(l.enc, l.rf, l.dec, l.disp, l.total(), st.key, skipped_pending_ + f.skipped,
                                slice_ms, nslices, &l, sl, st.lit_vblank(0), st.frame_cap_us);

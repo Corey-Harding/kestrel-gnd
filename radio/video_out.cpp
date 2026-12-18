@@ -406,8 +406,24 @@ bool VideoOut::nal(const uint8_t* nal, size_t len, uint64_t recv_us, SliceHeader
                     au_times_ = std::make_shared<SliceTimes>();
                     au_times_->height = pt.height;
                     au_times_->frame_cap_us = pt.frame_cap_us;
+                    au_times_->air_cap_us = pt.cap_us;
                     au_times_->readout_us = pt.readout_us;
                     au_times_->exposure_us = pt.exposure_us;
+                    au_times_->air_enc_us = pt.air_enc_us;
+                    au_times_->pic_rows = pt.height;
+                    au_times_->key = keyframe_nal(codec_, nal_type);
+                    au_times_->pts = pic >= 0 ? pic : (int64_t)frame_pts_;
+                } else if (pt.cap_us) {
+                    // Not timed here (no frame clock: an AR9311's SDIO radio,
+                    // or its count not checked yet), but the air unit's own
+                    // stamp came: that alone, for Refresh Sync LEAD. Height
+                    // 0: no slice is timed on it (note_slice).
+                    au_times_ = std::make_shared<SliceTimes>();
+                    au_times_->air_cap_us = pt.cap_us;
+                    au_times_->readout_us = pt.readout_us;
+                    au_times_->exposure_us = pt.exposure_us;
+                    au_times_->air_enc_us = pt.air_enc_us;
+                    au_times_->pic_rows = pt.height;
                     au_times_->key = keyframe_nal(codec_, nal_type);
                     au_times_->pts = pic >= 0 ? pic : (int64_t)frame_pts_;
                 }
@@ -566,6 +582,15 @@ bool VideoOut::nal(const uint8_t* nal, size_t len, uint64_t recv_us, SliceHeader
                     ctb_size_ = ctb;
                     ctbs_per_row_ = (w + ctb - 1) / ctb;
                 }
+                // One it cannot read leaves the slices untimed (and Refresh
+                // Sync LEAD without the pictures' capture stamps): say so, once,
+                // with its bytes.
+                if ((bits <= 0 || !ctb) && !sps_unread_said_) {
+                    sps_unread_said_ = true;
+                    char hex[3 * 48 + 1] = "";
+                    for (size_t i = 0; i < len && i < 48; i++) snprintf(hex + 3 * i, 4, "%02x ", nal[i]);
+                    printf("%s: an SPS this cannot read (%zu bytes): %s\n", tag_, len, hex);
+                }
                 if (bits != ctb_addr_bits_) {
                     printf("%s: slice addresses are %d bits in this picture size\n", tag_, bits);
                     ctb_addr_bits_ = bits;
@@ -663,8 +688,9 @@ void VideoOut::late_slice() {
 
 // Hand the decoder a picture, or with stream_slices > 1 the first slice of one
 // that many slices long (the rest by Vdec::stream_append), stamped as the
-// picture open in au_*.
-void VideoOut::feed_au(const uint8_t *data, size_t len, int stream_slices) {
+// picture open in au_*. A whole picture in its pool buffer (pic) goes by
+// reference: a decoder that queues it need not copy it.
+void VideoOut::feed_au(const uint8_t *data, size_t len, int stream_slices, const bus::PictureRef *pic) {
     // This AU's OWN first-slice arrival, not the arrival of the read that
     // happens to be flushing it - see au_first_recv_us.
     const uint64_t au_recv = au_first_recv_us_ ? au_first_recv_us_ : now_us();
@@ -687,6 +713,8 @@ void VideoOut::feed_au(const uint8_t *data, size_t len, int stream_slices) {
     if (stream_slices > 1)
         vdec_->stream_start((void *)data, (int)len, au_pts_, au_recv, au_nal_type_,
                            enc_us, proc_us, stream_slices);
+    else if (pic)
+        vdec_->feed_picture(*pic, au_pts_, au_recv, au_nal_type_, enc_us, proc_us);
     else
         vdec_->feed_packet_to_decoder((void *)data, (int)len, au_pts_, au_recv, au_nal_type_,
                                      enc_us, proc_us);
@@ -722,6 +750,15 @@ void VideoOut::note_slice(int addr, bool first_slice, uint64_t recv_us, SliceHea
     if (first_slice) ps_since_pic_ = false;
     SliceTimes *st = au_times_.get();
     if (!st || addr < 0 || (!first_slice && addr == 0)) return;
+    if (!st->timed()) {
+        // Untimed (an AR9311's): only where its first slice ends, from the
+        // second's address, for the stats screen's sensor readout (Read).
+        if (!first_slice && !st->split_row.load() && ctbs_per_row_ && ctb_size_) {
+            const uint32_t r = (uint32_t)(addr / (int)ctbs_per_row_) * ctb_size_;
+            if (r > 0 && r < st->pic_rows) st->split_row.store(r);
+        }
+        return;
+    }
     const int i = st->n.load();
     if (i >= SliceTimes::kMax) return;
     const uint32_t row = (uint32_t)(addr / (int)ctbs_per_row_) * ctb_size_;
@@ -804,7 +841,7 @@ void VideoOut::flush_access_unit(uint64_t recv_us) {
     if (have && vdec_ && decode_enabled_) {
         const uint64_t au_recv = au_first_recv_us_ ? au_first_recv_us_ : recv_us;
         if (!au_streamed_) {
-            feed_au(au_pic_->data(), au_pic_->len, 0);
+            feed_au(au_pic_->data(), au_pic_->len, 0, &au_pic_);
         } else if (!au_stream_done_) {
             send_held_slices();
             vdec_->stream_end(au_pts_);

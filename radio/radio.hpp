@@ -66,7 +66,7 @@ enum CamField { CAM_EV = 1, CAM_SAT, CAM_CONTRAST, CAM_SHARPNESS,
                 // or 40), sky cmd 0x41 - kestrel-air only. 0x30F.
                 CAM_MAX_BW,
                 // Ours: the air unit's flight logs on or off (HUD >
-                // Debug Info), sky cmd 0x42 - kestrel-air only. Not a
+                // Debug), sky cmd 0x42 - kestrel-air only. Not a
                 // menu command id (0x310 up are the RF controls).
                 CAM_AIR_LOGS,
                 // Ours, not menu ids either: AUTO in a known country
@@ -84,7 +84,12 @@ enum CamField { CAM_EV = 1, CAM_SAT, CAM_CONTRAST, CAM_SHARPNESS,
                 // Ours: the mains frequency its exposure avoids the flicker
                 // of, Hz (50, 60; 0 = off), sky cmd 0x45 - a kestrel-air that
                 // says antiflicker=1.
-                CAM_ANTIFLICKER };
+                CAM_ANTIFLICKER,
+                // Ours: the grid its camera's frames are held on (DISPLAY >
+                // Refresh Sync LEAD), sky cmd 0x46 - a kestrel-air that says
+                // camlock=F. The value is not the payload: that is
+                // g_camera_lead (base/camera_lead.hpp) as it is when sent.
+                CAM_CAM_LOCK };
 
 // RF controls on our own radio: rf_control(field, value).
 enum RfField { RF_TX_POWER = 1, RF_MCS, RF_LNA, RF_BW, RF_CHAN, RF_HOP,

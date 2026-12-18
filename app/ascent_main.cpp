@@ -2,40 +2,62 @@
 #include <atomic>
 // Shared native AR9311 composition root: existing radio, software HUD, platform media.
 #include "base/ltrace.hpp"
+#include "base/no_signal.hpp"
+#include "base/video_pool.hpp"
 #include "display/mode_trial.hpp"
+#include "display/ascent_calibration.hpp"
+#include "display/screen_id.h"
+#include "screen/refresh_sync_menu.hpp"
+#include "screen/calibration_panel.hpp"
+#include "base/camera_lead.hpp"
+#include "base/frame_mode.hpp"
 #include "dvr/format_card.hpp"
+#include "ui/format_card_flow.hpp"
+#include "ui/receiver_rows.hpp"
 #include "display/settings.hpp"
 #include "platform/software.hpp"
 #include "platform/native_panel.hpp"
+#include "platform/supply.hpp"
+#include "platform/temperature.hpp"
+#include "ui/battery_alarm.hpp"
+#include "ui/frame_rate.hpp"
+#include "ui/hud_battery.hpp"
 #include "bsp/bsp.hpp"
 #include "kestrel_gnd_config.h"
 #include "radio/ar8030_link.hpp"
 #include "radio/native_pairing.hpp"
 #include "radio/ar8030_policy.hpp"
 #include "system/air/power.hpp"
-#include "hud/lvgl/display.hpp"
-#include "hud/lvgl/input.hpp"
-#include "hud/lvgl/preferences.hpp"
-#include "hud/lvgl/receiver_controls.hpp"
-#include "ascent_menu.hpp"
+#include "ui_lvgl/display.hpp"
+#include "ui_lvgl/input.hpp"
+#include "ui/preferences.hpp"
+#include "ui/receiver_controls.hpp"
+#include "ui/channel_controls.hpp"
+#include "ui/region_controls.hpp"
+#include "base/sd_log.hpp"
+#include "app/ascent_controls.hpp"
 #include "dvr/dvr_sink.hpp"
 #include "dvr/stream_recorder.hpp"
+#include "ui/record_on_arm.hpp"
 #include "dvr/thumbnails.hpp"
+#include "dvr/dvr_library.hpp"
+#include "httpd/server.hpp"
+#include "httpd/settings.hpp"
 #include "app/recorded_hud.hpp"
 #include "dvr/settings.hpp"
 #include "msp/msp_osd.hpp"
 #include "motion/imu_reader.hpp"
 #include "motion/trick_moves.hpp"
 #include "motion/tricks.hpp"
+#include "ui/trick_score.hpp"
 #include "hud/settings.hpp"
 #include "hal/source_decoder.hpp"
 #include "hal/artosyn/wave5_strips.hpp"
 #include "hal/v4l2/vdec_v4l2.hpp"
 #include "dvr/stream_player.hpp"
-#include "dvr/export_job.hpp"
-#include "hal/v4l2/find_encoder.hpp"
-#include "hud/lvgl/view.hpp"
-#include "render/software/frame_cadence.hpp"
+#include "ui_lvgl/view.hpp"
+#include "app/ascent_stats.hpp"
+#include "ui/frame_cadence.hpp"
 #include <condition_variable>
 #include <csignal>
 #include <exception>
@@ -43,12 +65,41 @@
 #include <fstream>
 #include <cstdio>
 #include <mutex>
+#include "ui/remote_config.hpp"
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <cstdarg>
+#include <cstdlib>
+#include <sys/prctl.h>
+#include <unistd.h>
 
 namespace {
 volatile sig_atomic_t interrupted = 0, menu_requested = 0;
+
+// DISPLAY > Calibrate Screen's panel (display/ascent_calibration.hpp), in the
+// VRX Pro's words (hud/osd_calibrate.cpp, hud/osd_prompt.cpp): its intro, each
+// step, the result, the list of modes and how each went throughout.
+kestrel_ui::Prompt cal_prompt(const display::AscentCalibration& cal, uint64_t now) {
+    using Phase = display::AscentCalibration::Phase;
+    const uint64_t t = now > cal.since_us ? now - cal.since_us : 0;
+    if (cal.phase == Phase::Intro) return screen::cal_intro(cal.run.get(), "", -1, cal.skipped, cal.retry);
+    if (cal.phase == Phase::Run && cal.run) {
+        const uint64_t window = uint64_t(cal.run->answer_ms()) * 1000;
+        const int left = int((window - std::min(t, window) + 999999) / 1000000);
+        if (cal.in_follow()) return screen::cal_follow(*cal.run, cal.follow_on, 0, cal.follow_on, left, true);
+        if (cal.run->stage() == display::CalibrationRun::Stage::Check) return screen::cal_check(*cal.run, left);
+        return screen::cal_step(*cal.run, left);
+    }
+    if (cal.stuck) return screen::cal_stuck(cal.run.get(), cal.stuck_after, cal.stuck_skipped);
+    if (cal.stopped) return screen::cal_stopped(cal.run.get());
+    const size_t seen = cal.run ? cal.run->seen().size() : 0, all = cal.run ? cal.run->count() : 0;
+    const int run = cal.run ? display::sync_verified::effective(display::sync_verified::kAuto, cal.run->sync())
+                            : display::sync_verified::kLead;
+    return screen::cal_done(cal.run.get(), seen, all,
+        {"Screen Mode: " + cal.back_to.label() + ", as before.",
+         screen::sync_text("Refresh Sync: AUTO, running %s", screen::refresh_sync_label(run))});
+}
 // Copies each UI frame's damage to the overlay plane on the other core while
 // LVGL draws the next frame into its other buffer. The only overlay producer.
 class OverlayCopier {
@@ -100,6 +151,27 @@ private:
     std::atomic<uint64_t> copy_us_{0};
     std::thread thread_;
 };
+// A crash: what Debug's card log holds is written out first, as the VRX
+// Pro's handler does (app/signals.cpp, not linked here), then a line saying
+// which signal in which thread, on the card and the service's log; then the
+// default action (a core, if enabled). Async-signal-safe only.
+void crash_handler(int sig) {
+    sd_log::flush(false);
+    int fds[2] = {-1, -1};
+    sd_log::crash_fds(&fds[0], &fds[1]);
+    char name[17] = {0};
+    prctl(PR_GET_NAME, name);
+    const char* what = sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" : "SIGABRT";
+    char line[64];
+    size_t n = 0;
+    for (const char* part : {"\n### ", what, " in thread ", static_cast<const char*>(name), " ###\n"})
+        for (; *part && n < sizeof line; ++part) line[n++] = *part;   // no stdio in a handler
+    for (int fd : fds)
+        if (fd >= 0) { ssize_t w = write(fd, line, n); (void)w; }
+    if (fds[1] >= 0) fsync(fds[1]);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 void signal_handler(int signal) {
     if (signal == SIGUSR1)
         menu_requested = 1;
@@ -117,14 +189,16 @@ struct Options {
 };
 Options options(int argc, char **argv) {
     Options o;
+    // Our radio's own power for each level: the board's list (gnd::uplink_load).
+    o.link.uplink = gnd::uplink_load();
     o.link.native_sdio = true;
     o.link.pairing_file = "/var/lib/kestrel/peer";
     o.link.radio_fw = 1;
     o.link.decode_enabled = true;
     o.link.stream_decode = false;
     o.link.replay_stock_rf = 0;
-    o.link.tx_power_dbm = 14;
-    o.link.tx_power_mw = o.link.tx_power_want_mw = 25;
+    o.link.tx_power_dbm = gnd::uplink_dbm(o.link.uplink, kArPwrDefaultMw);
+    o.link.tx_power_mw = o.link.tx_power_want_mw = kArPwrDefaultMw;
     o.link.mode_w = 1920;
     o.link.mode_h = 1080;
     o.link.mode_fps = 60;
@@ -201,10 +275,10 @@ Options options(int argc, char **argv) {
                  "  --input /dev/input/eventN  Optional evdev buttons\n"
                  "  --control PATH      Optional local UI control socket\n"
                  "  --send-key KEY      Send menu/up/down/left/right/enter/back/quit to that socket\n"
-                 "  --preferences FILE  Save visual preferences (optional)\n"
+                 "  --preferences FILE  Older UI preferences, moved into --settings once\n"
                  "  --show-menu --vector --no-radio --seconds N\n"
                  "  --pairing FILE      Persistent native pairing file\n"
-                 "  --settings FILE     Save receiver and per-air-unit settings\n"
+                 "  --settings FILE     Save receiver, UI and per-air-unit settings\n"
                  "  --recordings DIR    Existing folder for received-stream MP4 recordings\n"
                  "  --profile           Log UI and display timing every five seconds\n"
                  "  --trace-dir DIR     Watch DIR/ltrace.req; write frame timing to DIR/ltrace.bin\n"
@@ -216,12 +290,31 @@ Options options(int argc, char **argv) {
     return o;
 }
 
-display::SessionResult run_session(Options o, Settings& settings, display::ModeTrial& mode) {
+display::SessionResult run_session(Options o, Settings& settings, display::ModeTrial& mode, display::AscentCalibration& cal) {
     try {
         platform::StatusLed status_led;
+        // The screen, by the ID in its EDID ("" with none: nothing kept for
+        // it), and what calibration found of it: modes its EDID leaves out
+        // that it showed may be set, as may the one calibration is trying.
+        std::string screen;
+        {
+            // Probed: the P1 Nano VRX's HDMI bridge holds no EDID until the
+            // display is opened, below.
+            char id[64];
+            if (::screen_id_probe(id, sizeof(id))) screen = id;
+            printf("display: screen %s\n", screen.empty() ? "(no EDID ID)" : screen.c_str());
+        }
+        display::ScreenProfile screen_profile = display::ScreenProfile::load(settings, screen);
+        o.platform.extra_modes.clear();
+        for (const std::string& key : screen_profile.ok)
+            if (auto m = display::ascent_mode_of_key(key)) o.platform.extra_modes.push_back(m->id());
+        o.platform.extra_modes.push_back(mode.current.id());
         o.platform.display_height = mode.current.height;
         o.platform.display_hz = mode.current.hz;
         o.platform.display_width = mode.current.width();
+        // DISPLAY > Picture Size: the decoder shrinks the picture and the UI
+        // is drawn at its size over it (a change restarts the session).
+        o.platform.picture_scale = std::clamp(settings.get(hud::setting::picture_scale) / 5 * 5, 60, 100);
         zones::load(settings);
         o.link.max_kbps=settings.get(radio::setting::ar8030_max_kbps);
         ar8030_load_policy(o.link, settings, bsp::board().radio.default_max_bw_mhz);
@@ -256,16 +349,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             }
             trick_library=lib;
         }
-        {
-            int mode = settings.get(hud::setting::trick_mode);
-            if (mode < 0 || mode > 2) mode = 1;
-            motion::Tricks::get().set_mode(static_cast<motion::Tricks::Mode>(mode));
-            motion::Tricks::get().set_best(settings.get(hud::setting::trick_best));
-            const auto& moves = motion::trick_moves();
-            for (size_t i = 0; i < moves.size(); i++)
-                motion::Tricks::get().set_move_stat((int)i, { settings.get(hud::setting::trick_landed(moves[i].id)),
-                                                              settings.get(hud::setting::trick_turns(moves[i].id)) });
-        }
+        kestrel_ui::trick_score::load(settings);   // HUD > Trick Score
         motion::ImuReader imu_reader(radio_model.imu());
         MspOsd flight_controller;
         // Resources outlive every thread, including when creating one fails.
@@ -285,11 +369,19 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             void queue_frame(std::shared_ptr<DecodedUnit> frame) override {
                 decoded_pts=uint64_t(frame->pts)+1;
                 if(uint64_t(frame->pts)<playback_floor.load())return;
-                thumbnails.capture(frame);screen->queue_frame(std::move(frame));
+                thumbnails.capture(frame);thumbnails.live_frame(frame,kestrel_ui::monotonic_us());
+                screen->queue_frame(std::move(frame));
             }
             void request_flush() override {screen->request_flush();decoded_pts=0;}
         };
         auto receiver = platform::make_software_receiver(o.platform, codec, &stop);
+        // DISPLAY > Refresh Sync before the screen's first modeset: FOLLOW (its
+        // clock trimmed) only where calibration saw this screen take it.
+        auto saved_sync=[&]{
+            return screen.empty()?display::sync_verified::kAuto
+                :display::sync_verified::menu_value(settings.get(display::setting::display_lock(screen)));
+        };
+        receiver.screen->set_sync_mode(saved_sync(),screen_profile.follow_ok());
         auto preview_sink=std::make_shared<PreviewSink>(thumbnails,receiver.screen);
         auto source_decoder=std::make_shared<hal::SourceDecoder>([&] {
             return platform::make_software_decoder(o.platform,codec,preview_sink,&stop);
@@ -297,6 +389,24 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         receiver.decoder=source_decoder;
         if(o.recordings.empty()) o.recordings=settings.get(dvr::setting::dvr_dir);
         dvr::StreamRecorder recorder(o.recordings,codec,1920,1080,60);
+        // The web server every receiver runs (httpd/server.hpp): the recordings
+        // over the USB network, for the fpvOS Companion. Thumbnails are the
+        // ones this box made while recording (dvr::Thumbnails, same folder);
+        // none made on asking - no software decode here for that. Small
+        // chunks and few clients: RAM is tight on the SteadyDigital. Stopped
+        // before the recorder goes (declared after it).
+        dvr_lib::set_dir(o.recordings);
+        httpd::Server web;
+        if(settings.get(httpd::setting::web_stream)) {
+            httpd::Dvr dvr;
+            dvr.active=[&recorder]{return recorder.active_file();};
+            httpd::Options opt;
+            opt.max_clients=8;
+            opt.file_chunk=64u<<10;
+            opt.sndbuf=128<<10;   // the kernel doubles it: ~256 KiB a client
+            web.start(settings.get(httpd::setting::web_port),dvr,nullptr,opt);
+        }
+        kestrel_ui::RecordOnArm record_on_arm;
         dvr::StreamPlayer player(o.recordings,{
             [&](bool playing){thumbnails.cancel();preview_sink->playback_floor=0;receiver.screen->hold_video(playing);source_decoder->playback(playing);},
             [&]{return source_decoder->playback_ready();},
@@ -314,7 +424,13 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         // its own straight into its rows of the whole picture (fpvOS kernel
         // patch 0037), the live decoder letting go of the hardware meanwhile.
         // Not offered (VIDEO > Strips not listed) without the patch.
-        if (hal::Wave5Strips::available(o.platform.decoder_device)) {
+        // Nor where the screen cannot shrink (720p100/120): the strips'
+        // decoders write the whole picture at its own size.
+        const display::AscentMode screen_mode{o.platform.display_height,o.platform.display_hz};
+        if (!screen_mode.scales_down())
+            printf("strips: not offered at %s (whole pictures, the decoder shrinking them to the screen)\n",
+                   screen_mode.name().c_str());
+        else if (hal::Wave5Strips::available(o.platform.decoder_device)) {
             const std::string device=o.platform.decoder_device;
             link.set_strips(
                 // Unused: the strips' decoders are the joiner's own.
@@ -355,17 +471,18 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 source_exited = true;
             });
         }
-        const auto export_executable=std::filesystem::read_symlink("/proc/self/exe").parent_path()/"kestrel-export";
-        auto exporter=std::make_unique<dvr::ExportJob>(o.recordings,export_executable.string(),dvr::ExportJob::Media{
-            [&](bool on){source_decoder->suspend(on);},[&]{return source_decoder->suspended();}});
-        const auto export_encoder=hal::find_hevc_encoder();
-        const bool export_available=exporter->available() && access("/dev/ar9311-ge2d",R_OK|W_OK)==0 && !export_encoder.empty();
-        uint64_t export_revision=0;
         lv_init();
         struct LvLifetime { ~LvLifetime() { lv_deinit(); } } lv_lifetime;
         lv_tick_set_cb([] { return uint32_t(kestrel_ui::monotonic_us() / 1000); });
-        kestrel_ui::Display display(screen_w, screen_h, "", 0, 2);
-        OverlayCopier copier(*receiver.screen, unsigned(screen_w), unsigned(screen_h));
+        // Picture Size: the UI the picture's size, where the decoder puts it.
+        int ui_w=screen_w,ui_h=screen_h;
+        if(o.platform.picture_scale<100) {
+            const auto at=VdecV4l2::place(unsigned(screen_w),unsigned(screen_h),o.platform.picture_scale);
+            if(receiver.screen->place_ui(at.x,at.y,at.w,at.h)) {ui_w=int(at.w);ui_h=int(at.h);}
+            printf("screen: Picture Size %d%%: UI %dx%d at %u,%u\n",o.platform.picture_scale,ui_w,ui_h,at.x,at.y);
+        }
+        kestrel_ui::Display display(ui_w, ui_h, "", 0, 2);
+        OverlayCopier copier(*receiver.screen, unsigned(ui_w), unsigned(ui_h));
         kestrel_ui::Model model;
         model.build = kestrel_gnd_build_time;
         model.version = std::string(kestrel_gnd_version) + " (" + kestrel_gnd_git_hash + ")";
@@ -375,52 +492,115 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         model.backend.service.adapter = std::string("fpvOS native ") + bsp::board().name;
         model.backend.service.hardware_delegated = false;
         model.backend.vrx.freshness_us = 6000000; // native full radio poll is every three seconds
-        try { model.set_preferences(kestrel_ui::load_preferences(o.preferences)); }
+        // The UI's preferences are in the settings file, as on every receiver
+        // (ui/settings.hpp); the older file of their own moves in once.
+        if (!o.settings_file.empty()) {
+            try { if (kestrel_ui::migrate_preferences_file(o.preferences, settings, o.settings_file))
+                      fprintf(stderr,"preferences: %s moved into %s\n",o.preferences.c_str(),o.settings_file.c_str()); }
+            catch(const std::exception& error) { fprintf(stderr,"preferences: %s; left where it is\n",error.what()); }
+        }
+        try { model.set_preferences(kestrel_ui::load_preferences(settings)); }
         catch(const std::exception& error) {
             fprintf(stderr,"preferences: %s; starting with defaults\n",error.what());
         }
         kestrel_ui::Controller controller(model);
-        ascent::RegionMenu region_menu;
-        ascent::ChannelMenu channel_menu(radio_model.radio());
+        ascent::Stats stats;
+        stats.screen_mode(screen_w, screen_h, float(mode.current.hz));
         dvr::StreamPlayer::State playback;
         uint64_t playback_checked=0;
         std::vector<kestrel_ui::ReceiverControls::VideoMode> video_modes;
         for(int i=0;i<sky::kFpvModeCount;i++) video_modes.push_back({sky::kFpvModes[i].name,sky::kFpvModes[i].need});
-        kestrel_ui::ReceiverControls controls(radio_model.camera(),radio_model.encoder(),radio_model.air_radio(),radio_model.air_unit(),radio_model.radio(),
-                                              std::move(video_modes));
+        // The menu's rows of this receiver's own (app/ascent_controls.hpp,
+        // the UI simulator's too).
+        ascent::Controls controls(radio_model.camera(),radio_model.encoder(),radio_model.air_radio(),radio_model.air_unit(),radio_model.radio(),
+                                  std::move(video_modes));
         std::vector<kestrel_ui::ReceiverChoice> screen_choices;
-        for(const auto candidate:display::ascent_modes) if(receiver.screen->supports_mode(candidate) &&
-            std::filesystem::is_directory(assets_root/(candidate.height==720?"1280x720":"1920x1080")))
+        auto assets_for=[&](display::AscentMode m){
+            return std::filesystem::is_directory(assets_root/(m.height==720?"1280x720":"1920x1080"));
+        };
+        for(const auto candidate:display::ascent_modes) if(receiver.screen->supports_mode(candidate) && assets_for(candidate) &&
+            (candidate==mode.current || screen_profile.usable(display::ascent_cal_key(candidate,receiver.screen->lists_mode(candidate)))))
             screen_choices.push_back({candidate.id(),candidate.label()});
+        // DISPLAY > Refresh Sync, as on the VRX Pro (screen/refresh_sync_menu.hpp):
+        // FOLLOW is the screen's clock trimmed to the camera, offered once
+        // calibration saw the screen take it; LEAD the camera held to the
+        // screen; AUTO FOLLOW where seen (LEAD where the clock cannot reach),
+        // else LEAD. The screen's own, saved by its EDID ID.
+        auto sync_facts=[&]{
+            screen::SyncFacts f;
+            f.bits=screen_profile.sync;
+            f.clock_follow=true;
+            f.calibrated=screen_profile.calibrated();
+            f.has_auto=false;   // Screen Mode here is a mode, never Auto
+            f.lead_capable=g_camera_lead_mfps.load(std::memory_order_relaxed)!=0;
+            f.camera_fps=float(g_camera_fps.load(std::memory_order_relaxed));
+            f.now=receiver.screen->sync_status();
+            for(const auto& c:screen_choices)
+                for(const auto m:display::ascent_modes)
+                    if(m.id()==c.value && m.height==mode.current.height)
+                        f.modes.push_back({c.label,m.hz,receiver.screen->lists_mode(m),true,false});
+            f.shown=saved_sync();
+            return f;
+        };
         // DVR > Format Card: what the firmware would erase, checked again when
         // the DVR tab opens; a first OK arms it, a second within 5 s starts it.
-        dvr::format_card::Result format_info=dvr::format_card::check();
-        std::string temperature_path, supply_path;
-        uint64_t temperature_next=0,temperature_search=0;
-        uint64_t format_armed_until=0,format_armed_at=0;
-        int format_armed_tab=-1,format_armed_row=-1;
-        bool formatting=false;
+        kestrel_ui::FormatCardFlow<dvr::format_card::Card> format_card;
+        kestrel_ui::SerialRate serial_rate;
+        platform::SupplyReader supply(bsp::board());
+        platform::TemperatureReader temperature(bsp::board());
+        uint64_t local_next=0,pool_trim_next=0;
+        // DISPLAY > No Signal, one setting with the VRX Pro's (base/no_signal.hpp):
+        // SNOW (nothing to draw here) keeps the last picture, as it does there.
+        int no_signal = settings.get(base::setting::no_signal);
+        receiver.screen->keep_last_picture(no_signal != base::kNoSignalIdle);
         controller.apply_receiver=[&](const std::string& id,int value) {
             // Nothing opens a file on the card while it is being formatted
             // under a receiver that keeps running.
-            if(formatting && (id=="record" || id.compare(0,5,"play:")==0 || id.compare(0,7,"delete:")==0 ||
-                              id.compare(0,7,"export:")==0))
+            if(format_card.formatting() && (id=="record" || id.compare(0,5,"play:")==0 || id.compare(0,7,"delete:")==0))
                 throw std::runtime_error("Wait for the format to finish");
-            if(id=="export_cancel") {exporter->cancel();return std::string("Canceling export...");}
-            if(exporter->state().busy)throw std::runtime_error("Wait for export or cancel it first");
-            if(id.compare(0,7,"export:")==0) {
-                const auto rec=recorder.state();const auto play=player.state();
-                if(recorder.is_recording() || rec.finishing || play.busy || play.deleting || mode.pending)
-                    throw std::runtime_error("Stop recording/playback and finish screen changes before exporting");
-                if(access("/dev/ar9311-ge2d",R_OK|W_OK) || export_encoder.empty())
-                    throw std::runtime_error("Hardware export needs updated fpvOS firmware");
-                exporter->start(id.substr(7),{assets_root.string(),o.preferences.empty()?"-":o.preferences,
-                    o.platform.decoder_device,export_encoder,o.vector?"vector":"canopy"});
-                model.backend.export_busy=true;model.backend.export_percent=0;
-                model.backend.export_file=id.substr(7);model.backend.export_message="Preparing export";
-                return std::string("Export started");
+            if(id=="calibrate_screen") {
+                if(cal.phase!=display::AscentCalibration::Phase::Off) return std::string();
+                if(recorder.is_recording() || recorder.state().finishing || player.state().busy || player.state().deleting)
+                    throw std::runtime_error("Wait for recording or playback to finish first");
+                if(mode.pending)throw std::runtime_error("Keep or revert the new screen mode first");
+                if(controller.armed(kestrel_ui::monotonic_us()))throw std::runtime_error("Disarm before calibrating the screen");
+                // A screen with no EDID ID: nothing would tell it from the
+                // next such screen, so nothing found could be kept for it.
+                if(screen.empty())throw std::runtime_error("This screen sends no EDID ID: nothing found could be kept");
+                std::vector<display::CalMode> modes;
+                for(const auto m:display::ascent_cal_order)
+                    if(receiver.screen->can_drive(m) && assets_for(m))
+                        modes.push_back(display::ascent_cal_mode(m,receiver.screen->lists_mode(m)));
+                if(modes.empty())throw std::runtime_error("No screen mode to try here");
+                // Refresh Sync FOLLOW tried last, in the mode the screen is in,
+                // where this firmware can trim its clock.
+                const std::string follow=receiver.screen->can_follow()
+                    ?display::ascent_cal_key(mode.current,receiver.screen->lists_mode(mode.current)):std::string();
+                printf("menu: screen calibration of %s: %zu modes%s, its intro\n",screen.c_str(),modes.size(),
+                       follow.empty()?"":" and FOLLOW");
+                // After a no, back to the mode it is in now - seen working -
+                // and asked about: a screen that stays black there is stuck.
+                auto run=std::make_unique<display::CalibrationRun>(std::move(modes),follow);
+                run->set_home(display::ascent_cal_key(mode.current,receiver.screen->lists_mode(mode.current)),
+                              mode.current.label());
+                cal.open(std::move(run),screen,mode.current,kestrel_ui::monotonic_us(),screen_profile.skip);
+                cal.menu_was_open=model.menu_open;
+                model.menu_open=false;
+                return std::string();
+            }
+            if(id=="refresh_sync") {
+                // None of these changes the screen's timing (the clock is
+                // moved by a fraction of a percent at most), so no trial:
+                // kept at once.
+                if(!screen::sync_takes(value,sync_facts()))
+                    throw std::runtime_error("Not offered on this screen");
+                receiver.screen->set_sync_mode(value,screen_profile.follow_ok());
+                if(!screen.empty()) {settings.set(display::setting::display_lock(screen),value);settings.flush();}
+                printf("menu: refresh sync %s\n",screen::refresh_sync_label(value));
+                return std::string();
             }
             if(id=="screen_mode") {
+                if(cal.phase!=display::AscentCalibration::Phase::Off)throw std::runtime_error("Calibrate Screen is running");
                 if(mode.pending) {
                     mode.keep();
                     settings.set(display::setting::ascent_screen_height,mode.current.height);
@@ -435,30 +615,29 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 mode.select(display::AscentMode::from_id(value)); model.quit=mode.restart;
                 return std::string("Testing screen mode");
             }
-            if(id=="format_card") {
-                if(formatting) throw std::runtime_error("Formatting; the receiver restarts when it is done");
+            if(id=="no_signal") {
+                if(value!=base::kNoSignalIdle && value!=base::kNoSignalLast)throw std::runtime_error("No Signal is IDLE SCREEN or LAST PICTURE");
+                no_signal=value;settings.set(base::setting::no_signal,value);settings.flush();
+                receiver.screen->keep_last_picture(value != base::kNoSignalIdle);
+                return std::string(value==base::kNoSignalIdle?"No Signal: idle screen":"No Signal: last picture");
+            }
+            if(id=="picture_size") {
+                if(value<60 || value>100 || value%5)throw std::runtime_error("Picture Size is 60% to 100%");
+                if(controller.armed(kestrel_ui::monotonic_us()))throw std::runtime_error("Disarm before changing Picture Size");
                 if(recorder.is_recording() || recorder.state().finishing || player.state().busy || player.state().deleting)
-                    throw std::runtime_error("Stop recording and playback before formatting");
+                    throw std::runtime_error("Wait for recording or playback to finish first");
+                if(mode.pending)throw std::runtime_error("Keep or revert the new screen mode first");
+                settings.set(hud::setting::picture_scale,value);settings.flush();
+                // The decoder and the UI take a new size from the start.
+                if(value!=o.platform.picture_scale){mode.restart=true;model.quit=true;}
+                return "Picture Size " + std::to_string(value) + "%";
+            }
+            if(id=="format_card") {
                 const uint64_t t=kestrel_ui::monotonic_us();
-                if(controller.armed(t)) throw std::runtime_error("Disarm before formatting");
-                if(t>=format_armed_until) {
-                    format_info=dvr::format_card::check();
-                    if(!format_info.ok) throw std::runtime_error(format_info.text);
-                    format_armed_at=t;
-                    format_armed_until=t+uint64_t(dvr::format_card::kArmMs)*1000;
-                    format_armed_tab=model.tab;format_armed_row=model.selected;
-                    return "Erases everything on the "+format_info.text+". Press OK again within 5 seconds.";
-                }
-                // A double press is not a second answer: the warning stays up.
-                if(t<format_armed_at+uint64_t(dvr::format_card::kGapMs)*1000)
-                    return "Erases everything on the "+format_info.text+". Press OK again within 5 seconds.";
-                format_armed_until=0;
-                const auto started=dvr::format_card::start();
-                if(!started.ok) throw std::runtime_error(started.text);
-                formatting=true;
-                // The helper says when the receiver restarts for it; where it
-                // does not, this receiver reads the outcome (below).
-                return started.text+".";
+                const bool busy=recorder.is_recording() || recorder.state().finishing || player.state().busy || player.state().deleting;
+                // Where the helper does not restart the receiver, it reads the outcome (below).
+                return format_card.enter(t,busy?"Stop recording and playback before formatting":
+                                         controller.armed(t)?"Disarm before formatting":"");
             }
             if(id=="record") {
                 if(player.state().deleting)throw std::runtime_error("Wait for recording deletion to finish");
@@ -488,24 +667,37 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 player.seek_relative(value,model.backend.playback_position_us);
                 playback_checked=0;return std::string("Playback seek requested");
             }
-            if (region_menu.owns(id)) return region_menu.apply(id,value);
-            if (id=="trick_mode") {
-                if (value < 0 || value > 2) throw std::runtime_error("Trick Score: no such mode");
-                settings.set(hud::setting::trick_mode,value);
-                settings.flush();
-                motion::Tricks::get().set_mode(static_cast<motion::Tricks::Mode>(value));
-                return std::string(value==0?"Trick Score off":value==1?"Trick Score: armed only":"Trick Score: armed or not");
-            }
-            if (id=="channel") return channel_menu.apply(value,model.backend);
-            return controls.apply(id,value,kestrel_ui::monotonic_us());
+            if (id=="trick_mode") return kestrel_ui::trick_score::apply(settings,value);
+            return controls.apply(id,value,model,kestrel_ui::monotonic_us());
         };
-        if (!o.preferences.empty())
-            controller.save_preferences = [&](const auto &p) {
-                kestrel_ui::store_preferences(o.preferences, p);
-            };
+        // SYSTEM > Debug, as the VRX Pro's (hud/osd_ui.cpp): this receiver's
+        // log on the card, from now on while on, and the air unit's.
+        sd_log::init(o.recordings);
+        sd_log::set_enabled(model.debug);
+        radio_model.air_unit().set_logs(model.debug);
+        bool debug_on = model.debug;
+        controller.save_preferences = [&](const auto &p) {
+            if (p.debug != debug_on) {
+                debug_on = p.debug;
+                sd_log::set_enabled(p.debug);
+                radio_model.air_unit().set_logs(p.debug);
+            }
+            if (!o.settings_file.empty()) kestrel_ui::store_preferences(settings, p);
+        };
+        // The fpvOS configurator's changes (ui/remote_config.hpp): the canopy's spots.
+        std::unique_ptr<kestrel_ui::remote_config::Watcher> configurator;
+        if (!o.settings_file.empty()) {
+            configurator = std::make_unique<kestrel_ui::remote_config::Watcher>(settings);
+            configurator->publish(model.preferences());
+        }
         kestrel_ui::Input input(o.input, o.control, false);
         auto panel = platform::make_native_panel();
         model.input_sources = input.sources() + panel->sources();
+        ascent::Controls::menu_caps(model, panel->has_buzzer());
+        // A sound of kind (ui/beeps.hpp), where ALERTS has it on.
+        auto beep = [&](int kind, platform::PanelTone tone = platform::PanelTone::Click) {
+            if (kestrel_ui::beep_on(model.beeps, kind)) panel->beep(tone);
+        };
         model.control_path = o.control;
         model.hud_style = o.vector ? "vector" : "canopy";
         // Passive HUD telemetry can rebuild large canopy images. Keep that
@@ -513,8 +705,8 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
         // until the UI has finished drawing them.
         const auto hud_executable=std::filesystem::read_symlink("/proc/self/exe").parent_path() /
             (o.vector ? "kestrel-hud-vector" : "kestrel-hud");
-        kestrel_ui::HudClient hud(screen_w,screen_h,o.assets,hud_executable.string());
-        kestrel_ui::View view(controller, screen_w, screen_h, o.assets, &hud);
+        kestrel_ui::HudClient hud(ui_w,ui_h,o.assets,hud_executable.string(),model.ui_scale,model.arena_style()!=0);
+        kestrel_ui::View view(controller, ui_w, ui_h, o.assets, &hud);
         model.backend.bf_available=view.betaflight_available();
         uint32_t bf_version=~uint32_t(0);
         uint32_t fc_last_frames=0;
@@ -523,30 +715,51 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             controller.open_menu();
         const auto start = kestrel_ui::monotonic_us();
         mode.started(start);
-        if(mode.pending) {
-            controller.open_menu();
-            if(model.focus_row("screen_mode",start)) model.stage=kestrel_ui::MenuStage::Browse;
+        // A calibration step's answer window opens with the session that shows it.
+        // A step's session with the screen's EDID ID gone or another's: the
+        // screen stuck (or swapped) - the run ends, nothing saved.
+        if(cal.screen_now(screen,mode,settings,start) && mode.restart) model.quit=true;
+        if(cal.phase==display::AscentCalibration::Phase::Run) {
+            cal.since_us=start;
+            cal.follow_on=false;
+            if(cal.in_follow()) printf("calibrate: %s, its own mode first\n",cal.run->follow_label().c_str());
+            else if(cal.run && cal.run->stage()==display::CalibrationRun::Stage::Check)
+                printf("calibrate: back to %s - is the picture back?\n",cal.run->home_label().c_str());
+            else if(cal.run) printf("calibrate: %zu of %zu - %s\n",cal.run->index()+1,cal.run->count(),cal.run->mode().label.c_str());
+            if(panel->has_buzzer()) panel->beep(platform::PanelTone::Click);   // for a screen gone black
         }
+        // A mode on trial asks in the middle of the screen (below), menu shut.
         uint64_t drawn = 0, frame_deadline=start;
-        bool was_browsing=false; int recording_listed=0;
+        bool was_browsing=false,was_gallery=false; int recording_listed=0;
+        std::shared_ptr<const media::Thumbnail> live_tile_frozen; bool live_tile_sampling=false;
+        std::string recording_listed_file;
         int previous_bind = gnd::BIND_IDLE;
         std::string recording_error,telemetry_error,thumbnail_session,unsupported_video,held_notice;
+        kestrel_ui::BatteryAlarms battery_alarms;
         // How a format (which restarted us) went, said once the screen is up.
         // Not held for a disarmed flight controller as held_notice is: after
         // a format there is often none linked, and it would never be said.
-        std::string start_notice=dvr::format_card::take_result();
-        uint64_t format_poll=0;
-        bool was_dvr_tab=false;
+        std::string start_notice=format_card.result();
         std::vector<uint8_t> playback_hud_bytes;
         std::shared_ptr<const kestrel_ui::HudData> playback_hud;
         uint64_t profile_start = start, profile_loops = 0, profile_drawn = 0, profile_presented = 0, profile_ui_flips = 0;
         uint64_t render_us = 0, overlay_us = 0, longest_loop_us = 0;
         uint64_t longest_render_us = 0, longest_overlay_us = 0;
-        uint64_t rate_start = start, rate_loops = 0, rate_slowest_us = 0, profile_copy_us = 0;
+        std::array<uint64_t, 4> profile_parts{};
+        uint64_t reveal_frames = 0;   // the screen's picture count the reveal last saw
+        uint64_t frame_bytes = 0;
+        uint64_t profile_copy_us = 0, profile_bytes = 0;
+        kestrel_ui::FrameRate frame_rate;
         unsigned screen_source = 0;  // the air unit the screen was last told of
         while (!interrupted && !model.quit && !source_exited && !receiver.screen->failed() &&
                !receiver.decoder->failed()) {
             const auto now = kestrel_ui::monotonic_us();
+            if (configurator && configurator->poll(now)) {
+                auto p = model.preferences();
+                try { p.canopy_layout = kestrel_ui::load_preferences(settings).canopy_layout; model.set_preferences(p); }
+                catch (const std::exception& error) { fprintf(stderr, "configurator: %s\n", error.what()); }
+                configurator->publish(model.preferences());
+            }
             // A screen mode on trial is kept when the craft arms, as on the VRX
             // Pro; one tried while armed is not reverted in the air (that
             // restarts the session, radio and HDMI included) but once it has
@@ -559,13 +772,36 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 settings.flush();
                 printf("menu: screen mode %s kept (armed)\n",mode.current.label().c_str());
             }
-            // An export holds the live decoder: arming brings the video back.
-            if(arming && exporter->state().busy) {
-                exporter->cancel();
-                printf("export: canceled (armed)\n");
-            }
             if(mode.pending && mode.deadline && now>=mode.deadline && controller.armed(now)) mode.deadline=now+1000000;
             if(mode.tick(now)) break;
+            // Calibrate Screen: armed, it stops (the picture is needed); a
+            // step not answered in time is a no; the result goes by itself.
+            // FOLLOW's step: the screen's clock moved once its own mode has
+            // held kFollowSettleMs, with a beep; still otherwise.
+            {
+                const bool follow=cal.in_follow() && cal.follow_ready(now);
+                if(follow!=cal.follow_on) {
+                    cal.follow_on=follow;
+                    receiver.screen->calibrate_follow(follow);
+                    if(follow && panel->has_buzzer()) panel->beep(platform::PanelTone::Click);
+                }
+            }
+            // Done and kept: Refresh Sync as calibration found it, now.
+            if(cal.phase==display::AscentCalibration::Phase::Result && cal.saved) {
+                cal.saved=false;
+                screen_profile=display::ScreenProfile::load(settings,screen);
+                receiver.screen->set_sync_mode(saved_sync(),screen_profile.follow_ok());
+            }
+            if(cal.phase==display::AscentCalibration::Phase::Run) {
+                if(arming || controller.armed(now)) cal.stop(mode,now);
+                else if(now-std::min(now,cal.since_us)>=uint64_t(cal.run->answer_ms())*1000) {
+                    printf("calibrate: no answer\n");
+                    cal.answer(false,mode,settings,now);
+                }
+                if(mode.restart) break;
+            } else if(cal.phase==display::AscentCalibration::Phase::Result && now-cal.since_us>=cal.kResultUs) {
+                cal.close();
+            }
             air::FcChunk chunk;
             while(radio_model.fc().take(chunk)) {
                 if(chunk.screen_reset) {
@@ -579,7 +815,13 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             model.backend.serial.frames=fc_counts.frames;
             model.backend.serial.bytes=fc_counts.bytes;
             if(fc_counts.frames!=fc_last_frames) model.backend.serial.stamp_us=now;
+            serial_rate.update(model.backend.serial,now,model.menu_open&&model.tab==7);   // AIR UNIT > SERIAL open
             fc_last_frames=fc_counts.frames;
+            // Betaflight's canvas is cleared on the idle screen and drawn
+            // nothing while it is up (MspOsd::set_idle): the last flight's
+            // characters are not left over the background. The same rule as
+            // the VRX Pro's GLES HUD (draw_betaflight).
+            flight_controller.set_idle(model.reveal.state()==kestrel_ui::VideoReveal::State::Background);
             model.backend.flight=flight_controller.get_telem();
             model.backend.flight_version=flight_controller.content_version();
             if(bf_version!=model.backend.flight_version) {
@@ -610,48 +852,80 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             // strips are decoded by the joiner's own decoders while the live
             // one lets go, so only the screen sees those.
             model.backend.media.video_stamp_us = std::max(receiver.decoder->last_frame_us(), video.stamp_us);
+            // The idle screen gives way to the picture as on every receiver
+            // (ui/video_reveal.hpp): the screen's pictures, each one clean
+            // (the decoder starts at a keyframe), at the video's rate.
+            if (video.frames > reveal_frames) {
+                const int cap_kbps = settings.get(radio::setting::ar8030_max_kbps);
+                const auto edge = model.reveal.picture(now, true, model.backend.link.video_mbps, cap_kbps);
+                if (edge == kestrel_ui::VideoReveal::Edge::Waiting)
+                    printf("[UI] first picture - live once the video is above %.0f Mbit/s\n",
+                           kestrel_ui::VideoReveal::reveal_mbps(cap_kbps));
+                else if (edge == kestrel_ui::VideoReveal::Edge::Started)
+                    printf("[UI] zoom into the picture after %.1f s: video %.1f Mbit/s%s\n", model.reveal.waited_us() / 1e6,
+                           model.backend.link.video_mbps, model.reveal.timed_out() ? " (timed out)" : "");
+            }
+            reveal_frames = video.frames;
             // Decoded pictures the display drops (another size) are no video
             // on the screen: the idle status shows, not RECEIVING VIDEO.
             if(video.rejected_us && now>=video.rejected_us && now-video.rejected_us<2000000)
                 model.backend.media.video_stamp_us=0;
-            model.backend.video = {video.stamp_us, video.width, video.height, video.fps, video.latency_ms};
+            model.backend.video = {video.stamp_us, video.width, video.height, video.fps, video.latency_ms, -1};
+            model.backend.video.nslices = std::min(video.nslices, int(model.backend.video.slice_ms.size()));
+            for (int k = 0; k < model.backend.video.nslices; k++) model.backend.video.slice_ms[size_t(k)] = video.slice_ms[k];
+            if (const auto timing = radio_model.timing().state(); timing.air_delay_valid)
+                model.backend.video.air_ms = timing.air_delay_ms;
             const auto state = radio_model.radio().state();
-            auto &telemetry = model.backend.vrx;
-            // The receiver's SoC temperature (fpvOS ar9311_temp, hwmon), once
-            // a second; looked for again every 10 s while it is not there.
-            // Its supply too, where the board's device tree names the ADC
-            // channel: ar9311_temp's in0_input (Ascent VRX), or vin_hwmon's
-            // (P1 ground units), millivolts; RX SUPPLY on the HUD.
-            if(now>=temperature_next) {
-                temperature_next=now+1000000;
-                if(temperature_path.empty() && now>=temperature_search) {
-                    temperature_search=now+10000000;
-                    std::error_code ec;
-                    for(const auto& entry:std::filesystem::directory_iterator("/sys/class/hwmon",ec)) {
-                        std::ifstream name(entry.path()/"name");std::string text;
-                        if(!std::getline(name,text)) continue;
-                        if(text=="ar9311_temp") {
-                            temperature_path=(entry.path()/"temp1_input").string();
-                            if(supply_path.empty() && std::filesystem::exists(entry.path()/"in0_input",ec))
-                                supply_path=(entry.path()/"in0_input").string();
+            // HUD > Stats: the pictures shown, always (the page opens on the
+            // last three minutes); its view only while it is open.
+            stats.take(*receiver.screen, state, radio_model.air_radio(), now);
+            auto stats_view = [&] {
+                const auto &t = model.backend.vrx;
+                const float vrx_c = t.cpu_temperature_x100 != kestrel_ui::Telemetry::unavailable ? t.cpu_temperature_x100 / 100.0f : -1;
+                const float vtx_c = model.backend.link.vtx_temperature_valid ? model.backend.link.vtx_temperature_c : -1;
+                return stats.view(model.stats_window, now, *receiver.screen, state,
+                                  radio_model.air_radio().state().resend_known, vtx_c, vrx_c);
+            };
+            if (model.stats_open) {
+                model.backend.stats_still.reset();
+                if (auto view = stats_view()) {
+                    model.backend.stats = std::move(view);
+                    ++model.backend.stats_revision;
+                }
+            } else {
+                if (model.backend.stats) {
+                    model.backend.stats.reset();
+                    stats.closed();
+                }
+                // The strip's STATS tile: one view as the strip opens, held still
+                // (the page itself moves; this tile is drawn once).
+                if (model.scene == kestrel_ui::SceneMode::GalleryBrowse) {
+                    if (!model.backend.stats_still)
+                        if (auto view = stats_view()) {
+                            model.backend.stats_still = std::move(view);
+                            ++model.backend.stats_still_revision;
+                            stats.closed();
                         }
-                        // the P1 ground units: the ADC's own driver, behind its divider (iio-hwmon)
-                        if(text=="vin_hwmon") supply_path=(entry.path()/"in0_input").string();
-                    }
+                } else if (model.backend.stats_still) {
+                    model.backend.stats_still.reset();
                 }
-                long millidegrees=0;
-                std::ifstream input(temperature_path);
-                if(!temperature_path.empty() && (input>>millidegrees) && millidegrees>-40000 && millidegrees<150000) {
-                    telemetry.cpu_temperature_x100=int(millidegrees/10);telemetry.local_stamp_us=now;
-                } else {
-                    telemetry.cpu_temperature_x100=kestrel_ui::Telemetry::unavailable;
-                    if(!temperature_path.empty()) temperature_path.clear();
-                    supply_path.clear();
-                }
-                long millivolts=0;
-                std::ifstream supply(supply_path);
-                telemetry.voltage_mv = !supply_path.empty() && (supply>>millivolts) && millivolts>0 && millivolts<60000
-                    ? int(millivolts) : 0;
+            }
+            auto &telemetry = model.backend.vrx;
+            // Video buffers a stall or a relink filled go back to the kernel
+            // once free again; steady video cycles through the first few.
+            if(now>=pool_trim_next) {pool_trim_next=now+5000000;video_pool::trim(8);}
+            // The receiver's SoC temperature and its supply (RX SUPPLY on the
+            // HUD), once a second, from wherever this box's BSP says they are
+            // (platform/temperature.hpp, platform/supply.hpp). Each is found
+            // and shown on its own: one missing never hides the other.
+            if(now>=local_next) {
+                local_next=now+1000000;
+                const int millidegrees=temperature.millidegrees(now/1000);
+                telemetry.cpu_temperature_x100=millidegrees==platform::TemperatureReader::none
+                    ? kestrel_ui::Telemetry::unavailable : millidegrees/10;
+                if(millidegrees!=platform::TemperatureReader::none) telemetry.local_stamp_us=now;
+                telemetry.voltage_mv=supply.millivolts(now/1000);
+                if(telemetry.voltage_mv) telemetry.local_stamp_us=now;
             }
             telemetry.stamp_us = state.link.last_update_ms * 1000;
             telemetry.connected = state.link.active && state.link.state == gnd::kLinkUp;
@@ -665,61 +939,23 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             } else {
                 flight_controller.reset_hud_motion();model.backend.hud_dx=model.backend.hud_dy=model.backend.hud_bank=0;
             }
-            if(telemetry.link_valid(now)) {
-                // rx_mcs_val is the radio's index: the MCS it names is two under it.
-                char details[128];std::snprintf(details,sizeof(details),"%.0f us / %s / %s MHz / MCS %d",state.link.frame_us,
-                    state.link.frame_mode_asked==2?"SHORT":"STANDARD",gnd::bw_step_label(state.link.bw_step),ar_mcs_label(state.link.rx_mcs_val));
-                model.backend.radio_debug=details;
-            } else model.backend.radio_debug="";
             // Native ranging is metres; the legacy raw field is not reused.
             telemetry.distance_raw = kestrel_ui::Telemetry::unavailable;
             model.backend.service.connected = o.radio;
             model.backend.service.provider_connected = telemetry.fresh(now);
-            controls.update(model.backend, now);
-            auto& screen_control=model.backend.controls["screen_mode"];
-            screen_control={}; screen_control.known=true; screen_control.enabled=true;
-            screen_control.value=mode.current.id();
-            if(mode.pending) {
-                screen_control.action=true;
-                screen_control.text="KEEP " + model.screen_mode;
-                screen_control.reason="Press OK to keep. Reverting in " + std::to_string((mode.deadline-now+999999)/1000000) + " seconds.";
-            } else {
-                screen_control.text=model.screen_mode;
-                screen_control.choices=screen_choices;
-                if(screen_control.choices.size()<2) screen_control.reason="Additional modes require compatible firmware, monitor and compiled assets.";
-            }
-
-            const auto exporting=exporter->state();
-            model.backend.export_busy=exporting.busy;model.backend.export_percent=exporting.percent;
-            model.backend.export_file=exporting.file;model.backend.export_message=exporting.message;
-            auto& export_control=model.backend.controls["recording_export"];
-            export_control={};export_control.known=true;export_control.action=true;
-            export_control.enabled=!exporting.busy && export_available;
-            if(exporting.revision!=export_revision){export_revision=exporting.revision;model.feedback=exporting.message;}
-            region_menu.update(model.backend);
+            if(cal.phase!=display::AscentCalibration::Phase::Off) {
+                model.prompt=cal_prompt(cal,now);
+            } else if(mode.pending) {
+                const int left=int((mode.deadline>now?mode.deadline-now:0)+999999)/1000000;
+                model.prompt={"KEEP THIS SCREEN MODE?",mode.current.label(),
+                    {"Nothing to do if the picture is wrong: it goes back by itself."},
+                    {{"ENTER","Keep"},{"BACK","Go back"}},std::to_string(left)+" s",""};
+            } else model.prompt={};
             {
-                // HUD > Trick Library: its row, the tricks, and each one's record.
-                auto& lc=model.backend.controls["trick_library"];
-                lc={};lc.known=lc.enabled=lc.action=true;lc.text="ENTER: OPEN";
+                // HUD > Trick Library: the tricks, and each one's record.
                 model.backend.trick_library=trick_library;
-                {
-                    const auto& moves=motion::trick_moves();
-                    auto& stats=model.backend.trick_library_stats;
-                    stats.resize(moves.size());
-                    for(size_t i=0;i<moves.size();i++) {
-                        const auto st=motion::Tricks::get().move_stat((int)i);
-                        auto& s=stats[i];
-                        s.landed=st.landed; s.goal=motion::trick_move_goal(st.landed);
-                        s.prev=0;
-                        for(int g=0;motion::trick_move_goal(g)<s.goal;g=motion::trick_move_goal(g)) s.prev=motion::trick_move_goal(g);
-                        if(st.turns>1) { char best[48]; motion::trick_name(moves[i].kind,st.turns,moves[i].dir,best,sizeof(best)); s.best=best; }
-                        else s.best.clear();
-                    }
-                }
-                // HUD > Trick Score: its row, what to draw, and what to save.
-                auto& c=model.backend.controls["trick_mode"];
-                c={};c.known=c.enabled=true;c.value=(int)motion::Tricks::get().mode();
-                c.choices={{1,"AUTO"},{2,"ON"},{0,"OFF"}};
+                kestrel_ui::trick_score::library_stats(model.backend);
+                // HUD > Trick Score: what to draw, and what to save.
                 const int64_t now_ms=int64_t(kestrel_ui::monotonic_us()/1000);
                 const motion::TrickView tv=motion::Tricks::get().view(now_ms);
                 auto& ts=model.backend.tricks;
@@ -735,29 +971,18 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 ts.now_ms=now_ms;ts.combo_until_ms=tv.combo_until_ms;ts.combo_ms=motion::TrickScore::kComboMs;
                 ts.last_ms=tv.last_ms;ts.banked_ms=tv.banked_ms;ts.summary_ms=tv.summary_ms;
                 ts.summary_for_ms=motion::Tricks::kSummaryMs;
-                int best=0;
-                if(motion::Tricks::get().take_best_to_save(&best)) {
-                    settings.set(hud::setting::trick_best,best);
-                    printf("tricks: %d, the best flight yet, saved\n",best);
-                }
-                if(const unsigned changed=motion::Tricks::get().take_move_stats_to_save()) {
-                    const auto& moves=motion::trick_moves();
-                    for(size_t i=0;i<moves.size();i++) {
-                        if(!(changed&(1u<<i)))continue;
-                        const auto st=motion::Tricks::get().move_stat((int)i);
-                        settings.set(hud::setting::trick_landed(moves[i].id),st.landed);
-                        settings.set(hud::setting::trick_turns(moves[i].id),st.turns);
-                    }
-                }
+                kestrel_ui::trick_score::save(settings);
             }
-            channel_menu.update(model.backend,now,model.channel_open);
             if(!playback_checked || now-playback_checked>=250000) {
                 const bool was_busy=playback.busy;
                 const auto deletion_revision=playback.deletion_revision;
                 playback=player.state();playback_checked=now;
                 model.backend.recordings.clear();
-                for(const auto& clip:playback.recordings)model.backend.recordings.push_back({clip.name,clip.size});
-                model.gallery_selected=std::clamp(model.gallery_selected,0,std::max(0,int(playback.recordings.size())-1));
+                for(size_t i=0;i<playback.recordings.size();++i) {
+                    const auto& clip=playback.recordings[i];
+                    model.backend.recordings.push_back({clip.name,clip.size,nullptr,i<playback.durations.size()?playback.durations[i]:0.0});
+                }
+                controller.gallery_listed();
                 if(playback.deletion_revision!=deletion_revision && model.scene==kestrel_ui::SceneMode::GalleryBrowse)
                     model.feedback=playback.deletion_message;
                 if(was_busy && !playback.busy && model.scene==kestrel_ui::SceneMode::GalleryPlayback) {
@@ -772,66 +997,157 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             model.backend.playback_position_us=playback.seeking?playback.seek_target_us:playback.position_us;
             model.backend.playback_duration_us=playback.duration_us;
             model.backend.playback_error=playback.error;
-            auto& gallery=model.backend.controls["gallery"];gallery={};gallery.known=true;gallery.enabled=true;gallery.action=true;
-            gallery.text=std::to_string(playback.recordings.size())+" RECORDINGS";
             const auto recording=recorder.state();
             // The recordings' folder is listed when someone looks at it (the
             // menu or the gallery opens) or a recording starts or is saved,
             // not twice a second from boot.
             const bool browsing=model.menu_open || model.scene==kestrel_ui::SceneMode::GalleryBrowse;
             const int listed_state=(recording.recording?1:0)|(recording.finishing?2:0);
-            if((browsing && !was_browsing) || listed_state!=recording_listed) player.refresh();
-            was_browsing=browsing; recording_listed=listed_state;
+            // A recording that went on in a new file (the camera's mode
+            // changed under it) lists the one it finished.
+            if((browsing && !was_browsing) || listed_state!=recording_listed ||
+               (recording.recording && recording.file!=recording_listed_file)) player.refresh();
+            was_browsing=browsing; recording_listed=listed_state; recording_listed_file=recording.file;
             const auto thumbnail_id=recording.recording && recording.frames?recording.file:std::string();
             if(thumbnail_id!=thumbnail_session) {
                 thumbnails.cancel();thumbnail_session=thumbnail_id;
                 if(!thumbnail_id.empty())thumbnails.arm(std::filesystem::path(recording.file).filename().string(),now);
             }
             if(model.scene==kestrel_ui::SceneMode::GalleryBrowse) {
-                const int first=std::max(0,model.gallery_selected)/6*6;
-                for(int i=0;i<int(model.backend.recordings.size());++i) {
-                    auto& clip=model.backend.recordings[i];
-                    clip.thumbnail=i>=first && i<first+6?thumbnails.get(clip.name,320*screen_h/1080,180*screen_h/1080):nullptr;
+                // The strip's previews: the tiles on the screen and one more
+                // either side (at most five), at their saved size - the view scales
+                // them to the tile.
+                const float scroll=float(model.gallery_selected);
+                for(int tile=0;tile<model.gallery_live();++tile) {
+                    auto& clip=model.backend.recordings[size_t(model.gallery_live()-1-tile)];
+                    clip.thumbnail=std::fabs(float(tile)-scroll)<2.2f?thumbnails.get(clip.name,320,180):nullptr;
                 }
             }
-            model.backend.media.recording_known=true; model.backend.media.recording=recording.recording;
-            model.backend.media.recording_id=recording.file;
-            auto& rec=model.backend.controls["record"]; rec={};rec.known=true;rec.action=true;
-            rec.enabled=recorder.is_recording() || (!playback.busy && recording.storage_ready && model.backend.media.video_fresh(now));
-            rec.text=recorder.is_recording()?"STOP":recording.finishing?"SAVING":"START";
-            rec.reason=recording.error.empty()?"Records the received video without re-encoding.":recording.error;
-            auto& folder=model.backend.controls["folder"];folder={};folder.known=true;folder.text=o.recordings;
+            // The live tile: one picture of the live video, the first decoded
+            // after the strip opens, held still while it is up (sampling it
+            // on goes on the CPU, and the decoder's scaler needs a new decoder
+            // and keyframe each way, ~1.6 s). Not under the stats page, whose
+            // live picture is the video itself; Back from it takes a new one.
             {
-                const bool dvr_tab=model.menu_open && model.side==0 && model.tab==4;
-                if(dvr_tab && !was_dvr_tab && !formatting) format_info=dvr::format_card::check();
-                was_dvr_tab=dvr_tab;
-                // Armed only while its row stays selected: leaving it, the tab
-                // or the menu takes the first press back.
-                if(format_armed_until && (!dvr_tab || model.tab!=format_armed_tab || model.selected!=format_armed_row))
-                    format_armed_until=0;
-                // The format ended while we kept running (the helper leaves a
-                // receiver up when nothing of its own is on the card), or failed
-                // before it stopped us: said, the row usable again, the gallery
-                // listing the new card.
-                if(formatting && now>=format_poll) {
-                    format_poll=now+500000;
-                    const std::string result=dvr::format_card::take_result();
-                    if(!result.empty()) {
-                        formatting=false;format_info=dvr::format_card::check();start_notice=result;
-                        player.refresh();playback_checked=0;
+                const bool want=model.scene==kestrel_ui::SceneMode::GalleryBrowse && !playback.busy && !model.stats_open;
+                if(!want) {
+                    if(live_tile_frozen || live_tile_sampling) thumbnails.want_live(false);
+                    live_tile_frozen=nullptr;live_tile_sampling=false;model.backend.live_picture_us=0;
+                } else if(!live_tile_frozen) {
+                    // want_live(false) dropped the last session's picture: what
+                    // comes now was decoded since the strip opened.
+                    if(!live_tile_sampling) {thumbnails.want_live(true,480*ui_h/1080,270*ui_h/1080);live_tile_sampling=true;}
+                    uint64_t at=0;
+                    if(auto p=thumbnails.live(&at)) {
+                        live_tile_frozen=p;model.backend.live_picture_us=at;
+                        thumbnails.want_live(false);live_tile_sampling=false;
                     }
                 }
-                const bool armed=now<format_armed_until;
-                auto& fmt=model.backend.controls["format_card"];fmt={};fmt.known=true;fmt.action=true;
-                fmt.enabled=format_info.ok && !formatting;
-                fmt.text=formatting?"FORMATTING":armed?"ENTER: ERASE ALL":"ENTER: FORMAT";
-                fmt.reason=format_info.ok?"Erases the "+format_info.text+" and makes it one exFAT partition for recordings. "
-                    "Settings and pairing are kept.":format_info.text+".";
+                model.backend.live_picture=live_tile_frozen;
             }
-            auto& space=model.backend.controls["space"];space={};space.known=true;
-            space.text=std::to_string(recording.free_bytes/(1024*1024))+" MiB";
-            space.reason=recording.storage_ready?"":"Storage unavailable or less than 64 MiB free.";
+            // The gallery closed: its decoded previews (up to 12 at 320x180
+            // ARGB) go, not only at the next capture.
+            const bool in_gallery=model.scene==kestrel_ui::SceneMode::GalleryBrowse ||
+                                  model.scene==kestrel_ui::SceneMode::GalleryPlayback;
+            if(was_gallery && !in_gallery) {
+                for(auto& clip:model.backend.recordings) clip.thumbnail=nullptr;
+                thumbnails.drop();
+            }
+            was_gallery=in_gallery;
+            model.backend.media.recording_known=true; model.backend.media.recording=recording.recording;
+            model.backend.media.recording_id=recording.file;
+            {
+                // DVR > Record on Arm (ui/record_on_arm.hpp, the VRX Pro's too):
+                // started and stopped as the REC button does. The flight
+                // controller quiet for 2 s is not known (-1), and stops nothing.
+                const auto act=record_on_arm.update(now/1000,controller.arm_state(now),model.rec_on_arm,recording.recording,recording.file);
+                if(act!=kestrel_ui::RecordOnArm::Action::None) {
+                    const bool start=act==kestrel_ui::RecordOnArm::Action::Start;
+                    if(start) printf("dvr: armed - recording\n");
+                    else printf("dvr: disarmed 3 s - recording %s stopped\n",recording.file.c_str());
+                    // As the REC button: one beep as it starts, two as it
+                    // ends, the failure tone when it would not start.
+                    try {controller.apply_receiver("record",0);
+                         beep(kestrel_ui::kBeepRecording,start?platform::PanelTone::RecordStart:platform::PanelTone::RecordStop);}
+                    catch(const std::exception& e) {printf("dvr: record on arm: %s\n",e.what());
+                         beep(kestrel_ui::kBeepRecording,platform::PanelTone::Failure);}
+                }
+            }
+            {
+                // Every row of the receiver's own, from what it is doing now.
+                ascent::ControlFacts f;
+                f.screen_mode_id=mode.current.id();
+                f.screen_choices=screen_choices;
+                f.mode_pending=mode.pending; f.mode_deadline_us=mode.deadline;
+                f.calibrating=cal.phase!=display::AscentCalibration::Phase::Off;
+                f.calibrated=screen_profile.calibrated();
+                f.screen_has_id=!screen.empty();
+                f.sync=sync_facts();
+                f.picture_scale=o.platform.picture_scale;
+                f.no_signal=no_signal==base::kNoSignalIdle?base::kNoSignalIdle:base::kNoSignalLast;
+                f.picture_full_size=VdecV4l2::picture_state()==2;
+                f.recordings=playback.recordings.size();
+                f.recording=recorder.is_recording(); f.finishing=recording.finishing;
+                f.storage_ready=recording.storage_ready; f.playback_busy=playback.busy;
+                f.video_fresh=model.backend.media.video_fresh(now);
+                f.free_bytes=int64_t(recording.free_bytes);
+                f.recordings_dir=o.recordings; f.recording_error=recording.error;
+                f.trick_mode=kestrel_ui::trick_score::mode(); f.trick_best=motion::Tricks::get().best();
+                controls.update(model,f,now);
+            }
+            {
+                // Armed only while its row stays selected: leaving it, the tab
+                // or the menu takes the first press back. A format that ended
+                // while we kept running (the helper leaves a receiver up when
+                // nothing of its own is on the card), or failed before it
+                // stopped us: said, the row usable again, the gallery listing
+                // the new card.
+                const bool dvr_tab=model.menu_open && model.side==0 && model.tab==4;
+                bool on_row=false;
+                if(dvr_tab && model.stage!=kestrel_ui::MenuStage::Pick) {
+                    const auto rows=model.rows(now);
+                    on_row=model.selected>=0 && model.selected<int(rows.size()) && rows[size_t(model.selected)].id=="format_card";
+                }
+                if(format_card.update(dvr_tab,on_row,now)) {
+                    start_notice=format_card.result();
+                    player.refresh();playback_checked=0;
+                }
+                format_card.control(model.backend,now);
+            }
             input.poll(controller, now);
+            // The trial's question answered: Enter keeps the mode, Back goes
+            // back to the kept one now (the session starts again in it).
+            if(model.prompt_answered) {
+                model.prompt_answered=false;
+                using Phase=display::AscentCalibration::Phase;
+                const auto key=model.prompt_answer;
+                const bool enter=key==kestrel_ui::Key::Enter, back=key==kestrel_ui::Key::Back;
+                if(cal.phase==Phase::Intro) {
+                    if(enter && now-cal.since_us>=cal.kIntroGuardUs) {
+                        printf("calibrate: started\n");
+                        cal.start(mode,now);
+                    } else if(back) {
+                        cal.close();
+                        if(cal.menu_was_open) controller.open_menu();
+                    } else if(key==kestrel_ui::Key::Right) cal.toggle_retry();
+                } else if(cal.phase==Phase::Run) {
+                    // FOLLOW's step: answered once it has run a while.
+                    if(enter || back) {if(!cal.in_follow() || cal.follow_on) cal.answer(enter,mode,settings,now);}
+                    else cal.stop(mode,now);
+                } else if(cal.phase==Phase::Result) {
+                    if(enter || back) {cal.close(); if(cal.menu_was_open) controller.open_menu();}
+                } else if(mode.pending && enter) {
+                    mode.keep();
+                    settings.set(display::setting::ascent_screen_height,mode.current.height);
+                    settings.set(display::setting::ascent_screen_hz,mode.current.hz);
+                    settings.flush();
+                    printf("menu: screen mode %s kept\n",mode.current.label().c_str());
+                } else if(mode.pending && back) {
+                    printf("menu: screen mode %s turned down\n",mode.current.label().c_str());
+                    mode.revert(); model.quit=true;
+                }
+                if(mode.restart) model.quit=true;   // a calibration step in another mode
+            }
             // A notice opens the menu with it - but not over the picture in
             // flight: armed, the last one waits, and shows once disarmed.
             auto notice = [&](const char* text) {
@@ -863,11 +1179,21 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             }
             if(recording.telemetry_error!=telemetry_error) {
                 telemetry_error=recording.telemetry_error;
-                if(!telemetry_error.empty()){notice(telemetry_error.c_str());panel->beep(platform::PanelTone::Failure);}
+                if(!telemetry_error.empty()){notice(telemetry_error.c_str());beep(kestrel_ui::kBeepRecording,platform::PanelTone::Failure);}
             }
             if(recording.error!=recording_error) {
                 recording_error=recording.error;
-                if(!recording_error.empty()) {notice(recording_error.c_str());panel->beep(platform::PanelTone::Failure);}
+                if(!recording_error.empty()) {notice(recording_error.c_str());beep(kestrel_ui::kBeepRecording,platform::PanelTone::Failure);
+                    model.backend.media.recording_failure=recording_error;model.backend.media.recording_failure_us=kestrel_ui::monotonic_us();}
+            }
+            {
+                // Both batteries, as every receiver sounds them (ui/battery_alarm.hpp).
+                const auto alarm_now = kestrel_ui::monotonic_us();
+                const int vrx_mv = model.backend.vrx.local_fresh(alarm_now) ? model.calibrated_voltage_mv() : 0;
+                const int beep_level = battery_alarms.update(alarm_now, vrx_mv, model.battery_cells, model.battery == 1,
+                                                             model.backend.flight, model.beeps);
+                if (beep_level >= 2) beep(kestrel_ui::kBeepBatteries, platform::PanelTone::Critical);
+                else if (beep_level == 1) beep(kestrel_ui::kBeepBatteries, platform::PanelTone::Warning);
             }
             for (const auto& event : panel->take()) {
                 if (event.repeat && !model.key_repeat) continue;
@@ -875,31 +1201,33 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 if (event.key == platform::PanelKey::Rec) {
                     if(event.repeat)continue;
                     if(model.scene==kestrel_ui::SceneMode::GalleryBrowse) {
-                        controller.key(kestrel_ui::Key::Record);panel->beep();continue;
+                        controller.key(kestrel_ui::Key::Record);beep(kestrel_ui::kBeepKeys);continue;
                     }
                     // Recording cannot start during playback.
                     if(model.scene==kestrel_ui::SceneMode::GalleryPlayback) continue;
-                    try {model.feedback=controller.apply_receiver("record",0);panel->beep();}
-                    catch(const std::exception& e) {notice(e.what());panel->beep(platform::PanelTone::Failure);}
+                    // One beep as a recording starts, two as it ends.
+                    try {const bool was=recorder.is_recording();model.feedback=controller.apply_receiver("record",0);
+                         beep(kestrel_ui::kBeepRecording,was?platform::PanelTone::RecordStop:platform::PanelTone::RecordStart);}
+                    catch(const std::exception& e) {notice(e.what());beep(kestrel_ui::kBeepRecording,platform::PanelTone::Failure);}
                 } else if (event.key == platform::PanelKey::Upgrade) {
                     notice("Button-triggered upgrade is not available yet");
-                    panel->beep(platform::PanelTone::Failure);
+                    beep(kestrel_ui::kBeepKeys, platform::PanelTone::Failure);
                 } else if (event.key == platform::PanelKey::Link) {
                     // The over-video bind overlay (model.bind_state) shows the
                     // progress; the bind button must not open the menu.
                     if (o.radio && o.link.replay_path.empty()) {
                         radio_model.radio().bind();
                         printf("panel: bind button -> binding\n");
-                        panel->beep();
+                        beep(kestrel_ui::kBeepKeys);
                     } else {
                         notice("Binding requires a running radio");
-                        panel->beep(platform::PanelTone::Failure);
+                        beep(kestrel_ui::kBeepPairing, platform::PanelTone::Failure);
                     }
                 } else {
                     kestrel_ui::Key key;
                     if (kestrel_ui::parse_key(bsp::ascent_panel::name(event.key), key)) {
                         controller.key(key, event.repeat);
-                        if (!event.repeat) panel->beep();
+                        if (!event.repeat) beep(kestrel_ui::kBeepKeys);
                     }
                 }
             }
@@ -916,20 +1244,20 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                 previous_bind = state.bind_state;
                 ++model.menu_version;
                 switch (state.bind_state) {
-                case gnd::BIND_RUNNING:
-                    printf("panel: binding (press LINK again to cancel)\n");
-                    panel->beep(platform::PanelTone::Notice); break;
-                case gnd::BIND_OK:
-                    printf("panel: binding succeeded\n");
-                    panel->beep(platform::PanelTone::Success); break;
-                case gnd::BIND_FAILED:
-                    printf("panel: binding failed\n");
-                    panel->beep(platform::PanelTone::Failure); break;
+                case gnd::BIND_RUNNING: printf("panel: binding (press LINK again to cancel)\n"); break;
+                case gnd::BIND_OK: printf("panel: binding succeeded\n"); break;
+                case gnd::BIND_FAILED: printf("panel: binding failed\n"); break;
                 case gnd::BIND_IDLE: printf("panel: binding ended\n"); break;
                 default: break;
                 }
+                // ALERTS > Pairing Tones off: the pairing window plays nothing.
+                panel->follow_bind(kestrel_ui::beep_on(model.beeps, kestrel_ui::kBeepPairing) ? state.bind_state
+                                                                                         : gnd::BIND_IDLE);
             }
             const auto ui_now = kestrel_ui::monotonic_us();
+            // No Signal > IDLE SCREEN: the picture gone a while brings it back;
+            // LAST PICTURE leaves it on the screen.
+            if (model.reveal.tick(ui_now, no_signal == base::kNoSignalIdle)) printf("[UI] no picture for a while - back to the idle screen\n");
             controller.tick(ui_now);
             if(recorder.is_recording()) {
                 try {recorder.set_telemetry(app::record_hud(controller,model,ui_now));}
@@ -963,6 +1291,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             }
             const auto render_start = kestrel_ui::monotonic_us();
             view.update(ui_now);
+            const auto updated = kestrel_ui::monotonic_us();
             model.hud_pid=hud.pid();model.hud_restarts=hud.restarts();
             const auto presented = display.presentations;
             lv_timer_handler();
@@ -994,21 +1323,22 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             frame_deadline=kestrel_ui::next_frame_deadline(frame_deadline,rendered,frame_us);
             usleep(frame_deadline-rendered);
             const auto ended = kestrel_ui::monotonic_us();
-            // The FPS counter: loops (one a refresh while they keep up) and the
-            // slowest one's work, its sleep left out, over the last second.
-            ++rate_loops; rate_slowest_us = std::max(rate_slowest_us, rendered - now);
-            if (ended - rate_start >= 1000000) {
-                if (model.fps_counter) {
-                    char rate[48];
-                    std::snprintf(rate, sizeof(rate), "%.0f FPS  MAX %.1f MS", rate_loops * 1e6 / double(ended - rate_start),
-                                  rate_slowest_us / 1000.0);
-                    model.backend.frame_rate = rate;
-                } else model.backend.frame_rate.clear();
-                rate_start = ended; rate_loops = rate_slowest_us = 0;
-            }
+            // The FPS counter (ui/frame_rate.hpp): loops, one a refresh while
+            // they keep up, and the slowest one's work, its sleep left out.
+            if (!model.fps_counter) { frame_rate.reset(); model.backend.frame_rate.clear(); }
+            else if (frame_rate.frame(ended, rendered - now)) model.backend.frame_rate = frame_rate.text();
             if (o.profile) {
                 ++profile_loops;
                 render_us += overlay_start - render_start;
+                // A slow frame on its own line: what it drew and where it went.
+                const auto parts = view.take_draw_us();
+                for (size_t i = 0; i < parts.size(); ++i) profile_parts[i] += parts[i];
+                if (overlay_start - render_start >= 30000)
+                    printf("profile: slow frame render=%.1fms update=%.1fms drawn=%.0fkpx idle %.1f hud %.1f picker %.1f rest %.1fms "
+                           "menu=%d stage=%d\n", (overlay_start - render_start) / 1000.0, (updated - render_start) / 1000.0,
+                           (display.bytes_written - frame_bytes) / 4000.0, parts[0] / 1000.0, parts[1] / 1000.0,
+                           parts[2] / 1000.0, parts[3] / 1000.0, model.menu_open, int(model.stage));
+                frame_bytes = display.bytes_written;
                 overlay_us += rendered - overlay_start;
                 longest_loop_us = std::max(longest_loop_us, ended - now);
                 longest_render_us = std::max(longest_render_us, overlay_start - render_start);
@@ -1020,14 +1350,22 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
                     // overlay: the UI thread's handover (a wait for the previous
                     // copy); copy: the copier's own time, on the other core.
                     const auto copied_us = copier.copy_us();
+                    // drawn: the pixels LVGL drew, a UI frame on average.
+                    const uint64_t frames = drawn - profile_drawn;
+                    // parts: where the drawing went (the rest of render is LVGL's own).
+                    const auto parts = profile_parts; profile_parts = {};
+                    const double drawn_kpx = frames ? (display.bytes_written - profile_bytes) / 4.0 / 1000.0 / double(frames) : 0;
                     printf("profile: target=%d loops=%.2f/s UI=%.2f fps UI_scanout=%.2f/s HDMI_updates=%.2f/s "
-                           "render=%.1fms overlay=%.1fms copy=%.1fms max_loop=%.1fms max_render=%.1fms max_overlay=%.1fms\n",
+                           "render=%.1fms overlay=%.1fms copy=%.1fms max_loop=%.1fms max_render=%.1fms max_overlay=%.1fms "
+                           "drawn=%.0fkpx/frame parts=idle %.1f hud %.1f picker %.1f rest %.1fms\n",
                            model.fps, profile_loops / seconds, (drawn - profile_drawn) / seconds,
                            (ui_flips-profile_ui_flips)/seconds, (presented - profile_presented) / seconds,
                            render_us / (1000.0 * profile_loops), overlay_us / (1000.0 * profile_loops),
                            (copied_us - profile_copy_us) / (1000.0 * profile_loops),
-                           longest_loop_us / 1000.0, longest_render_us / 1000.0, longest_overlay_us / 1000.0);
-                    profile_copy_us = copied_us;
+                           longest_loop_us / 1000.0, longest_render_us / 1000.0, longest_overlay_us / 1000.0,
+                           drawn_kpx, parts[0] / (1000.0 * profile_loops), parts[1] / (1000.0 * profile_loops),
+                           parts[2] / (1000.0 * profile_loops), parts[3] / (1000.0 * profile_loops));
+                    profile_copy_us = copied_us; profile_bytes = display.bytes_written;
                     profile_start = ended; profile_drawn = drawn; profile_presented = presented;profile_ui_flips=ui_flips;
                     profile_loops = render_us = overlay_us = longest_loop_us = 0;
                     longest_render_us = longest_overlay_us = 0;
@@ -1038,7 +1376,6 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             display.dump(o.screenshot);
         const bool source_failed = source_exited.load();
         player.stop();
-        exporter.reset();
         workers.finish();
         printf("ar9311: display presentations=%llu UI presentations=%llu\n",
                (unsigned long long)receiver.screen->presented(), (unsigned long long)display.presentations);
@@ -1064,6 +1401,10 @@ int main(int argc, char **argv) {
         setvbuf(stdout,nullptr,_IOLBF,0);
         if (!o.trace_dir.empty()) ltrace::start(o.trace_dir);
         signal(SIGINT, signal_handler); signal(SIGTERM, signal_handler); signal(SIGUSR1, signal_handler);
+        // Debug's card log keeps up to 2 s in memory: onto the card on every
+        // way out - main's returns (atexit) and a crash.
+        std::atexit([] { sd_log::flush(); });
+        signal(SIGSEGV, crash_handler); signal(SIGBUS, crash_handler); signal(SIGABRT, crash_handler);
         Settings settings;
         if (o.settings_file.empty() && !o.preferences.empty()) o.settings_file=o.preferences+".receiver";
         if (!o.settings_file.empty()) settings.load(o.settings_file);
@@ -1072,11 +1413,20 @@ int main(int argc, char **argv) {
             display::AscentMode{settings.get(display::setting::ascent_screen_height),settings.get(display::setting::ascent_screen_hz)};
         if(!selected.valid()) selected={};
         display::ModeTrial mode(selected);
+        display::AscentCalibration cal;
         for(;;) {
             mode.restart=false;
-            const auto result=run_session(o,settings,mode);
+            const auto result=run_session(o,settings,mode,cal);
             const int status=result==display::SessionResult::Stopped?0:1;
             if(interrupted)return status;
+            // Calibrate Screen's mode could not be set: a no, and on.
+            if(cal.phase==display::AscentCalibration::Phase::Run && result==display::SessionResult::DisplayFailed &&
+               mode.current!=cal.back_to) {
+                fprintf(stderr,"calibrate: %s could not be set\n",mode.current.label().c_str());
+                cal.answer(false,mode,settings,kestrel_ui::monotonic_us());
+                mode.restart=true;
+                continue;
+            }
             if(mode.recover(result))
                 fprintf(stderr,"screen: recovering display at %s\n",mode.current.label().c_str());
             if(!mode.restart)return status;

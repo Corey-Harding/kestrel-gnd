@@ -454,7 +454,12 @@ void Wave5Strips::source_change(int k) {
 }
 
 void Wave5Strips::free_slots() {
+    // A finished slot's mapping and DMA-BUF go with its owner, when the last
+    // picture shown from it lets go (the screen, a thumbnail being taken):
+    // unmapping here would leave those reading freed memory. A slot left
+    // half made by alloc_slots has no owner yet and is undone here.
     for (Slot& s : slot_) {
+        if (s.owner) continue;
         if (s.map) munmap(s.map, layout_.bytes());
         if (s.fd >= 0) close(s.fd);
     }
@@ -528,7 +533,13 @@ bool Wave5Strips::alloc_slots(int count) {
         // Black, for rows no strip writes (none, but a picture given up).
         memset(s.map, 0x10, (size_t)layout_.w * layout_.hp);
         memset(s.map + layout_.plane[1], 0x80, (size_t)layout_.w * layout_.hp / 2);
-        s.owner = std::make_shared<int>(0);
+        uint8_t* const mapped = s.map;
+        const int exported = s.fd;
+        s.owner = std::shared_ptr<int>(new int(0), [mapped, exported, bytes](int* p) {
+            munmap(mapped, bytes);
+            close(exported);
+            delete p;
+        });
     }
     epoch_ = 0x80000000u | (++s_epoch & 0x7fffffffu);
     return true;
@@ -826,8 +837,11 @@ void Wave5Strips::finish(Slot& s) {
         auto st = std::make_shared<SliceTimes>();
         st->height = l.h;
         st->frame_cap_us = t0->frame_cap_us;
+        st->air_cap_us = t0->air_cap_us;   // Refresh Sync LEAD holds the camera by it
         st->readout_us = t0->readout_us;
         st->exposure_us = t0->exposure_us;
+        st->air_enc_us = t0->air_enc_us;
+        st->pic_rows = l.h;
         st->key = key;
         st->pts = s.pic;
         st->expected = n_;
@@ -845,6 +859,21 @@ void Wave5Strips::finish(Slot& s) {
             sl.done_us.store(s.done_us[k]);
         }
         st->n.store(n_);
+        st->complete.store(true);
+        du->slices = st;
+    } else if (t0 && t0->air_cap_us) {
+        // Not timed here: the air unit's stamp alone (base/slice_times.hpp).
+        auto st = std::make_shared<SliceTimes>();
+        st->air_cap_us = t0->air_cap_us;
+        // For the stats screen (Exp, Read, Enc): the sensor's figures, the
+        // air unit's encoder time for the top strip, and where that strip ends.
+        st->readout_us = t0->readout_us;
+        st->exposure_us = t0->exposure_us;
+        st->air_enc_us = t0->air_enc_us;
+        st->pic_rows = l.h;
+        if (n_ > 1) st->split_row.store(l.origin[1] + (uint32_t)ov_);
+        st->key = key;
+        st->pts = s.pic;
         st->complete.store(true);
         du->slices = st;
     }
@@ -908,6 +937,10 @@ void Wave5Strips::run() {
             for (const In& in : in_) any = any || !in.packets.empty();
         }
         if (quit) break;
+        // A recording asked to play while no strips come (the link down):
+        // feed() never sees it, and these decoders would keep the memory the
+        // player's decoder needs. So it is looked at here too.
+        if (!stop && active_ && main_.playing && main_.playing()) stop = true;
         const uint64_t now = get_time_us();
         if (stop) {
             if (active_) {

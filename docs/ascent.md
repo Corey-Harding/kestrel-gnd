@@ -53,7 +53,7 @@ binary. `--assets` selects their directory. No hardware-specific host addresses,
 serial ports, power-controller IDs or pairing addresses belong in the build.
 
 The idle screen is one static image generated during the build from the VRX Pro
-source font/background and `hud/hud_theme.cpp`. Configure these inputs once:
+source font/background and `ui/hud_theme.cpp`. Configure these inputs once:
 
 ```sh
 cmake -S . -B .local/build-ascent \
@@ -163,8 +163,11 @@ uplink runs a fixed 14 dBm (25 mW), and it asks for a 1080p60 stream; the air
 unit takes the TX Power chosen in the menu. Optional `--control PATH` provides a
 local UI socket, `--input DEVICE` reads Linux evdev buttons, and `SIGUSR1` toggles
 the menu. Send keys using a second invocation with `--control PATH --send-key
-enter` (or menu/up/down/left/right/back/quit). `--preferences FILE` persists visual
-preferences; without it they last for the session. `--vector` selects Vector.
+enter` (or menu/up/down/left/right/back/quit). Visual preferences are kept in the
+`--settings FILE` with the receiver's other settings, under the VRX Pro's keys
+(`ui/settings.hpp`); without it they last for the session. `--preferences FILE`
+names an older preferences file of its own, moved into the settings once (then
+renamed `FILE.migrated`). `--vector` selects Vector.
 `--replay FILE` plays a recorded framed radio stream without opening the radio.
 
 Ascent VRX and P1 goggles use the same 40 MHz default bandwidth cap as
@@ -206,15 +209,35 @@ decoder and display information from the composition root.
 The idle still, two-color wordmark, picker labels, panel bounds and animation,
 selection ring, expanded values and wrapped help use the original geometry.
 The video-acquisition caption is currently simpler than the original signal-lock
-animation. Idle video/warp, gallery/statistics and the channel page are not yet
-ported. Those require further UI and backend work; this is not full VRX Pro
+animation. Idle video/warp is not yet ported.
+
+The gallery is the VRX Pro's strip (`ui/gallery_strip`, the same geometry,
+without its motion: each key goes straight to its view, as the UI is drawn on
+the CPU): Back on the live picture opens it on the live tile, the recordings
+oldest to newest on its left, STATS on its right. A receiver with no clock (the
+SteadyDigital: the time reads as 1970 after every boot) names each recording
+with a number that only grows as well, `fpvOS_<time>_nNNNNNN.mp4`, kept in
+`.recording-number` in the recordings folder and never below the highest on the
+card; the gallery and the card's clean-up order those by it, and its label is
+`RECORDING N`, not a date that is only time since a boot. The display only shows video
+full screen, so the live tile is one picture of the decoded video, taken at
+480x270 on the thumbnail worker (`dvr::Thumbnails::want_live`) as the strip
+opens and held still while it is up; the VRX Pro moves its video plane into the
+tile instead. The decoder's own scaler could write the video at the tile, but its
+size is fixed per stream: each way takes a new decoder and keyframe, ~1.6 s on
+the SteadyDigital, and strips (each its own decoder) are not scaled yet. The STATS tile holds a
+still of the stats page: one view built as the strip opens (`backend.stats_still`,
+the live picture as it was then in its slot), drawn once - the tile does not
+move; OK opens the page itself (HUD > Stats), which does, and Back makes a new
+still. Down or REC on a
+recording opens its actions (export with HUD, delete). Those require further UI and backend work; this is not full VRX Pro
 feature parity.
 
 For repeatable visual review, the host-built tool writes 1080p PAM screenshots
 with alpha, without opening hardware:
 
 ```sh
-.local/build-ascent-host/hud/lvgl/kestrel-ui-shot .local/assets .local/ui-shots
+.local/build-ascent-host/ui_lvgl/kestrel-ui-shot .local/assets .local/ui-shots
 ```
 
 Compare these with the original `hud_shot` tool using the same Chakra Petch font
@@ -222,22 +245,13 @@ and background. Render tests also compare incremental frames against full redraw
 during opening and closing, and check that passive counters refresh at a bounded
 rate while navigation remains immediate.
 
-The menu blade unfolds and folds in 0.24 s. The full-screen dimmer behind it
-takes its opened or folded level in the frame that brings the blade to rest, not
-step by step: a level that changes every frame repaints all 1920x1080 pixels,
-which these receivers cannot blend 60 times a second. A moving frame repaints
-only the blade's old and new bounds and the fading picker labels, and under the
-blade the dimmer and the blade's ground are applied in one pass. On the
-SteadyView (two Cortex-A53 at 800 MHz, the Gnd485's SoC),
-`kestrel-ui-animation-bench <assets>/1920x1080 60 0 paced` measures the unfold
-at about 13 ms a frame (32 ms before), and the frame that lands it, a full
-repaint, at about 30 ms. Without a link the idle artwork lies under the menu.
-The dimmer then stores the artwork already dimmed, and under the moving blade
-with the blade's ground too, in one pass that reads the artwork and never the
-screen; the artwork is drawn on its own only below HUD regions, which lie
-between the two. On the SteadyView a moving frame over the artwork renders in 7
-to 13 ms (12 to 25 ms before), and the frame that lands the blade in about 32 ms
-(61 ms).
+The menu blade unfolds and folds in 0.24 s, with no dimmer behind it (on any
+receiver): a dimmer that appears or changes level repaints all 1920x1080
+pixels, which these receivers cannot blend in one 60 Hz frame (40 to 60 ms on
+the SteadyDigital). A moving frame repaints only the
+blade's old and new bounds and the fading picker labels. Where nothing is drawn
+below the moving blade (no artwork, Betaflight OSD or HUD region), its ground is
+stored without reading the screen.
 
 ## Dynamic HUD movement
 
@@ -355,9 +369,9 @@ HUD > Link Edge Warning defaults on. It follows the VRX Pro policy: MCS 1–2
 is red, 5–7 amber, and 8+ clear; a gap over 400 ms after video has started on
 the current connection also turns it red. Worsening is immediate; recovery
 must hold for two seconds. Top and bottom glows fade in over 150 ms and out
-over 600 ms; red pulses. Cached native-size alpha strips keep this animation
-independent of HUD text rasterization. A settled amber warning does not need
-continuous UI redraws. Paused gallery playback does not count as stalled live
+over 600 ms; amber and red both pulse (canopy::edge_pulse: in 1/24 steps, read
+at 30 Hz at most). Cached native-size alpha strips keep this animation
+independent of HUD text rasterization. Paused gallery playback does not count as stalled live
 video.
 
 Keep experiment logs, captures, local configurations and builds in ignored
@@ -394,7 +408,8 @@ video frame therefore does not reset the HDMI link. No application files or host
 are needed on the SD card. An unpaired receiver starts with the idle screen and
 binding controls; `--peer` remains a session-only diagnostic override.
 
-Writable SD state lives in `/mnt/sd/fpvos/kestrel`: `ui.conf`, `receiver.conf`,
+Writable SD state lives in `/mnt/sd/fpvos/kestrel`: `receiver.conf` (with the UI's
+preferences; an older `ui.conf` is moved into it, then kept as `ui.conf.migrated`),
 `peer`, and `ssh/`. `/var/lib/kestrel` points there. Recordings and their existing
 thumbnail/telemetry sidecars live under `/mnt/sd/fpvos/recordings`. For an existing
 manual installation, stop its app, copy its visual/receiver preferences, migrate

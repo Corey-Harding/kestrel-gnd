@@ -15,6 +15,14 @@ struct AscentMode {
                (height == 1080 && (hz == 50 || hz == 60));
     }
     constexpr int id() const { return height * 1000 + hz; }
+    // Whether the VO may show a picture larger than the screen, shrunk.
+    // Not at 720p100/120: shrinking 1080p there came out garbled (Nano VRX,
+    // 2026-12-17) though the same picture at 720p60, half the pixel clock,
+    // is fine, and a 720p picture at 120 Hz too - the scaler reads 1.5
+    // source pixels per pixel out, past the VO's clock (it stops at 200
+    // MHz). There the video layer takes pictures no larger than the screen:
+    // the decoder shrinks them (VdecV4l2::set_picture_size).
+    constexpr bool scales_down() const { return !(height == 720 && hz > 60); }
     static constexpr AscentMode from_id(int id) { return {id / 1000, id % 1000}; }
     constexpr bool operator==(AscentMode other) const { return height == other.height && hz == other.hz; }
     constexpr bool operator!=(AscentMode other) const { return !(*this == other); }

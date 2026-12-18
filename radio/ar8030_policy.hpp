@@ -17,4 +17,17 @@ inline void ar8030_load_policy(Ar8030Config& cfg, Settings& settings, int defaul
     // (out of range: BALANCED).
     const int profile = settings.get(radio::setting::ar8030_link_profile);
     cfg.link_profile = profile >= 0 && profile <= 2 ? profile : 1;
+    // RADIO > Radio Frame, the TDD frame asked at link-up: 0 standard, else
+    // 2 short. Here for every receiver, not in one box's options.
+    cfg.frame_mode = settings.get(radio::setting::ar8030_frame_mode) == 0 ? 0 : 2;
+}
+
+namespace radio {
+// The bandwidth a channel is judged at against the country's band: 20 MHz,
+// or the cap where it is narrower. 40 MHz is only for very close range, and a
+// channel judged at the link's bandwidth of the moment was picked at 20 MHz
+// and rejected once the link had widened (CA: 5839 MHz, then moved).
+inline int region_bw_mhz(int max_bw_mhz) {
+    return max_bw_mhz > 0 && max_bw_mhz < 20 ? max_bw_mhz : 20;
+}
 }

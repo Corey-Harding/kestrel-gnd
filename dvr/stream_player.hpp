@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include "dvr_library.hpp"
 #include "telemetry_track.hpp"
 #include <atomic>
@@ -27,6 +28,7 @@ public:
         uint64_t position_us=0,duration_us=0,revision=0,seek_target_us=0;
         uint64_t present_from_us=0; // exact seek frame; older scanout cannot supply playback HUD
         std::vector<dvr_lib::Recording> recordings;
+        std::vector<double> durations;   // each recording's seconds (0: not known), as recordings
     };
     StreamPlayer(std::string directory,Output output,int width=1920,int height=1080);
     ~StreamPlayer();
@@ -42,6 +44,7 @@ public:
     void refresh();
     State state() const;
     std::shared_ptr<const media::TelemetrySample> telemetry_at(uint64_t position_us) const;
+    size_t telemetry_held() const;   // the playing clip's HUD samples kept (none once it ends)
 private:
     void run();
     void play_file(const std::string&,uint64_t generation);
@@ -55,6 +58,9 @@ private:
     struct PresentedSample {uint64_t us;std::shared_ptr<const media::TimedTelemetry> data;};
     std::deque<PresentedSample> telemetry_samples_;
     std::vector<uint64_t> keyframes_us_;
+    // Recordings' lengths, by name and size (a file still being written is
+    // read again as it grows): the worker's only, so a listing reads each once.
+    std::map<std::pair<std::string,uint64_t>,double> durations_;
     std::thread worker_;
 };
 }

@@ -11,6 +11,7 @@
 #include "app/input.hpp"
 #include "app/options.hpp"
 #include "app/signals.hpp"
+#include "app/settings.hpp"
 #include "app/wiring.hpp"
 #include "analog/receiver.hpp"
 #include "base/ltrace.hpp"
@@ -32,7 +33,7 @@
 #include "radio/model.hpp"
 #include "radio/settings.hpp"
 #include "render/gl_context.hpp"   // g_disable_gl
-#include "web/settings.hpp"
+#include "httpd/settings.hpp"
 #include "web/webstream.hpp"
 
 // The settings file: loaded first thing in main(), and handed to each part
@@ -74,8 +75,6 @@ int main(int argc, char **argv)
 		if (rc != kStart) return rc;
 	}
 	Ar8030Config& ar_cfg = o.ar;
-	const uint16_t mode_width = o.mode_width, mode_height = o.mode_height;
-	const uint32_t mode_vrefresh = o.mode_vrefresh;
 	const std::string& screen_id_str = o.screen_id;
 	int& video_zpos = o.video_zpos;
 	const int enable_osd = o.enable_osd, osd_zpos = o.osd_zpos;
@@ -113,16 +112,14 @@ int main(int argc, char **argv)
 	std::shared_ptr<display::Display> dev;
 	if (!simulation_mode) {
 		platform::DisplaySetup ds;
-		ds.width = mode_width;
-		ds.height = mode_height;
-		ds.refresh = mode_vrefresh;
+		ds.mode = o.screen_mode;
 		ds.video_zpos = video_zpos;
 		ds.osd_zpos = osd_zpos;
 		ds.vrr = enable_vrr;
 		ds.screen_id = screen_id_str;
 		// Auto: the mode by the screen alone (display/kms/mode_follow.h);
 		// the refresh follows the camera once its pictures come.
-		ds.follow_camera = !(mode_width > 0 && mode_height > 0 && mode_vrefresh > 0);
+		ds.follow_camera = !(o.screen_mode.w && o.screen_mode.h && o.screen_mode.hz);
 		ds.sync_mode = o.sync_mode;
 		ds.sync_slice = o.sync_slice;
 		ds.sync_margin_us = o.sync_margin_us;
@@ -154,6 +151,7 @@ int main(int argc, char **argv)
 	                       radio_model.air_unit(), radio_model.fc(), radio_model.radio(),
 	                       radio_model.timing(), analog_rx};
 	input_set_radio(&radio_model.radio());
+	input_set_rc_buttons(g_settings.get(app::setting::rc_buttons_channel));
 
 	std::shared_ptr<OSD> osd;
 	std::shared_ptr<display::Presenter> renderer;
@@ -245,9 +243,9 @@ int main(int argc, char **argv)
 
     // Live video in a browser: http://<goggle>/ on the USB link or WiFi.
     WebStream::instance().set_radio(&radio_model.radio());
-    wifi_ap_set_page_port(g_settings.get(web::setting::web_port));
-    if (g_settings.get(web::setting::web_stream))
-        WebStream::instance().start(g_settings.get(web::setting::web_port));
+    wifi_ap_set_page_port(g_settings.get(httpd::setting::web_port));
+    if (g_settings.get(httpd::setting::web_stream))
+        WebStream::instance().start(g_settings.get(httpd::setting::web_port));
 
 
     if (osd) {

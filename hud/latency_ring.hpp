@@ -36,6 +36,9 @@ class LatencyRing {
             bin(f);
         }
 
+        // Everything forgotten (tools/test/hud_shot, between its scenes).
+        void clear() { head_ = count_ = 0; binned_ = 0; std::fill(std::begin(hist_), std::end(hist_), 0u); }
+
         size_t size() const { return count_; }
         bool   empty() const { return count_ == 0; }
         // i = 0 is the oldest.

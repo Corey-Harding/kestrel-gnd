@@ -1,8 +1,11 @@
 // What every HUD style shares: the shade behind it, the strip along the top
-// (the clock, REC) - which also settles whether there is an aircraft - and
+// (the clock) - which also settles whether there is an aircraft - and
 // the edge glowing as the video link weakens.
+#include "platform/supply.hpp"
+#include "base/edge_rail.hpp"
+#include "platform/temperature.hpp"
 #include "hud/osd_detail.hpp"
-#include "render/software/canopy.hpp"
+#include "ui/canopy.hpp"
 
 void OSD::draw_shade(Frame& f) {
     auto& mvp_hud_c = f.mvp_hud_c;
@@ -44,85 +47,35 @@ void OSD::draw_top_strip(Frame& f) {
         float icon_gap     = clk_scale * 0.35f;
 
         char clock_buf[16] = {0};
-        if (clock_show != 0) {
+        if (prefs_.clock_when() != 0) {
             time_t     now_t = time(nullptr);
             struct tm  tm_now;
             if (localtime_r(&now_t, &tm_now)) {
-                if (clock_mode == 2) {
-                    // 24-hour pads the hour ("09:11"); 12-hour does not
-                    // ("9:11 AM"). That is the convention each form is read with.
-                    snprintf(clock_buf, sizeof(clock_buf), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
-                } else {
-                    int h12 = tm_now.tm_hour % 12;
-                    if (h12 == 0) h12 = 12;          // midnight and noon are 12, not 0
-                    snprintf(clock_buf, sizeof(clock_buf), "%d:%02d %s", h12, tm_now.tm_min,
-                             tm_now.tm_hour < 12 ? "AM" : "PM");
-                }
+                // In every receiver's words (ui/idle_screen.hpp): "09:11", "9:11 AM".
+                snprintf(clock_buf, sizeof(clock_buf), "%s", kestrel_ui::clock_text(tm_now, prefs_.clock_24h()).c_str());
             }
         }
 
-        // Temperature. VRX is this unit's RK3568 (/sys/class/thermal); VTX is
-        // the air unit's SoC from sky cmd 0x05 byte 1. Thresholds are this
-        // board's own judgement: RK3568 designs commonly throttle at 85-95C,
-        // so 80C leaves margin; 90C for the VTX is a placeholder pending a
-        // real stock threshold.
-        static float    vrx_temp_c  = 0.0f;
-        static uint64_t vrx_temp_ms = 0;
+        // Temperature. VRX is this unit's SoC, from wherever its BSP says it
+        // is (platform/temperature.hpp; the VRX Pro's RK3568 thermal zone);
+        // VTX is the air unit's SoC from sky cmd 0x05 byte 1. Both go amber,
+        // then red, at every receiver's thresholds (ui/canopy.hpp).
+        static platform::TemperatureReader temperature(bsp::board());
 
-        // This box's own supply voltage, from the ADC channel, divider and
-        // averaging its BSP gives (bsp/vrx_pro.cpp has where the VRX Pro's
-        // come from). It is NOT on the baseband, despite the AR8030 having an
-        // ADC - that channel is an NTC thermistor stock uses to drive the fan.
-        //
-        //   pin_mV    = raw * ref_mv / full_raw
-        //   avg       = mean of the last `average` pin_mV samples
-        //   supply_mV = avg * divider - offset_mv
-        //
-        // Stock samples about every 400ms and discards the first conversion
-        // of each cycle; both are copied here because a steep divider turns
-        // one bad count into many millivolts.
-        const bsp::SupplyAdc &supply = bsp::board().supply;
-        const int vavg = supply.average > 0 && supply.average <= 16 ? supply.average : 1;
-        static float    vrx_volts   = 0.0f;
-        static uint64_t vrx_volts_ms = 0;
-        static int      vbuf[16] = {0};
-        static int      vcount = 0, vhead = 0;
+        // This box's own supply voltage, from wherever its BSP says it is
+        // (platform/supply.hpp; bsp/vrx_pro.cpp has where the VRX Pro's comes
+        // from). It is NOT on the baseband, despite the AR8030 having an ADC -
+        // that channel is an NTC thermistor stock uses to drive the fan.
+        static platform::SupplyReader supply(bsp::board());
         uint64_t temp_now_ms = get_time_ms();
-        if (temp_now_ms - vrx_temp_ms > 2000) {   // sysfs read - not every frame
-            vrx_temp_ms = temp_now_ms;
-            FILE *tf = fopen(bsp::board().thermal_zone, "r");
-            if (tf) {
-                int millideg = 0;
-                if (fscanf(tf, "%d", &millideg) == 1) vrx_temp_c = millideg / 1000.0f;
-                vrx_temp_cached_ = vrx_temp_c;
-                fclose(tf);
-            }
+        // Each reader keeps to its own pace (once a second): not every frame.
+        // (Not with test_set_local()'s figures: a PC has neither.)
+        if (!test_local_) {
+            vrx_temp_md_ = temperature.millidegrees(temp_now_ms);
+            if (vrx_temp_md_ != platform::TemperatureReader::none) vrx_temp_cached_ = vrx_temp_md_ / 1000.0f;
+            const int supply_mv = supply.millivolts(temp_now_ms);
+            vrx_volts_cached_ = supply_mv > 0 ? supply_mv / 1000.0f : 0.0f;
         }
-        if (temp_now_ms - vrx_volts_ms > 400 && *supply.adc.path) {
-            vrx_volts_ms = temp_now_ms;
-            FILE *vf = fopen(supply.adc.path, "r");
-            if (vf) {
-                int raw = -1, first = -1;
-                // Discard the first conversion, as stock does.
-                if (fscanf(vf, "%d", &first) == 1) {
-                    rewind(vf);
-                    if (fscanf(vf, "%d", &raw) != 1) raw = first;
-                }
-                fclose(vf);
-                if (raw >= 0) {
-                    int pin_mv = bsp::adc_mv(supply.adc, raw);
-                    vbuf[vhead] = pin_mv;
-                    vhead = (vhead + 1) % vavg;
-                    if (vcount < vavg) vcount++;
-                    int sum = 0;
-                    for (int i = 0; i < vcount; i++) sum += vbuf[i];
-                    int avg = sum / vcount;          // live from the first sample
-                    int batt_mv = bsp::supply_mv(supply, avg);
-                    vrx_volts = batt_mv > 0 ? batt_mv / 1000.0f : 0.0f;
-                }
-            }
-        }
-        vrx_volts_cached_ = vrx_volts;
         // The strip is the IDLE state, not a permanent status bar. Distance
         // and both temperatures moved into the panels, where they sit beside
         // the thing they describe; what is left here says only that there is
@@ -161,8 +114,7 @@ void OSD::draw_top_strip(Frame& f) {
             hud_raw_down_us_ = 0;
             if (!hud_connected_) {
                 hud_connected_since_us_ = strip_us;
-                frames_since_connect_   = 0;
-                lock_hold_until_us_     = strip_us + kLockMinUs;
+                connect_frames_ = video_frames_.load(std::memory_order_relaxed);
             }
             hud_connected_   = true;
         } else if (hud_connected_) {
@@ -188,71 +140,25 @@ void OSD::draw_top_strip(Frame& f) {
         // canopy's own IDLE sits on the right panel's rail, where it is next to
         // the readings it is qualifying. The word was only ever needed when it
         // was the sole indication, and it no longer is.
-        // The recording indicator has to live here too, not only in the canopy.
-        // The canopy is not drawn at all before the first link, so pressing REC
-        // on an idle goggle started a recording and showed nothing whatsoever -
-        // the only way to know it was running was to look for the file.
-        char rec_buf[32]; rec_buf[0] = '\0';
-        // Only when no panel is already saying it. The canopy carries its own
-        // REC on the left blade and the legacy HUD has one too, so the strip is
-        // the fallback for the one case neither covers: IDLE_1, where the
-        // canopy has never drawn. In IDLE_2 the blades are back - dimmed, but
-        // drawn - and two indicators for one state is worse than none, because
-        // the second one invites you to wonder what it means that is different.
-        const bool panel_has_rec = (canopy_on && canopy_link_up_) || legacy_panels;
-        bool rec_now = DvrRecorder::instance().is_recording() && !panel_has_rec;
-        if (rec_now) {
-            if (rec_started_us == 0) rec_started_us = get_time_us();
-            unsigned rs = (unsigned)((get_time_us() - rec_started_us) / 1000000ULL);
-            canopy::recording_label(rec_buf, sizeof(rec_buf), rs);
-        } else if (!panel_has_rec) {
-            // REC gone off by itself, the card no longer taking it: why, where
-            // it was, for 5 s (drawn before measure_link has it).
-            uint64_t at = 0;
-            const std::string why = DvrRecorder::instance().last_failure(&at);
-            if (!why.empty() && get_time_us() - at < 5000000ULL) {
-                rec_now = true;
-                snprintf(rec_buf, sizeof(rec_buf), "%s", why.c_str());
-            }
-        }
-        const bool want_clock = clock_buf[0] && (clock_show == 2 || !aircraft_here);
+        const bool want_clock = clock_buf[0] && (prefs_.clock_when() == 2 || !aircraft_here);
 
-        // Recording shows the strip even with the clock switched off: the
-        // setting is about wanting the time on screen, not about hiding that
-        // the goggle is writing to the card.
-        if (want_clock || rec_now) {
-            const float clk_w = want_clock ? canvas_->text_width(clock_buf, clk_scale) : 0.0f;
-            const float sep_w = (want_clock && rec_now) ? canvas_->text_width("\xE2\x80\xA2", clk_scale) : 0.0f;
-            const float rec_w = rec_now ? canvas_->text_width(rec_buf, clk_scale) : 0.0f;
-            const float dot_w = rec_now ? icon_sz * 0.45f : 0.0f;
-
-            float total = 0.0f;
-            if (want_clock) total += icon_sz + icon_gap + clk_w;
-            if (want_clock && rec_now) total += gap + sep_w + gap;
-            if (rec_now) total += dot_w + icon_gap + rec_w;
-
-            float x = -total * 0.5f;
+        if (want_clock) {
+            const float clk_w = canvas_->text_width(clock_buf, clk_scale);
+            float x = -(icon_sz + icon_gap + clk_w) * 0.5f;
             canvas_->set_transform(mvp_top);
-            if (want_clock) {
-                canvas_->icon(clock_tex, x, clk_y, icon_sz, icon_sz, 1.0f, 1.0f, 1.0f);
-                x += icon_sz + icon_gap;
-                canvas_->text(clock_buf, x, clk_y, clk_scale, false, 1.0f, 1.0f, 1.0f);
-                x += clk_w;
-            }
-            if (want_clock && rec_now) {
-                x += gap;
-                canvas_->text("\xE2\x80\xA2", x, clk_y, clk_scale, false, 0.45f, 0.5f, 0.55f);
-                x += sep_w + gap;
-            }
-            if (rec_now) {
-                // The same red the canopy's indicator uses, and a dot rather
-                // than a word so it reads as a state at a glance.
-                canvas_->panel(x, clk_y + clk_scale * 0.30f, dot_w, dot_w, 1.0f, 1.0f, 0.25f, 0.25f);
-                x += dot_w + icon_gap;
-                canvas_->text(rec_buf, x, clk_y, clk_scale, false, 1.0f, 0.35f, 0.35f);
-            }
+            canvas_->icon(clock_tex, x, clk_y, icon_sz, icon_sz, 1.0f, 1.0f, 1.0f);
+            x += icon_sz + icon_gap;
+            canvas_->text(clock_buf, x, clk_y, clk_scale, false, 1.0f, 1.0f, 1.0f);
         }
 
+        // SYSTEM > FPS Counter, top right, as the AR9311s show it (ui/frame_rate.hpp).
+        if (prefs_.fps_counter && !frame_rate_.text().empty()) {
+            const char* rate = frame_rate_.text().c_str();
+            const float fps_scale = clk_scale * 0.8f;
+            canvas_->set_transform(mvp_top);
+            canvas_->text(rate, f.frustum_w - hud_margin_t * 2.0f - canvas_->text_width(rate, fps_scale), clk_y,
+                          fps_scale, false, 1.0f, 1.0f, 1.0f);
+        }
     }
 }
 
@@ -263,34 +169,31 @@ void OSD::draw_link_edge(Frame& f) {
     auto& canopy = f.canopy;
     // Video link warning: rails along the picture's top and bottom edges glow
     // amber, then red, as the link degrades - where the eye already is, without reading anything.
-    // Fades in fast and out slowly; red breathes so it cannot be mistaken
+    // Fades in fast and out slowly; it breathes so it cannot be mistaken
     // for a tint in the footage.
     {
-        // The fade and red's breathing are canopy::edge_fade / edge_pulse,
+        // The fade and the breathing are canopy::edge_fade / edge_pulse,
         // which the Ascent's HUD draws too.
         uint64_t t = get_time_us();
         const float dt = link_edge_ts_ ? (float)(t - link_edge_ts_) / 1e6f : 0.0f;
         link_edge_ts_ = t;
-        int lvl = link_edge_on_ ? canopy.link_warn : 0;
+        int lvl = prefs_.link_edge_warning ? canopy.link_warn : 0;
         if (lvl > 0) link_edge_shown_ = lvl;
+        const float breath = link_edge_breath_.at(lvl, t);
         link_edge_a_ = canopy::edge_fade(link_edge_a_, lvl > 0 ? 1.0f : 0.0f, dt);
 
         if (link_edge_a_ > 0.001f) {
-            float a = link_edge_a_, r, g, b;
-            if (link_edge_shown_ >= 2) {
-                r = 1.0f; g = 0.30f; b = 0.25f;
-                a *= canopy::edge_pulse(t);
-            } else {
-                r = 1.0f; g = 0.72f; b = 0.15f;
-            }
+            float a = link_edge_a_;
+            const float* c = canopy::alert_rgb(link_edge_shown_ >= 2 ? 2 : 1, nullptr);
+            const float r = c[0], g = c[1], b = c[2];
+            a *= breath;   // amber and red both breathe
             canvas_->set_transform(mvp_c);
-            // 15% of the picture's height deep, at 75% strength.
-            canvas_->rail_glow(frustum_w, frustum_h, 0.30f * frustum_h, 0.75f * a, r, g, b);
+            // 15% of the picture's height deep, at 75% strength (base/edge_rail.hpp).
+            canvas_->rail_glow(frustum_w, frustum_h, edge_rail::kDepth * 2.0f * frustum_h, edge_rail::kStrength * a, r, g, b);
         }
         link_watch_ = canopy.link_up;
-        // Fading in or out, or the red pulse: keep frames coming.
-        if ((link_edge_a_ > 0.001f && link_edge_a_ < 0.999f) ||
-            (link_edge_a_ > 0.001f && link_edge_shown_ >= 2))
+        // Shown (fading, or breathing): keep frames coming.
+        if (link_edge_a_ > 0.001f)
             signal_render(prof::kWakeAnim);
     }
 }

@@ -40,6 +40,7 @@ public:
         // (our clock; 0: not timed), the picture's height and the sensor's.
         uint64_t frame_cap_us = 0;
         uint32_t height = 0, readout_us = 0, exposure_us = 0;
+        uint32_t air_enc_us = 0;   // the air unit's own capture -> first slice out (its header's; 0: not said)
     };
     // A picture handed to the decoder, for the radio's latency figures.
     struct PictureDone {
@@ -117,7 +118,8 @@ public:
 private:
     bool au_begin();                 // a buffer for a new picture
     bool au_append(const uint8_t* nal, size_t len, uint32_t* at);   // false: it does not fit
-    void feed_au(const uint8_t* data, size_t len, int stream_slices);
+    // pic: the whole picture is data/len of this pool buffer, fed by reference.
+    void feed_au(const uint8_t* data, size_t len, int stream_slices, const bus::PictureRef* pic = nullptr);
     void drop_au();                  // the open picture goes, a streamed one ended in the decoder
     void flush_access_unit(uint64_t recv_us);
     void learn_last_slice(int max_addr, int slices);
@@ -149,6 +151,7 @@ private:
     int ctb_addr_bits_ = 0;               // slice address width, from the SPS
     uint8_t pps_dep_slices_[64] = {0};    // dependent_slice_segments_enabled_flag per PPS
     uint32_t ctb_size_ = 0, ctbs_per_row_ = 0;
+    bool sps_unread_said_ = false;        // an SPS hevc_sps_addr_bits refused, logged
 
     // The picture being built.
     bus::PictureRef au_pic_;
