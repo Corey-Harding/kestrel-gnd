@@ -404,6 +404,7 @@ display::SessionResult run_session(Options o, Settings& settings, display::ModeT
             opt.max_clients=8;
             opt.file_chunk=64u<<10;
             opt.sndbuf=128<<10;   // the kernel doubles it: ~256 KiB a client
+            opt.send_budget=1<<20;   // file bodies together: one alone at ~11 MB/s over USB
             web.start(settings.get(httpd::setting::web_port),dvr,nullptr,opt);
         }
         kestrel_ui::RecordOnArm record_on_arm;

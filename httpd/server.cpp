@@ -8,7 +8,10 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
@@ -47,6 +50,190 @@ void set_nonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 void queue(Conn& c, const std::string& r) {
     c.out.insert(c.out.end(), r.begin(), r.end());
     c.close_after = true;
+}
+
+// The sender: file bodies, from the page cache to their sockets (sendfile),
+// on a thread of its own below the receiver's work. A transfer is handed
+// over with its headers sent; the sender owns both its descriptors from then
+// on and closes them when it is done, given up or stopped.
+class Sender {
+    public:
+        bool start(size_t ahead, int budget, int floor, const char* name);
+        void stop();
+        bool running() const { return th_.joinable(); }
+        // Transfers held (the poll thread's cap on clients counts them).
+        int count() const { return count_.load(); }
+        void add(int sock, int file, uint64_t off, uint64_t left);
+
+    private:
+        struct Job {
+            int sock, file;
+            uint64_t off, left;       // where the body is in the file, and what is still to go
+            uint64_t ahead_to;        // asked of the card up to here (POSIX_FADV_WILLNEED)
+            uint64_t let_go;          // let go of the cache up to here (POSIX_FADV_DONTNEED)
+            uint64_t moved_us;
+            bool copy;                // sendfile() refused: read and sent
+        };
+        static constexpr size_t kSlice = 256u << 10;   // a sendfile() call's bytes
+        static constexpr int kSlices = 4;               // a transfer's turn, then the next one's
+        void loop();
+        void push(Job& j, std::vector<char>& buf);
+        static void finish(Job& j);
+        void share(std::vector<Job>& jobs);
+
+        std::mutex m_;
+        std::vector<Job> incoming_;   // guarded by m_
+        std::atomic<int> count_{0};
+        std::atomic<bool> run_{false};
+        int wake_fd_ = -1;
+        size_t ahead_ = 0;
+        int budget_ = 0, floor_ = 0;
+        char name_[16] = {};
+        std::thread th_;
+};
+
+bool Sender::start(size_t ahead, int budget, int floor, const char* name) {
+    if (!ahead || running()) return running();
+    ahead_ = ahead;
+    budget_ = budget;
+    floor_ = floor;
+    snprintf(name_, sizeof(name_), "%.10s-send", name);
+    wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake_fd_ < 0) return false;
+    run_ = true;
+    th_ = std::thread([this] { loop(); });
+    return true;
+}
+
+void Sender::stop() {
+    if (!running()) return;
+    run_ = false;
+    uint64_t one = 1;
+    if (write(wake_fd_, &one, sizeof(one)) < 0) {}
+    th_.join();
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        for (Job& j : incoming_) finish(j);
+        incoming_.clear();
+    }
+    count_ = 0;
+    close(wake_fd_);
+    wake_fd_ = -1;
+}
+
+void Sender::add(int sock, int file, uint64_t off, uint64_t left) {
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        incoming_.push_back({sock, file, off, left, off, off & ~uint64_t(4095), get_time_us(), false});
+    }
+    count_++;
+    uint64_t one = 1;
+    if (write(wake_fd_, &one, sizeof(one)) < 0) {}
+}
+
+void Sender::finish(Job& j) {
+    if (j.file >= 0) close(j.file);
+    if (j.sock >= 0) close(j.sock);
+    j.file = j.sock = -1;
+}
+
+void Sender::loop() {
+    pthread_setname_np(pthread_self(), name_);
+    // Below the receiver's work: the CPU's nice 10, and the card's lowest
+    // best-effort I/O priority (IOPRIO_CLASS_BE 7; mq-deadline serves the
+    // recording's writes first). Not the idle class: a recording writes all
+    // the time, and a transfer that stops for seconds is asked again.
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+    syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, (2 << 13) | 7);
+    std::vector<Job> jobs;
+    std::vector<pollfd> pf;
+    std::vector<char> buf;            // sendfile() refused only: a read's bytes
+    while (run_) {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            if (!incoming_.empty()) {
+                jobs.insert(jobs.end(), incoming_.begin(), incoming_.end());
+                incoming_.clear();
+                share(jobs);
+            }
+        }
+        size_t before = jobs.size();
+        pf.clear();
+        pf.push_back({wake_fd_, POLLIN, 0});
+        for (const Job& j : jobs) pf.push_back({j.sock, POLLOUT, 0});
+        if (poll(pf.data(), pf.size(), 500) < 0 && errno != EINTR) break;
+        if (pf[0].revents & POLLIN) {
+            uint64_t n;
+            if (read(wake_fd_, &n, sizeof(n)) < 0) {}
+        }
+        const uint64_t now = get_time_us();
+        for (size_t i = 0; i < jobs.size(); i++) {
+            Job& j = jobs[i];
+            const short re = pf[i + 1].revents;
+            if (re & (POLLERR | POLLHUP | POLLNVAL)) finish(j);
+            else if (re & POLLOUT) push(j, buf);
+            else if (now - j.moved_us >= kStallUs) finish(j);   // a reply nobody reads
+        }
+        for (size_t i = 0; i < jobs.size();) {
+            if (jobs[i].sock < 0) { jobs.erase(jobs.begin() + (long)i); count_--; }
+            else i++;
+        }
+        if (jobs.size() != before && !jobs.empty()) share(jobs);
+    }
+    for (Job& j : jobs) finish(j);
+}
+
+// The transfers' kernel send buffers, budget_ shared out: one transfer alone
+// gets it all (the USB network's round trip grows to some 20 ms under load,
+// and a 256 KiB buffer then holds one connection to a few MB/s), several
+// split it (they fill the link between them), never under floor_. What a
+// sendfile() over a network adapter without scatter-gather holds is copied,
+// so the budget is real memory on the 137 MiB units. 0: as the socket was.
+void Sender::share(std::vector<Job>& jobs) {
+    if (budget_ <= 0) return;
+    const int each = std::max(floor_, budget_ / (int)jobs.size());
+    for (const Job& j : jobs) setsockopt(j.sock, SOL_SOCKET, SO_SNDBUF, &each, sizeof(each));
+}
+
+void Sender::push(Job& j, std::vector<char>& buf) {
+    for (int k = 0; k < kSlices && j.left; k++) {
+        // The card asked for what comes next, ahead_ at a time, before it is
+        // wanted: the transfer then waits on it seldom (readahead alone is
+        // 128 KiB on the AR9311s' card).
+        const uint64_t end = j.off + j.left;
+        if (j.ahead_to < end && j.ahead_to - j.off < ahead_ / 2) {
+            const uint64_t to = std::min<uint64_t>(end, j.off + ahead_);
+            posix_fadvise(j.file, (off_t)j.ahead_to, (off_t)(to - j.ahead_to), POSIX_FADV_WILLNEED);
+            j.ahead_to = to;
+        }
+        const size_t want = (size_t)std::min<uint64_t>(kSlice, j.left);
+        ssize_t n;
+        if (!j.copy) {
+            off_t at = (off_t)j.off;
+            n = sendfile(j.sock, j.file, &at, want);
+            if (n < 0 && (errno == EINVAL || errno == ENOSYS)) { j.copy = true; k--; continue; }
+        } else {
+            // A filesystem without sendfile(): read and sent, a slice at a
+            // time; what the socket did not take is read again next turn.
+            buf.resize(kSlice);
+            const ssize_t r = pread(j.file, buf.data(), want, (off_t)j.off);
+            n = r <= 0 ? (r == 0 ? 0 : -1) : send(j.sock, buf.data(), (size_t)r, MSG_NOSIGNAL | MSG_DONTWAIT);
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+        if (n <= 0) { finish(j); return; }      // gone, or the file cut short under it
+        j.off += (uint64_t)n;
+        j.left -= (uint64_t)n;
+        j.moved_us = get_time_us();
+        // What was sent, let go of (whole pages behind it): a copy of a
+        // gigabyte would otherwise push the receiver's own pages out.
+        const uint64_t page = j.off & ~uint64_t(4095);
+        if (page - j.let_go >= (1u << 20) || !j.left) {
+            posix_fadvise(j.file, (off_t)j.let_go, (off_t)((j.left ? page : j.off) - j.let_go), POSIX_FADV_DONTNEED);
+            j.let_go = page;
+        }
+        if ((size_t)n < want) return;            // the socket is full: its next POLLOUT
+    }
+    if (!j.left) finish(j);
 }
 
 } // namespace
@@ -135,6 +322,7 @@ struct Server::Impl {
 
     std::vector<Conn*> clients;    // server thread only
     uint64_t next_id = 0;          // server thread: the last client's id
+    Sender sender;                 // file bodies, once their headers are sent
 
     // What touches the card - a recording deleted, the recordings listed
     // with their lengths - is done on a thread of its own: on this one every
@@ -195,6 +383,7 @@ bool Server::start(int port, Dvr dvr, Extension* ext, Options opt) {
     d->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     d->run = true;
     impl_ = d;
+    d->sender.start(opt.read_ahead, opt.send_budget, opt.sndbuf, opt.name);
     d->worker = std::thread([d] {
         char n[16];
         snprintf(n, sizeof(n), "%.11s-io", d->opt.name);
@@ -225,6 +414,7 @@ void Server::stop() {
     }
     d->jcv.notify_one();
     d->worker.join();
+    d->sender.stop();
     for (Conn* c : d->clients) d->drop(c);
     d->clients.clear();
     close(d->listen_fd);
@@ -238,8 +428,11 @@ void Server::Impl::loop() {
     while (run) {
         // Top up the file bodies being served: a chunk at a time, only once
         // the last one has mostly gone, so a large recording never sits in RAM.
+        // (With a sender, a body is its, once the headers are sent.)
+        const bool send_off = sender.running();
         for (Conn* c : clients) {
             if (c->fd < 0 || c->file_fd < 0 || c->pending() >= opt.file_chunk) continue;
+            if (send_off && !c->held) continue;
             const size_t want = (size_t)std::min<uint64_t>(opt.file_chunk, c->file_left);
             const size_t at = c->out.size();
             c->out.resize(at + want);
@@ -296,6 +489,14 @@ void Server::Impl::loop() {
             if (c->fd < 0) continue;
             if (c->pending()) flush(c);
             if (c->fd < 0) continue;
+            if (send_off && !c->held && c->file_fd >= 0 && !c->pending()) {
+                // Its headers sent: the body is the sender's, both
+                // descriptors with it (swept from here, not closed).
+                const off_t at = lseek(c->file_fd, 0, SEEK_CUR);
+                sender.add(c->fd, c->file_fd, at < 0 ? 0 : (uint64_t)at, c->file_left);
+                c->fd = c->file_fd = -1;
+                continue;
+            }
             if (c->close_after && !c->pending() && c->file_fd < 0) {
                 c->close_now();
             } else if (!c->held && !c->waiting &&
@@ -317,7 +518,7 @@ void Server::Impl::loop() {
 void Server::Impl::accept_one() {
     int fd = accept4(listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd < 0) return;
-    if ((int)clients.size() >= opt.max_clients) { close(fd); return; }
+    if ((int)clients.size() + sender.count() >= opt.max_clients) { close(fd); return; }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     if (opt.sndbuf > 0) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &opt.sndbuf, sizeof(opt.sndbuf));

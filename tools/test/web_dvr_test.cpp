@@ -20,10 +20,13 @@
 #include <utime.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <string>
 
@@ -257,6 +260,92 @@ void thumbs(const std::string& dir) {
 
 } // namespace
 
+// A connection asking for path, its request sent: the caller reads.
+int open_ask(const std::string& path, const std::string& headers = "", int port = kPort) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const int small = 16 << 10;   // a slow reader's: the server's socket fills soon
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    if (connect(fd, (sockaddr*)&a, sizeof(a)) != 0) { close(fd); return -1; }
+    const std::string req = "GET " + path + " HTTP/1.1\r\nHost: x\r\n" + headers + "\r\n";
+    if (send(fd, req.data(), req.size(), 0) < 0) {}
+    return fd;
+}
+// Up to n bytes from fd (fewer at its end).
+std::string take(int fd, size_t n) {
+    std::string r;
+    char buf[4096];
+    while (r.size() < n) {
+        const ssize_t k = recv(fd, buf, std::min(sizeof(buf), n - r.size()), 0);
+        if (k <= 0) break;
+        r.append(buf, (size_t)k);
+    }
+    return r;
+}
+std::string pattern(size_t n) {
+    std::string b(n, '\0');
+    for (size_t i = 0; i < n; i++) b[i] = (char)(i * 13 + i / 4093);
+    return b;
+}
+
+// File bodies on the sender thread (sendfile): several at once, a slow
+// reader holding up nobody, a recording deleted mid-transfer still sent
+// whole, a stop with a transfer held, and the chunked path (read_ahead 0) the
+// same bytes.
+void transfers(const std::string& dir, httpd::Options opt) {
+    const std::string big = pattern(6u << 20);
+    std::ofstream(dir + "/many.mp4", std::ios::binary) << big;
+    {
+        // Six ranges at once (the Companion's reads, a browser's six), and
+        // the list asked meanwhile.
+        std::vector<std::string> got(6);
+        std::vector<std::thread> ts;
+        for (int i = 0; i < 6; i++)
+            ts.emplace_back([&, i] {
+                const size_t a = (size_t)i << 20;
+                got[i] = ask("GET", "/dvr/many.mp4",
+                             "Range: bytes=" + std::to_string(a) + "-" + std::to_string(a + (1u << 20) - 1) + "\r\n");
+            });
+        const std::string list = ask("GET", "/api/recordings");
+        for (auto& t : ts) t.join();
+        CHECK(has(list, "\"many.mp4\""));
+        for (int i = 0; i < 6; i++)
+            CHECK(has(got[i], "HTTP/1.1 206") && body(got[i]) == big.substr((size_t)i << 20, 1u << 20));
+    }
+    {
+        // A reader that stops reading: another transfer goes by meanwhile.
+        const int slow = open_ask("/dvr/many.mp4");
+        const std::string head = take(slow, 70000);
+        CHECK(has(head, "HTTP/1.1 200") && has(head, "Content-Length: 6291456\r\n"));
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string r = ask("GET", "/dvr/many.mp4", "Range: bytes=-2000000\r\n");
+        CHECK(body(r) == big.substr(big.size() - 2000000));
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+        // Deleted while it is sent: the open file goes on to its end.
+        unlink((dir + "/many.mp4").c_str());
+        const std::string rest = head + take(slow, big.size() * 2);
+        close(slow);
+        CHECK(body(rest) == big);
+    }
+    {
+        // Stopped with a transfer held: stop() returns, the client sees the end.
+        httpd::Server s;
+        std::ofstream(dir + "/held.mp4", std::ios::binary) << big;
+        CHECK(s.start(kPort + 2, httpd::Dvr(), nullptr, opt));
+        const int fd = open_ask("/dvr/held.mp4", "", kPort + 2);
+        CHECK(has(take(fd, 30000), "HTTP/1.1 200"));
+        const auto t0 = std::chrono::steady_clock::now();
+        s.stop();
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+        CHECK(take(fd, big.size() * 2).size() < big.size());
+        close(fd);
+        unlink((dir + "/held.mp4").c_str());
+    }
+}
+
 int main() {
     rules();
 
@@ -279,6 +368,7 @@ int main() {
     small.max_clients = 8;
     small.file_chunk = 64u << 10;
     small.sndbuf = 128 << 10;
+    small.send_budget = 1 << 20;
     httpd::Server s1, s2;
     if (!s1.start(kPort, found, nullptr, small) || !s2.start(kPort + 1, asked)) {
         std::printf("FAIL: cannot listen on %d, %d\n", kPort, kPort + 1);
@@ -294,6 +384,22 @@ int main() {
         r = ask("GET", "/dvr/big.mp4", "Range: bytes=60000-200000\r\n");
         CHECK(has(r, "HTTP/1.1 206") && body(r) == big.substr(60000, 140001));
         unlink((dir + "/big.mp4").c_str());
+    }
+    transfers(dir, small);
+    {
+        // The chunked path (no sender thread): the same bytes.
+        httpd::Options chunked = small;
+        chunked.read_ahead = 0;
+        httpd::Server s3;
+        CHECK(s3.start(kPort + 3, found, nullptr, chunked));
+        const std::string big = pattern(1000000);
+        std::ofstream(dir + "/chunked.mp4", std::ios::binary) << big;
+        std::string r = ask("GET", "/dvr/chunked.mp4", "", kPort + 3);
+        CHECK(has(r, "HTTP/1.1 200") && body(r) == big);
+        r = ask("GET", "/dvr/chunked.mp4", "Range: bytes=70000-899999\r\n", kPort + 3);
+        CHECK(has(r, "HTTP/1.1 206") && body(r) == big.substr(70000, 830000));
+        s3.stop();
+        unlink((dir + "/chunked.mp4").c_str());
     }
     thumbs(dir);
     server(dir, mounted);

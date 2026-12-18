@@ -17,8 +17,14 @@
 //
 // One thread serves every client from poll(); what touches the card (the
 // list with each recording's length, a delete) is done on a worker thread of
-// its own. A file is read in chunks as its socket drains, never whole: a
-// client holds at most about two chunks (Options::file_chunk).
+// its own. A file's body, once its headers are sent, goes to a sender thread
+// of its own that sendfile()s it from the page cache straight to the socket,
+// every transfer at once and none held in this process's memory: one request
+// at the card's speed, below the receiver's work (nice 10, the card's lowest
+// best-effort I/O priority), and the poll thread (the VRX Pro's live view)
+// never waiting on the card for it. Where sendfile() is refused, or the
+// sender has no thread, a file is read in chunks as its socket drains, never
+// whole: a client holds at most about two chunks (Options::file_chunk).
 
 #include <cstddef>
 #include <cstdint>
@@ -103,6 +109,15 @@ struct Options {
     // which grows to megabytes): what a slow reader can hold of the box's RAM
     // beside file_chunk.
     int sndbuf = 0;
+    // The sender's: bytes asked of the card ahead of what was sent, a
+    // transfer (POSIX_FADV_WILLNEED; what was sent is let go of at once, so a
+    // copy does not push the receiver's own pages out of the cache). 0: no
+    // sender thread, every body read in chunks on the poll thread.
+    size_t read_ahead = 2u << 20;
+    // The sender's transfers' send buffers together (SO_SNDBUF, bytes; the
+    // kernel doubles it), shared out among them, each at least sndbuf. 0:
+    // each socket's as accepted.
+    int send_budget = 0;
     const char* name = "httpd";             // the threads' and the log's
 };
 
